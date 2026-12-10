@@ -1,0 +1,2028 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
+  Link2,
+  Play,
+  Plus,
+  Save,
+  Sparkles,
+  Trash2,
+  Volume2,
+  X,
+} from 'lucide-react';
+import type {
+  Attestation,
+  CfItem,
+  EntryAcademicMeta,
+  EtymologyStratum,
+  RootEntry,
+  RootStem,
+  WordEntry,
+  WordForms,
+} from '../../shared/types';
+import { computeNaghadaIpa } from '../../shared/naghadaIpa';
+import { api } from '../lib/api';
+import type { EntityIndex } from '../lib/entityResolver';
+import { foldClientSearch, generateNaghadaParadigm, guessConsonantSkeleton } from '../lib/conjugator';
+import { EntityRefLink } from './EntityRefLink';
+import { EntitySearchPicker } from './EntitySearchPicker';
+
+const POS_OPTIONS = [
+  'noun',
+  'adjective',
+  'adverb',
+  'preposition',
+  'pronoun',
+  'particle',
+  'conjunction',
+  'numeral',
+  'interjection',
+  'quantifier',
+  'expression',
+];
+
+const FORM_KEYS: Array<{ key: keyof WordForms; label: string }> = [
+  { key: 'plural', label: 'plural' },
+  { key: 'feminine_singular', label: 'fem. sg.' },
+  { key: 'feminine_plural', label: 'fem. pl.' },
+  { key: 'construct', label: 'construct' },
+  { key: 'annexed', label: 'annexed' },
+  { key: 'suffixed', label: 'suffixed' },
+  { key: 'vocative', label: 'vocative' },
+  { key: 'variant', label: 'variant' },
+  { key: 'prefix', label: 'prefix' },
+];
+
+const STEM_OPTIONS = ['I', 'II', 'III', 'Q-I', 'Q-II', 'Q-III'];
+
+function cfId(item: CfItem): string {
+  return typeof item === 'string' ? item : item.id;
+}
+
+function cfRel(item: CfItem): string | undefined {
+  return typeof item === 'string' ? undefined : item.relation;
+}
+
+const ETYMOLOGY_STRATA: EtymologyStratum[] = [
+  'Aramaic',
+  'Kurdish',
+  'Persian',
+  'Azeri',
+  'Hebrew',
+  'Arabic',
+  'Mixed',
+  'Unknown',
+];
+
+const DIALECT_TAG_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: 'naghada_distinctive', label: 'Naghada-distinctive' },
+  { id: 'velarized_plus', label: 'Velarized (+)' },
+  { id: 'archaic_elder', label: 'Archaic / Elder-only' },
+  { id: 'urmia_contrast', label: 'Contrasts w/ Urmia' },
+  { id: 'idiomatic', label: 'Idiomatic' },
+  { id: 'code_switch', label: 'Code-switch' },
+];
+
+const SEMANTIC_DOMAIN_OPTIONS: Array<{ id: string; label: string }> = [
+  { id: 'sil_1_universe', label: '1 Universe' },
+  { id: 'sil_2_person', label: '2 Person/Body' },
+  { id: 'sil_3_language', label: '3 Language/Thought' },
+  { id: 'sil_4_social', label: '4 Social/Kinship' },
+  { id: 'sil_5_daily', label: '5 Daily Life/Food' },
+  { id: 'sil_6_work', label: '6 Work/Craft' },
+  { id: 'sil_7_action', label: '7 Motion/Action' },
+  { id: 'sil_8_states', label: '8 States/Time' },
+  { id: 'sil_9_grammar', label: '9 Grammar/Function' },
+  { id: 'nena_shibboleths', label: 'NENA Shibboleths' },
+];
+
+interface GlossaryViewProps {
+  words: WordEntry[];
+  roots: RootEntry[];
+  attestations: Attestation[];
+  resolver: EntityIndex;
+  entryMetaMap: Map<string, EntryAcademicMeta>;
+  globalSearch: string;
+  selectedEntry: { type: 'word' | 'root'; id: string } | null;
+  onSelectEntry: (sel: { type: 'word' | 'root'; id: string } | null) => void;
+  onWordSaved: (w: WordEntry) => void;
+  onRootSaved: (r: RootEntry) => void;
+  onEntryMetaSaved: (em: EntryAcademicMeta) => void;
+  onEntryDeleted: (type: 'word' | 'root', id: string) => void;
+  onPlayAttestation: (att: Attestation) => void;
+  onJumpToTranscript: (recordingId: string, segmentId?: string, startSec?: number) => void;
+  onNotify: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+export function GlossaryView({
+  words,
+  roots,
+  attestations,
+  resolver,
+  entryMetaMap,
+  globalSearch,
+  selectedEntry,
+  onSelectEntry,
+  onWordSaved,
+  onRootSaved,
+  onEntryMetaSaved,
+  onEntryDeleted,
+  onPlayAttestation,
+  onJumpToTranscript,
+  onNotify,
+}: GlossaryViewProps) {
+  const [mode, setMode] = useState<'word' | 'root'>(selectedEntry?.type || 'word');
+  const [posFilter, setPosFilter] = useState<string>('all');
+  const [qualityFilter, setQualityFilter] = useState<'all' | 'missing_gloss' | 'has_audio' | 'no_audio'>('all');
+  const [visibleLimit, setVisibleLimit] = useState(80);
+
+  // Isolated draft state (fixes leaked draftEntry bug!)
+  const [draftWord, setDraftWord] = useState<WordEntry | null>(null);
+  const [draftRoot, setDraftRoot] = useState<RootEntry | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [showConjugator, setShowConjugator] = useState(false);
+  const [cfRelInput, setCfRelInput] = useState<string>('');
+  const [newFormKey, setNewFormKey] = useState<string>('plural');
+  const [newFormVal, setNewFormVal] = useState('');
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [showRawRootInput, setShowRawRootInput] = useState(false);
+
+  // Academic entry metadata draft (IPA override, dialect tags, stratum, SIL RWC domains)
+  const [metaDraft, setMetaDraft] = useState<Omit<EntryAcademicMeta, 'entryId' | 'updatedAt'>>({
+    ipaOverride: '',
+    dialectTags: [],
+    etymologyStratum: undefined,
+    semanticDomains: [],
+    comparativeUrmia: '',
+    academicNote: '',
+  });
+  const [metaDirty, setMetaDirty] = useState(false);
+
+  const listRef = useRef<HTMLDivElement>(null);
+
+  // Sync mode when externally navigated (e.g. clicking a cf link or detector item)
+  useEffect(() => {
+    if (selectedEntry) {
+      setMode(selectedEntry.type);
+      setMobileDetailOpen(true);
+    }
+  }, [selectedEntry?.type, selectedEntry?.id]);
+
+  // Fast lookups & backlinks
+  const wordById = useMemo(() => new Map(words.map((w) => [w.id, w])), [words]);
+  const rootById = useMemo(() => new Map(roots.map((r) => [r.id, r])), [roots]);
+
+  const attestationsByEntry = useMemo(() => {
+    const map = new Map<string, Attestation[]>();
+    for (const a of attestations) {
+      const arr = map.get(a.target.entryId) || [];
+      arr.push(a);
+      map.set(a.target.entryId, arr);
+    }
+    return map;
+  }, [attestations]);
+
+  const backlinks = useMemo(() => {
+    const map = new Map<string, Array<{ id: string; type: 'word' | 'root'; label: string; kind: string }>>();
+    const add = (targetId: string, item: { id: string; type: 'word' | 'root'; label: string; kind: string }) => {
+      const arr = map.get(targetId) || [];
+      if (!arr.some((x) => x.id === item.id && x.kind === item.kind)) {
+        arr.push(item);
+        map.set(targetId, arr);
+      }
+    };
+    for (const w of words) {
+      if (w.root) {
+        const m = /\b(r\d{4})\b/.exec(w.root);
+        if (m) add(m[1], { id: w.id, type: 'word', label: w.word, kind: 'derived word' });
+      }
+      for (const c of w.cf || []) {
+        add(cfId(c), { id: w.id, type: 'word', label: w.word, kind: cfRel(c) || 'cf' });
+      }
+    }
+    for (const r of roots) {
+      for (const c of r.cf || []) {
+        add(cfId(c), { id: r.id, type: 'root', label: r.root, kind: cfRel(c) || 'cf' });
+      }
+    }
+    return map;
+  }, [words, roots]);
+
+  // Filtered lists (matching headwords, inflected sub-forms like axni, roots, English & Hebrew glosses, and IDs)
+  const filteredWords = useMemo(() => {
+    const q = foldClientSearch(globalSearch);
+    const rawQ = globalSearch.trim().toLowerCase();
+    return words.filter((w) => {
+      if (posFilter !== 'all' && w.pos !== posFilter) return false;
+      if (qualityFilter === 'missing_gloss') {
+        const hasMissing = (w.meanings || []).some((m) => !m.meaning_en || !m.meaning_he);
+        if (!hasMissing) return false;
+      } else if (qualityFilter === 'has_audio') {
+        if (!attestationsByEntry.has(w.id)) return false;
+      } else if (qualityFilter === 'no_audio') {
+        if (attestationsByEntry.has(w.id)) return false;
+      }
+      if (!rawQ) return true;
+      if (w.id.toLowerCase().includes(rawQ)) return true;
+      if (foldClientSearch(w.word).includes(q)) return true;
+      if (w.forms) {
+        for (const v of Object.values(w.forms)) {
+          if (!v) continue;
+          const arr = Array.isArray(v) ? v : [v];
+          if (arr.some((s) => foldClientSearch(s).includes(q))) return true;
+        }
+      }
+      if ((w.meanings || []).some((m) => (m.meaning_en || '').toLowerCase().includes(rawQ) || (m.meaning_he || '').includes(globalSearch.trim()))) {
+        return true;
+      }
+      return false;
+    });
+  }, [words, globalSearch, posFilter, qualityFilter, attestationsByEntry]);
+
+  const filteredRoots = useMemo(() => {
+    const q = foldClientSearch(globalSearch);
+    const rawQ = globalSearch.trim().toLowerCase();
+    return roots.filter((r) => {
+      if (qualityFilter === 'missing_gloss') {
+        const hasMissing = (r.stems || []).some((s) => (s.meanings || []).some((m) => !m.meaning_en || !m.meaning_he));
+        if (!hasMissing) return false;
+      } else if (qualityFilter === 'has_audio') {
+        if (!attestationsByEntry.has(r.id)) return false;
+      } else if (qualityFilter === 'no_audio') {
+        if (attestationsByEntry.has(r.id)) return false;
+      }
+      if (!rawQ) return true;
+      if (r.id.toLowerCase().includes(rawQ)) return true;
+      if (foldClientSearch(r.root).includes(q)) return true;
+      for (const st of r.stems || []) {
+        if (Object.values(st.bases || {}).some((b) => b && foldClientSearch(b).includes(q))) return true;
+        if ((st.meanings || []).some((m) => (m.meaning_en || '').toLowerCase().includes(rawQ) || (m.meaning_he || '').includes(globalSearch.trim()))) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }, [roots, globalSearch, qualityFilter, attestationsByEntry]);
+
+  // Load clean copy into draft whenever selectedEntry changes
+  useEffect(() => {
+    if (!selectedEntry) {
+      if (mode === 'word' && words[0]) {
+        setDraftWord(structuredClone(words[0]));
+        setDraftRoot(null);
+      } else if (mode === 'root' && roots[0]) {
+        setDraftRoot(structuredClone(roots[0]));
+        setDraftWord(null);
+      }
+      setDirty(false);
+      return;
+    }
+    if (selectedEntry.type === 'word') {
+      const found = wordById.get(selectedEntry.id);
+      if (found) {
+        setDraftWord(structuredClone(found));
+        setDraftRoot(null);
+        setDirty(false);
+      }
+    } else {
+      const found = rootById.get(selectedEntry.id);
+      if (found) {
+        setDraftRoot(structuredClone(found));
+        setDraftWord(null);
+        setDirty(false);
+      }
+    }
+  }, [selectedEntry?.id, selectedEntry?.type, wordById, rootById]);
+
+  // Sync academic metadata draft when active entry changes
+  const activeEntryIdForMeta = mode === 'word' ? draftWord?.id : draftRoot?.id;
+  useEffect(() => {
+    const existing = activeEntryIdForMeta ? entryMetaMap.get(activeEntryIdForMeta) : undefined;
+    setMetaDraft({
+      ipaOverride: existing?.ipaOverride || '',
+      dialectTags: existing?.dialectTags || [],
+      etymologyStratum: existing?.etymologyStratum,
+      semanticDomains: existing?.semanticDomains || [],
+      comparativeUrmia: existing?.comparativeUrmia || '',
+      academicNote: existing?.academicNote || '',
+    });
+    setMetaDirty(false);
+  }, [activeEntryIdForMeta, entryMetaMap]);
+
+  const confirmSwitch = (next: () => void) => {
+    if (dirty) {
+      // Inline non-blocking safeguard using browser-safe confirm state? Remember no window.alert/confirm if avoidable;
+      // use a crisp inline banner check or auto-guard:
+      setPendingSwitch(() => next);
+      return;
+    }
+    next();
+  };
+  const [pendingSwitch, setPendingSwitch] = useState<(() => void) | null>(null);
+
+  const selectWord = (id: string) =>
+    confirmSwitch(() => {
+      setMode('word');
+      onSelectEntry({ type: 'word', id });
+      setMobileDetailOpen(true);
+    });
+
+  const selectRoot = (id: string) =>
+    confirmSwitch(() => {
+      setMode('root');
+      onSelectEntry({ type: 'root', id });
+      setMobileDetailOpen(true);
+    });
+
+  const startNewWord = () =>
+    confirmSwitch(() => {
+      setMode('word');
+      onSelectEntry(null);
+      setDraftRoot(null);
+      setDraftWord({
+        id: '',
+        word: '',
+        pos: 'noun',
+        gender: 'masculine',
+        meanings: [{ id: '', meaning_en: '', meaning_he: '' }],
+      });
+      setDirty(true);
+      setMobileDetailOpen(true);
+    });
+
+  const startNewRoot = () =>
+    confirmSwitch(() => {
+      setMode('root');
+      onSelectEntry(null);
+      setDraftWord(null);
+      setDraftRoot({
+        id: '',
+        root: '',
+        stems: [
+          {
+            id: '',
+            stem: 'I',
+            bases: { realis: '', irrealis: '', past: '', imperative: '' },
+            meanings: [{ id: '', transitivity: 'transitive', meaning_en: '', meaning_he: '' }],
+          },
+        ],
+      });
+      setDirty(true);
+      setMobileDetailOpen(true);
+    });
+
+  // Live root candidates for current draft word (auto-root inference!)
+  const inferredRootCandidates = useMemo(() => {
+    if (!draftWord || !draftWord.word || draftWord.root) return [];
+    const skel = guessConsonantSkeleton(draftWord.word);
+    if (skel.length < 2) return [];
+    return roots
+      .filter((r) => {
+        const rs = r.root.replace(/[+\-∅/\s]/g, '').toLowerCase().replace(/γ/g, 'ġ');
+        return rs.length >= 2 && (skel === rs || skel.includes(rs) || rs.includes(skel));
+      })
+      .slice(0, 5);
+  }, [draftWord?.word, draftWord?.root, roots]);
+
+  // Live Naghada verb conjugation paradigm preview for current draftRoot
+  const paradigm = useMemo(() => {
+    if (!showConjugator || !draftRoot?.root) return null;
+    return generateNaghadaParadigm(draftRoot.root);
+  }, [showConjugator, draftRoot?.root]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      let savedId = '';
+      if (mode === 'word' && draftWord) {
+        if (!draftWord.word.trim()) {
+          onNotify('Headword cannot be empty', 'error');
+          return;
+        }
+        const { word } = await api.saveWord(draftWord);
+        savedId = word.id;
+        setDraftWord(structuredClone(word));
+        setDirty(false);
+        onWordSaved(word);
+        onSelectEntry({ type: 'word', id: word.id });
+        onNotify(`Saved ${word.word} (${word.id})`);
+      } else if (mode === 'root' && draftRoot) {
+        if (!draftRoot.root.trim()) {
+          onNotify('Root skeleton cannot be empty', 'error');
+          return;
+        }
+        const { root } = await api.saveRoot(draftRoot);
+        savedId = root.id;
+        setDraftRoot(structuredClone(root));
+        setDirty(false);
+        onRootSaved(root);
+        onSelectEntry({ type: 'root', id: root.id });
+        onNotify(`Saved ${root.root} (${root.id})`);
+      }
+      if (savedId && metaDirty) {
+        const res = await api.saveEntryMeta(savedId, {
+          ...metaDraft,
+          ipaOverride: metaDraft.ipaOverride?.trim() || undefined,
+          comparativeUrmia: metaDraft.comparativeUrmia?.trim() || undefined,
+          academicNote: metaDraft.academicNote?.trim() || undefined,
+        });
+        setMetaDirty(false);
+        onEntryMetaSaved(res.entryMeta);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Save failed', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveAcademicMetaOnly = async () => {
+    const id = mode === 'word' ? draftWord?.id : draftRoot?.id;
+    if (!id) {
+      onNotify('Save the entry first before saving academic metadata.', 'error');
+      return;
+    }
+    try {
+      const res = await api.saveEntryMeta(id, {
+        ...metaDraft,
+        ipaOverride: metaDraft.ipaOverride?.trim() || undefined,
+        comparativeUrmia: metaDraft.comparativeUrmia?.trim() || undefined,
+        academicNote: metaDraft.academicNote?.trim() || undefined,
+      });
+      setMetaDirty(false);
+      onEntryMetaSaved(res.entryMeta);
+      onNotify('Saved academic metadata & Naghada IPA');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to save metadata', 'error');
+    }
+  };
+
+  const handleDelete = async () => {
+    try {
+      if (mode === 'word' && draftWord?.id) {
+        await api.deleteWord(draftWord.id);
+        onEntryDeleted('word', draftWord.id);
+        setDirty(false);
+        setMobileDetailOpen(false);
+        onNotify(`Deleted ${draftWord.word} (⌘Z to undo)`);
+      } else if (mode === 'root' && draftRoot?.id) {
+        await api.deleteRoot(draftRoot.id);
+        onEntryDeleted('root', draftRoot.id);
+        setDirty(false);
+        setMobileDetailOpen(false);
+        onNotify(`Deleted ${draftRoot.root} (⌘Z to undo)`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Delete failed', 'error');
+    }
+  };
+
+  const handleAiAutofill = async () => {
+    setAiBusy(true);
+    try {
+      if (mode === 'word' && draftWord) {
+        const res = await api.aiAutofill('word', draftWord as unknown as Record<string, unknown>);
+        const d = res.data;
+        setDraftWord((prev) => {
+          if (!prev) return prev;
+          const next = structuredClone(prev);
+          if (!next.pos && d.pos) next.pos = d.pos;
+          if (!next.gender && d.gender && next.number !== 'plural' && next.number !== 'plurale_tantum') {
+            next.gender = d.gender;
+          }
+          if (!next.pattern && d.pattern) next.pattern = d.pattern;
+          if (!next.from && d.from) next.from = d.from;
+          if (d.plural && !next.forms?.plural) {
+            next.forms = { ...(next.forms || {}), plural: d.plural };
+          }
+          if (!next.meanings.length) next.meanings = [{ id: '', meaning_en: '', meaning_he: '' }];
+          if (!next.meanings[0].meaning_en && d.meaning_en) next.meanings[0].meaning_en = d.meaning_en;
+          if (!next.meanings[0].meaning_he && d.meaning_he) next.meanings[0].meaning_he = d.meaning_he;
+          if (d.example_ld && !(next.examples || []).length) {
+            next.examples = [{ lishan_didan: d.example_ld, meaning_en: d.example_en, meaning_he: d.example_he }];
+          }
+          return next;
+        });
+        setDirty(true);
+        onNotify(`Auto-filled via ${res.provider} (${res.model})`);
+      } else if (mode === 'root' && draftRoot) {
+        const res = await api.aiAutofill('root', draftRoot as unknown as Record<string, unknown>);
+        const d = res.data;
+        setDraftRoot((prev) => {
+          if (!prev) return prev;
+          const next = structuredClone(prev);
+          if (!next.from && d.from) next.from = d.from;
+          if (!next.stems.length) next.stems = [{ id: '', stem: 'I', bases: {}, meanings: [] }];
+          const st = next.stems[0];
+          st.bases = st.bases || {};
+          if (!st.bases.realis && d.realis) st.bases.realis = d.realis;
+          if (!st.bases.irrealis && d.irrealis) st.bases.irrealis = d.irrealis;
+          if (!st.bases.past && d.past) st.bases.past = d.past;
+          if (!st.bases.imperative && d.imperative) st.bases.imperative = d.imperative;
+          st.meanings = st.meanings?.length ? st.meanings : [{ id: '', transitivity: d.transitivity || 'transitive' }];
+          if (!st.meanings[0].meaning_en && d.meaning_en) st.meanings[0].meaning_en = d.meaning_en;
+          if (!st.meanings[0].meaning_he && d.meaning_he) st.meanings[0].meaning_he = d.meaning_he;
+          if (st.meanings[0].transitivity === 'intransitive' && !st.meanings[0].telicity && d.telicity) {
+            st.meanings[0].telicity = d.telicity;
+          }
+          return next;
+        });
+        setDirty(true);
+        onNotify(`Auto-filled via ${res.provider} (${res.model})`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'AI auto-fill failed', 'error');
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  // Keyboard shortcuts (Cmd/Ctrl+S to save, j/k or Up/Down when not typing)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (dirty) void handleSave();
+        return;
+      }
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.key === 'n') {
+        e.preventDefault();
+        mode === 'word' ? startNewWord() : startNewRoot();
+      } else if (e.key === 'ArrowDown' || e.key === 'j') {
+        e.preventDefault();
+        if (mode === 'word') {
+          const idx = filteredWords.findIndex((w) => w.id === draftWord?.id);
+          const next = filteredWords[Math.min(filteredWords.length - 1, idx + 1)];
+          if (next) selectWord(next.id);
+        } else {
+          const idx = filteredRoots.findIndex((r) => r.id === draftRoot?.id);
+          const next = filteredRoots[Math.min(filteredRoots.length - 1, idx + 1)];
+          if (next) selectRoot(next.id);
+        }
+      } else if (e.key === 'ArrowUp' || e.key === 'k') {
+        e.preventDefault();
+        if (mode === 'word') {
+          const idx = filteredWords.findIndex((w) => w.id === draftWord?.id);
+          const prev = filteredWords[Math.max(0, idx - 1)];
+          if (prev) selectWord(prev.id);
+        } else {
+          const idx = filteredRoots.findIndex((r) => r.id === draftRoot?.id);
+          const prev = filteredRoots[Math.max(0, idx - 1)];
+          if (prev) selectRoot(prev.id);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [dirty, mode, filteredWords, filteredRoots, draftWord?.id, draftRoot?.id]);
+
+  // Helper to get form-exact audio attestations for a specific slot (e.g. axni under w0385.forms.plural!)
+  const getSlotAttestations = (entryId: string, kind: string, surface: string, formKey?: string): Attestation[] => {
+    const list = attestationsByEntry.get(entryId) || [];
+    const targetFold = foldClientSearch(surface);
+    return list.filter(
+      (a) =>
+        a.target.kind === kind &&
+        (!formKey || a.target.formKey === formKey) &&
+        foldClientSearch(a.target.surface) === targetFold,
+    );
+  };
+
+  const activeList = mode === 'word' ? filteredWords : filteredRoots;
+  const activeEntryId = mode === 'word' ? draftWord?.id : draftRoot?.id;
+  const entryAttestations = activeEntryId ? attestationsByEntry.get(activeEntryId) || [] : [];
+  const entryBacklinks = activeEntryId ? backlinks.get(activeEntryId) || [] : [];
+
+  return (
+    <div className="flex-1 min-h-0 flex overflow-hidden">
+      {/* Left Master Rail */}
+      <aside
+        className={`${
+          mobileDetailOpen ? 'hidden md:flex' : 'flex'
+        } w-full md:w-[320px] lg:w-[350px] shrink-0 flex-col border-r border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A]`}
+      >
+        {/* Mode switcher + New button */}
+        <div className="px-2.5 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] flex items-center justify-between gap-2">
+          <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#EFECE3] dark:bg-[#1C2026] p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => confirmSwitch(() => setMode('word'))}
+              className={`px-2.5 py-1 rounded-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                mode === 'word'
+                  ? 'bg-white dark:bg-[#272D35] text-[#171614] dark:text-white shadow-xs'
+                  : 'text-[#6C6960] dark:text-[#8E959E]'
+              }`}
+            >
+              Words <span className="font-mono text-[11px] opacity-75">{filteredWords.length}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => confirmSwitch(() => setMode('root'))}
+              className={`px-2.5 py-1 rounded-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                mode === 'root'
+                  ? 'bg-white dark:bg-[#272D35] text-[#171614] dark:text-white shadow-xs'
+                  : 'text-[#6C6960] dark:text-[#8E959E]'
+              }`}
+            >
+              Roots <span className="font-mono text-[11px] opacity-75">{filteredRoots.length}</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={mode === 'word' ? startNewWord : startNewRoot}
+            className="h-7 px-2.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            New {mode === 'word' ? 'Word' : 'Root'}
+          </button>
+        </div>
+
+        {/* Compact Filter Row */}
+        <div className="px-2.5 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] flex items-center gap-1.5 text-[11px]">
+          {mode === 'word' && (
+            <select
+              value={posFilter}
+              onChange={(e) => setPosFilter(e.target.value)}
+              className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1B1F25] text-[#171614] dark:text-[#ECEEEB]"
+            >
+              <option value="all">All POS</option>
+              {POS_OPTIONS.map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+          )}
+          <select
+            value={qualityFilter}
+            onChange={(e) => setQualityFilter(e.target.value as typeof qualityFilter)}
+            className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1B1F25] text-[#171614] dark:text-[#ECEEEB] flex-1"
+          >
+            <option value="all">All entries</option>
+            <option value="has_audio">With audio cuts</option>
+            <option value="no_audio">No audio yet</option>
+            <option value="missing_gloss">Missing EN/HE gloss</option>
+          </select>
+        </div>
+
+        {/* Windowed High-Density List */}
+        <div
+          ref={listRef}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            if (el.scrollTop + el.clientHeight > el.scrollHeight - 240 && visibleLimit < activeList.length) {
+              setVisibleLimit((n) => n + 80);
+            }
+          }}
+          className="flex-1 overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#1F242B]"
+        >
+          {mode === 'word'
+            ? filteredWords.slice(0, visibleLimit).map((w) => {
+                const isActive = draftWord?.id === w.id;
+                const audioCount = attestationsByEntry.get(w.id)?.length || 0;
+                const firstM = w.meanings?.[0];
+                return (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={() => selectWord(w.id)}
+                    className={`w-full text-left px-3 py-2 flex items-start justify-between gap-2 transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12'
+                        : 'hover:bg-[#EFECE3]/60 dark:hover:bg-[#1C2026]'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-baseline gap-1.5">
+                        <span className="font-semibold text-[13.5px] text-[#171614] dark:text-white truncate">
+                          {w.word}
+                        </span>
+                        <span className="text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate">
+                          {[w.pos, w.gender?.[0]].filter(Boolean).join(' · ')}
+                        </span>
+                      </div>
+                      <div className="text-[11.5px] text-[#57544C] dark:text-[#9CA3AF] truncate flex items-center gap-1.5 mt-0.5">
+                        {firstM?.meaning_en && <span className="truncate">{firstM.meaning_en}</span>}
+                        {firstM?.meaning_he && (
+                          <bdi dir="rtl" className="font-hebrew text-[#0F5C6E] dark:text-[#7DD3FC] shrink-0">
+                            {firstM.meaning_he}
+                          </bdi>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex flex-col items-end gap-0.5 shrink-0">
+                      <span className="font-mono text-[10px] text-[#8A867C] dark:text-[#6B7280]">{w.id}</span>
+                      {audioCount > 0 && (
+                        <span className="inline-flex items-center gap-0.5 font-mono text-[10px] text-[#0F5C6E] dark:text-[#38BDF8]">
+                          <Volume2 className="w-2.5 h-2.5" />
+                          {audioCount}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            : filteredRoots.slice(0, visibleLimit).map((r) => {
+                const isActive = draftRoot?.id === r.id;
+                const audioCount = attestationsByEntry.get(r.id)?.length || 0;
+                const firstM = r.stems?.[0]?.meanings?.[0];
+                const stemLabels = (r.stems || []).map((s) => s.stem).join('/');
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => selectRoot(r.id)}
+                    className={`w-full text-left px-3 py-2 flex items-start justify-between gap-2 transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12'
+                        : 'hover:bg-[#EFECE3]/60 dark:hover:bg-[#1C2026]'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-baseline gap-1.5">
+                        <span className="font-mono font-semibold text-[13.5px] text-[#171614] dark:text-white">
+                          {r.root}
+                        </span>
+                        {stemLabels && (
+                          <span className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
+                            {stemLabels}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11.5px] text-[#57544C] dark:text-[#9CA3AF] truncate flex items-center gap-1.5 mt-0.5">
+                        {firstM?.meaning_en && <span className="truncate">{firstM.meaning_en}</span>}
+                        {firstM?.meaning_he && (
+                          <bdi dir="rtl" className="font-hebrew text-[#0F5C6E] dark:text-[#7DD3FC] shrink-0">
+                            {firstM.meaning_he}
+                          </bdi>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex flex-col items-end gap-0.5 shrink-0">
+                      <span className="font-mono text-[10px] text-[#8A867C] dark:text-[#6B7280]">{r.id}</span>
+                      {audioCount > 0 && (
+                        <span className="inline-flex items-center gap-0.5 font-mono text-[10px] text-[#0F5C6E] dark:text-[#38BDF8]">
+                          <Volume2 className="w-2.5 h-2.5" />
+                          {audioCount}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+          {visibleLimit < activeList.length && (
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((n) => n + 100)}
+              className="w-full py-2 text-xs text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer"
+            >
+              Show more ({activeList.length - visibleLimit} remaining)
+            </button>
+          )}
+        </div>
+      </aside>
+
+      {/* Right Detail & Editor Pane */}
+      <section
+        className={`${
+          mobileDetailOpen ? 'flex' : 'hidden md:flex'
+        } flex-1 min-w-0 flex-col bg-white dark:bg-[#111315] overflow-hidden`}
+      >
+        {/* Unsaved Changes Guard Banner */}
+        {pendingSwitch && (
+          <div className="px-4 py-2 bg-[#FEF3C7] dark:bg-[#451A03] border-b border-[#F59E0B]/40 flex items-center justify-between gap-3 text-xs">
+            <span className="text-[#92400E] dark:text-[#FDE68A] font-medium">
+              Unsaved edits on this entry. Save or discard before switching?
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  await handleSave();
+                  const fn = pendingSwitch;
+                  setPendingSwitch(null);
+                  fn();
+                }}
+                className="px-2.5 py-1 rounded bg-[#0F5C6E] text-white font-medium cursor-pointer"
+              >
+                Save & Switch
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = pendingSwitch;
+                  setDirty(false);
+                  setPendingSwitch(null);
+                  fn();
+                }}
+                className="px-2.5 py-1 rounded border border-[#D97706]/50 text-[#92400E] dark:text-[#FDE68A] cursor-pointer"
+              >
+                Discard
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingSwitch(null)}
+                className="px-2 py-1 text-[#6C6960] dark:text-[#9CA3AF] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Editor Action Bar */}
+        <div className="px-4 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] flex items-center justify-between gap-2 shrink-0 bg-[#FAF9F5] dark:bg-[#15181C]">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileDetailOpen(false)}
+              className="md:hidden p-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
+              aria-label="Back to list"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+            <span className="font-mono text-xs text-[#6C6960] dark:text-[#8E959E]">
+              {mode === 'word' ? draftWord?.id || 'NEW WORD' : draftRoot?.id || 'NEW ROOT'}
+            </span>
+            {dirty && (
+              <span className="text-[11px] font-medium text-[#B45309] dark:text-[#FBBF24]">
+                · Unsaved
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleAiAutofill}
+              disabled={aiBusy}
+              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8]" />
+              {aiBusy ? 'Filling…' : 'AI Auto-Fill'}
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={saving || (!dirty && !metaDirty)}
+              className="h-7 px-3 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {saving ? 'Saving…' : 'Save'}
+            </button>
+            {((mode === 'word' && draftWord?.id) || (mode === 'root' && draftRoot?.id)) && (
+              <button
+                type="button"
+                onClick={handleDelete}
+                title="Delete entry (undoable)"
+                className="h-7 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Scrollable Editor Body */}
+        <div className="flex-1 overflow-y-auto p-4 md:p-5 space-y-5">
+          {mode === 'word' && draftWord ? (
+            <>
+              {/* Word Header & Headword Audio */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-5">
+                  <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Naghada Headword
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={draftWord.word}
+                      onChange={(e) => {
+                        setDraftWord({ ...draftWord, word: e.target.value });
+                        setDirty(true);
+                      }}
+                      placeholder="e.g. āna, bēla, +arʾa"
+                      className="w-full h-9 px-2.5 text-base font-semibold rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] focus:outline-none focus:border-[#0F5C6E]"
+                    />
+                    {draftWord.id &&
+                      getSlotAttestations(draftWord.id, 'word_head', draftWord.word).map((att) => (
+                        <button
+                          key={att.id}
+                          type="button"
+                          onClick={() => onPlayAttestation(att)}
+                          title={`Play "${att.target.surface}" (${att.speaker})`}
+                          className="h-9 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 inline-flex items-center gap-1 text-xs font-mono shrink-0 cursor-pointer"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                        </button>
+                      ))}
+                  </div>
+                </div>
+
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Part of Speech
+                  </label>
+                  <select
+                    value={draftWord.pos || ''}
+                    onChange={(e) => {
+                      setDraftWord({ ...draftWord, pos: e.target.value || undefined });
+                      setDirty(true);
+                    }}
+                    className="w-full h-9 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                  >
+                    <option value="">—</option>
+                    {POS_OPTIONS.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Gender
+                  </label>
+                  <select
+                    value={draftWord.gender || ''}
+                    disabled={draftWord.number === 'plural' || draftWord.number === 'plurale_tantum'}
+                    onChange={(e) => {
+                      setDraftWord({ ...draftWord, gender: e.target.value || undefined });
+                      setDirty(true);
+                    }}
+                    className="w-full h-9 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] disabled:opacity-45"
+                  >
+                    <option value="">—</option>
+                    <option value="masculine">masculine</option>
+                    <option value="feminine">feminine</option>
+                    <option value="common">common</option>
+                  </select>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Number
+                  </label>
+                  <select
+                    value={draftWord.number || ''}
+                    onChange={(e) => {
+                      const val = e.target.value || undefined;
+                      setDraftWord({
+                        ...draftWord,
+                        number: val,
+                        gender: val === 'plural' || val === 'plurale_tantum' ? undefined : draftWord.gender,
+                      });
+                      setDirty(true);
+                    }}
+                    className="w-full h-9 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                  >
+                    <option value="">singular</option>
+                    <option value="plural">plural</option>
+                    <option value="plurale_tantum">plurale_tantum</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Live Naghada IPA Strip */}
+              <div className="flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded bg-[#FAF9F5] dark:bg-[#15181C] border border-[#E4E1D8] dark:border-[#252A30] text-xs">
+                <span className="font-mono text-[10.5px] uppercase tracking-wider text-[#6C6960] dark:text-[#8E959E]">
+                  Naghada IPA
+                </span>
+                <span className="font-mono text-sm text-[#0F5C6E] dark:text-[#38BDF8] font-medium">
+                  /{metaDraft.ipaOverride?.trim() || computeNaghadaIpa(draftWord.word, false) || '—'}/
+                </span>
+                {metaDraft.ipaOverride?.trim() ? (
+                  <span className="text-[10px] font-mono text-amber-700 dark:text-amber-400">(override)</span>
+                ) : (
+                  <span className="text-[10px] text-[#8A867C]">(auto)</span>
+                )}
+                <input
+                  value={metaDraft.ipaOverride || ''}
+                  onChange={(e) => {
+                    setMetaDraft((p) => ({ ...p, ipaOverride: e.target.value }));
+                    setMetaDirty(true);
+                  }}
+                  placeholder="Optional custom IPA override…"
+                  className="ml-auto h-6 px-2 text-[11px] font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] w-48"
+                />
+              </div>
+
+              {/* Root, Pattern, Etymology & Resolved Root Picker */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                <div className="sm:col-span-5 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E]">
+                      Linked Verbal Root
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowRawRootInput((v) => !v)}
+                      className="text-[10.5px] text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer"
+                    >
+                      {showRawRootInput ? 'Hide raw' : 'Edit raw'}
+                    </button>
+                  </div>
+
+                  {/* Always show resolved root headword + gloss inline */}
+                  {draftWord.root && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {resolver.resolveRootField(draftWord.root).map((part, i) =>
+                        part.ref ? (
+                          <EntityRefLink
+                            key={`${part.raw}-${i}`}
+                            id={part.raw}
+                            resolver={resolver}
+                            onJump={(t, id) => (t === 'root' ? selectRoot(id) : selectWord(id))}
+                            onRemove={() => {
+                              const next = draftWord.root!
+                                .replace(part.raw, '')
+                                .replace(/\s+/g, ' ')
+                                .trim();
+                              setDraftWord({ ...draftWord, root: next || undefined });
+                              setDirty(true);
+                            }}
+                          />
+                        ) : (
+                          <span key={i} className="font-mono text-[11px] text-[#6C6960]">
+                            {part.raw}
+                          </span>
+                        ),
+                      )}
+                    </div>
+                  )}
+
+                  <EntitySearchPicker
+                    resolver={resolver}
+                    kind="root"
+                    placeholder="Search root skeleton, gloss, or ID…"
+                    onSelect={(ref) => {
+                      setDraftWord({ ...draftWord, root: ref.id });
+                      setDirty(true);
+                    }}
+                  />
+
+                  {showRawRootInput && (
+                    <input
+                      value={draftWord.root || ''}
+                      onChange={(e) => {
+                        setDraftWord({ ...draftWord, root: e.target.value || undefined });
+                        setDirty(true);
+                      }}
+                      placeholder="e.g. r0263 or II r0263"
+                      className="w-full h-7 px-2 text-xs font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                    />
+                  )}
+
+                  {inferredRootCandidates.length > 0 && (
+                    <div className="flex flex-wrap gap-1 items-center text-[11px]">
+                      <span className="text-[#6C6960] dark:text-[#8E959E]">Suggested:</span>
+                      {inferredRootCandidates.map((r) => (
+                        <button
+                          key={r.id}
+                          type="button"
+                          onClick={() => {
+                            setDraftWord({ ...draftWord, root: r.id });
+                            setDirty(true);
+                          }}
+                          className="px-1.5 py-0.5 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <span className="font-mono font-semibold">{r.root}</span>
+                          {r.stems?.[0]?.meanings?.[0]?.meaning_en && (
+                            <span className="opacity-80 truncate max-w-[100px]">
+                              “{r.stems[0].meanings[0].meaning_en}”
+                            </span>
+                          )}
+                          <span className="font-mono text-[10px] opacity-65">{r.id}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Pattern
+                  </label>
+                  <input
+                    value={draftWord.pattern || ''}
+                    onChange={(e) => {
+                      setDraftWord({ ...draftWord, pattern: e.target.value || undefined });
+                      setDirty(true);
+                    }}
+                    placeholder="CaCoCa, CCīCa…"
+                    className="w-full h-8 px-2 text-xs font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                  />
+                </div>
+
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Etymology / From
+                  </label>
+                  <input
+                    value={draftWord.from || ''}
+                    onChange={(e) => {
+                      setDraftWord({ ...draftWord, from: e.target.value || undefined });
+                      setDirty(true);
+                    }}
+                    placeholder="Persian, Kurdish, Hebrew…"
+                    className="w-full h-8 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Countability
+                  </label>
+                  <select
+                    value={draftWord.countability || ''}
+                    onChange={(e) => {
+                      setDraftWord({ ...draftWord, countability: e.target.value || undefined });
+                      setDirty(true);
+                    }}
+                    className="w-full h-8 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                  >
+                    <option value="">countable</option>
+                    <option value="mass">mass</option>
+                    <option value="collective">collective</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Inflected Forms & Variations with Form-Exact Audio Cuts (e.g. axni -> w0385.forms.plural.axni!) */}
+              <div className="border-t border-[#ECEAE2] dark:border-[#22272E] pt-3">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                    Inflected Forms & Variations (Form-Exact Audio)
+                  </h3>
+                </div>
+
+                <div className="space-y-1.5">
+                  {Object.entries(draftWord.forms || {}).map(([fKey, fVal]) => {
+                    if (!fVal) return null;
+                    const vals = Array.isArray(fVal) ? fVal : [fVal];
+                    return (
+                      <div key={fKey} className="flex flex-wrap items-center gap-2 text-xs py-1">
+                        <span className="w-28 font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E] shrink-0">
+                          {fKey}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5 flex-1">
+                          {vals.map((surface, idx) => {
+                            const formAtts = draftWord.id
+                              ? getSlotAttestations(draftWord.id, 'word_form', surface, fKey)
+                              : [];
+                            return (
+                              <div
+                                key={`${fKey}-${idx}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#181B20]"
+                              >
+                                <span className="font-medium text-[#171614] dark:text-white">{surface}</span>
+                                {formAtts.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onPlayAttestation(formAtts[0])}
+                                    title={`Play exact form "${surface}" (${formAtts[0].speaker}, ${formAtts.length} cut${formAtts.length > 1 ? 's' : ''})`}
+                                    className="inline-flex items-center gap-0.5 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] hover:underline cursor-pointer"
+                                  >
+                                    <Play className="w-2.5 h-2.5 fill-current" />
+                                    {formAtts.length}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const nextForms = { ...(draftWord.forms || {}) };
+                                    const rem = vals.filter((_, i) => i !== idx);
+                                    if (rem.length === 0) delete nextForms[fKey];
+                                    else nextForms[fKey] = rem.length === 1 ? rem[0] : rem;
+                                    setDraftWord({
+                                      ...draftWord,
+                                      forms: Object.keys(nextForms).length ? nextForms : undefined,
+                                    });
+                                    setDirty(true);
+                                  }}
+                                  className="text-[#8A867C] hover:text-red-600 cursor-pointer"
+                                  aria-label={`Remove ${surface}`}
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {/* Add Form Inline Row */}
+                  <div className="flex items-center gap-1.5 pt-1">
+                    <select
+                      value={newFormKey}
+                      onChange={(e) => setNewFormKey(e.target.value)}
+                      className="h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                    >
+                      {FORM_KEYS.map((fk) => (
+                        <option key={fk.key} value={fk.key}>
+                          {fk.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      value={newFormVal}
+                      onChange={(e) => setNewFormVal(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && newFormVal.trim()) {
+                          e.preventDefault();
+                          const nextForms = { ...(draftWord.forms || {}) };
+                          const existing = nextForms[newFormKey];
+                          const merged = existing
+                            ? [...(Array.isArray(existing) ? existing : [existing]), newFormVal.trim()]
+                            : [newFormVal.trim()];
+                          nextForms[newFormKey] = merged.length === 1 ? merged[0] : merged;
+                          setDraftWord({ ...draftWord, forms: nextForms });
+                          setNewFormVal('');
+                          setDirty(true);
+                        }
+                      }}
+                      placeholder="Add inflected form (e.g. axni)…"
+                      className="h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] flex-1 max-w-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!newFormVal.trim()) return;
+                        const nextForms = { ...(draftWord.forms || {}) };
+                        const existing = nextForms[newFormKey];
+                        const merged = existing
+                          ? [...(Array.isArray(existing) ? existing : [existing]), newFormVal.trim()]
+                          : [newFormVal.trim()];
+                        nextForms[newFormKey] = merged.length === 1 ? merged[0] : merged;
+                        setDraftWord({ ...draftWord, forms: nextForms });
+                        setNewFormVal('');
+                        setDirty(true);
+                      }}
+                      className="h-7 px-2.5 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Meanings (with meaning-level POS override) */}
+              <div className="border-t border-[#ECEAE2] dark:border-[#22272E] pt-3">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                    Meanings ({draftWord.meanings.length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftWord({
+                        ...draftWord,
+                        meanings: [...draftWord.meanings, { id: '', meaning_en: '', meaning_he: '' }],
+                      });
+                      setDirty(true);
+                    }}
+                    className="text-xs text-[#0F5C6E] dark:text-[#38BDF8] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add meaning
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {draftWord.meanings.map((m, idx) => (
+                    <div
+                      key={m.id || `m-${idx}`}
+                      className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2 rounded border border-[#ECEAE2] dark:border-[#232830] bg-[#FAF9F5]/60 dark:bg-[#15181C]"
+                    >
+                      <span className="sm:col-span-1 font-mono text-[10.5px] text-[#8A867C]">
+                        {m.id || `#${idx + 1}`}
+                      </span>
+                      <input
+                        value={m.meaning_en || ''}
+                        onChange={(e) => {
+                          const next = [...draftWord.meanings];
+                          next[idx] = { ...m, meaning_en: e.target.value };
+                          setDraftWord({ ...draftWord, meanings: next });
+                          setDirty(true);
+                        }}
+                        placeholder="English gloss"
+                        className="sm:col-span-5 h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                      />
+                      <input
+                        dir="rtl"
+                        value={m.meaning_he || ''}
+                        onChange={(e) => {
+                          const next = [...draftWord.meanings];
+                          next[idx] = { ...m, meaning_he: e.target.value };
+                          setDraftWord({ ...draftWord, meanings: next });
+                          setDirty(true);
+                        }}
+                        placeholder="פירוש בעברית"
+                        className="sm:col-span-4 h-7 px-2 text-xs font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                      />
+                      <select
+                        value={m.pos || ''}
+                        title="Optional meaning-level POS override"
+                        onChange={(e) => {
+                          const next = [...draftWord.meanings];
+                          next[idx] = { ...m, pos: e.target.value || undefined };
+                          setDraftWord({ ...draftWord, meanings: next });
+                          setDirty(true);
+                        }}
+                        className="sm:col-span-1 h-7 px-1 text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                      >
+                        <option value="">POS</option>
+                        {POS_OPTIONS.map((p) => (
+                          <option key={p} value={p}>
+                            {p}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDraftWord({
+                            ...draftWord,
+                            meanings: draftWord.meanings.filter((_, i) => i !== idx),
+                          });
+                          setDirty(true);
+                        }}
+                        className="sm:col-span-1 justify-self-end text-[#8A867C] hover:text-red-600 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Examples */}
+              <div className="border-t border-[#ECEAE2] dark:border-[#22272E] pt-3">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                    Examples ({(draftWord.examples || []).length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftWord({
+                        ...draftWord,
+                        examples: [...(draftWord.examples || []), { lishan_didan: '', meaning_en: '', meaning_he: '' }],
+                      });
+                      setDirty(true);
+                    }}
+                    className="text-xs text-[#0F5C6E] dark:text-[#38BDF8] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add example
+                  </button>
+                </div>
+                <div className="space-y-2">
+                  {(draftWord.examples || []).map((ex, idx) => (
+                    <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center text-xs">
+                      <input
+                        value={ex.lishan_didan || ''}
+                        onChange={(e) => {
+                          const arr = [...(draftWord.examples || [])];
+                          arr[idx] = { ...ex, lishan_didan: e.target.value };
+                          setDraftWord({ ...draftWord, examples: arr });
+                          setDirty(true);
+                        }}
+                        placeholder="Naghada sentence…"
+                        className="sm:col-span-4 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                      />
+                      <input
+                        value={ex.meaning_en || ''}
+                        onChange={(e) => {
+                          const arr = [...(draftWord.examples || [])];
+                          arr[idx] = { ...ex, meaning_en: e.target.value };
+                          setDraftWord({ ...draftWord, examples: arr });
+                          setDirty(true);
+                        }}
+                        placeholder="English translation…"
+                        className="sm:col-span-4 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                      />
+                      <input
+                        dir="rtl"
+                        value={ex.meaning_he || ''}
+                        onChange={(e) => {
+                          const arr = [...(draftWord.examples || [])];
+                          arr[idx] = { ...ex, meaning_he: e.target.value };
+                          setDraftWord({ ...draftWord, examples: arr });
+                          setDirty(true);
+                        }}
+                        placeholder="תרגום עברי…"
+                        className="sm:col-span-3 h-7 px-2 font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDraftWord({
+                            ...draftWord,
+                            examples: (draftWord.examples || []).filter((_, i) => i !== idx),
+                          });
+                          setDirty(true);
+                        }}
+                        className="sm:col-span-1 justify-self-end text-[#8A867C] hover:text-red-600 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : mode === 'root' && draftRoot ? (
+            <>
+              {/* Root Header */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-5">
+                  <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Naghada Root Skeleton
+                  </label>
+                  <input
+                    value={draftRoot.root}
+                    onChange={(e) => {
+                      setDraftRoot({ ...draftRoot, root: e.target.value });
+                      setDirty(true);
+                    }}
+                    placeholder="e.g. ∅-d-y, +r-x-š, h-w-y/∅"
+                    className="w-full h-9 px-2.5 text-base font-mono font-semibold rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                  />
+                </div>
+                <div className="sm:col-span-5">
+                  <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Etymology / From
+                  </label>
+                  <input
+                    value={draftRoot.from || ''}
+                    onChange={(e) => {
+                      setDraftRoot({ ...draftRoot, from: e.target.value || undefined });
+                      setDirty(true);
+                    }}
+                    placeholder="Aramaic, Persian, Kurdish…"
+                    className="w-full h-9 px-2.5 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowConjugator((v) => !v)}
+                    className="w-full h-9 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-xs font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    {showConjugator ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                    Conjugator
+                  </button>
+                </div>
+              </div>
+
+              {/* Live Naghada Root IPA Strip */}
+              <div className="flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded bg-[#FAF9F5] dark:bg-[#15181C] border border-[#E4E1D8] dark:border-[#252A30] text-xs">
+                <span className="font-mono text-[10.5px] uppercase tracking-wider text-[#6C6960] dark:text-[#8E959E]">
+                  Root IPA
+                </span>
+                <span className="font-mono text-sm text-[#0F5C6E] dark:text-[#38BDF8] font-medium">
+                  /{metaDraft.ipaOverride?.trim() || computeNaghadaIpa(draftRoot.root, true) || '—'}/
+                </span>
+                <input
+                  value={metaDraft.ipaOverride || ''}
+                  onChange={(e) => {
+                    setMetaDraft((p) => ({ ...p, ipaOverride: e.target.value }));
+                    setMetaDirty(true);
+                  }}
+                  placeholder="Optional custom IPA override…"
+                  className="ml-auto h-6 px-2 text-[11px] font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] w-48"
+                />
+              </div>
+
+              {/* Embedded Live Naghada Conjugator Preview (from conjugator/lishan-conjugation.js) */}
+              {showConjugator && paradigm && (
+                <div className="p-3 rounded border border-[#0F5C6E]/30 bg-[#0F5C6E]/5 dark:bg-[#38BDF8]/8 text-xs space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[#0F5C6E] dark:text-[#7DD3FC]">
+                      Live Naghada Conjugation Paradigm ({draftRoot.root})
+                    </span>
+                    <span className="font-mono text-[10px] text-[#6C6960] dark:text-[#8E959E]">
+                      lishan-conjugation.js
+                    </span>
+                  </div>
+                  {paradigm.error ? (
+                    <p className="text-[#6C6960] dark:text-[#9CA3AF]">{paradigm.error}</p>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {paradigm.rows.map((row) => (
+                        <div
+                          key={row.tense}
+                          className="p-2 rounded bg-white dark:bg-[#15181C] border border-[#E4E1D8] dark:border-[#252A30]"
+                        >
+                          <div className="font-semibold text-[11px] text-[#57544C] dark:text-[#9CA3AF] mb-1">
+                            {row.label}
+                          </div>
+                          <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11.5px]">
+                            {row.forms.map((f) => (
+                              <span key={f.morph}>
+                                <span className="text-[#8A867C] mr-1">{f.morph}:</span>
+                                <span className="text-[#171614] dark:text-white">{f.form}</span>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Stems */}
+              <div className="border-t border-[#ECEAE2] dark:border-[#22272E] pt-3 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                    Stems ({draftRoot.stems.length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextStem: RootStem = {
+                        id: '',
+                        stem: 'II',
+                        bases: { realis: '', irrealis: '', past: '', imperative: '' },
+                        meanings: [{ id: '', transitivity: 'transitive', meaning_en: '', meaning_he: '' }],
+                      };
+                      setDraftRoot({ ...draftRoot, stems: [...draftRoot.stems, nextStem] });
+                      setDirty(true);
+                    }}
+                    className="text-xs text-[#0F5C6E] dark:text-[#38BDF8] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add stem
+                  </button>
+                </div>
+
+                {draftRoot.stems.map((st, sIdx) => (
+                  <div
+                    key={st.id || `st-${sIdx}`}
+                    className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5]/60 dark:bg-[#15181C] space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={st.stem}
+                          onChange={(e) => {
+                            const stems = structuredClone(draftRoot.stems);
+                            stems[sIdx].stem = e.target.value;
+                            setDraftRoot({ ...draftRoot, stems });
+                            setDirty(true);
+                          }}
+                          className="h-7 px-2 font-mono font-semibold text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                        >
+                          {STEM_OPTIONS.map((o) => (
+                            <option key={o} value={o}>
+                              Stem {o}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          value={st.pretendant || ''}
+                          onChange={(e) => {
+                            const stems = structuredClone(draftRoot.stems);
+                            stems[sIdx].pretendant = e.target.value || undefined;
+                            setDraftRoot({ ...draftRoot, stems });
+                            setDirty(true);
+                          }}
+                          placeholder="pretendant (e.g. m-d-y)"
+                          className="h-7 px-2 font-mono text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] w-40"
+                        />
+                        <span className="font-mono text-[10.5px] text-[#8A867C]">{st.id || 'NEW'}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDraftRoot({
+                            ...draftRoot,
+                            stems: draftRoot.stems.filter((_, i) => i !== sIdx),
+                          });
+                          setDirty(true);
+                        }}
+                        className="text-[#8A867C] hover:text-red-600 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {/* Bases (realis, irrealis, past, imperative) with form-exact audio buttons */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {(['realis', 'irrealis', 'past', 'imperative'] as const).map((bk) => {
+                        const val = st.bases?.[bk] || '';
+                        const baseAtts =
+                          draftRoot.id && val ? getSlotAttestations(draftRoot.id, 'root_base', val) : [];
+                        return (
+                          <div key={bk}>
+                            <div className="flex items-center justify-between mb-0.5">
+                              <label className="text-[10.5px] font-mono text-[#6C6960] dark:text-[#8E959E]">{bk}</label>
+                              {baseAtts.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => onPlayAttestation(baseAtts[0])}
+                                  className="text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
+                                >
+                                  <Play className="w-2.5 h-2.5 fill-current" />
+                                  {baseAtts.length}
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              value={val}
+                              onChange={(e) => {
+                                const stems = structuredClone(draftRoot.stems);
+                                stems[sIdx].bases = { ...(stems[sIdx].bases || {}), [bk]: e.target.value };
+                                setDraftRoot({ ...draftRoot, stems });
+                                setDirty(true);
+                              }}
+                              className="w-full h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Stem Meanings */}
+                    <div className="space-y-1.5">
+                      {(st.meanings || []).map((m, mIdx) => (
+                        <div key={m.id || `sm-${mIdx}`} className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
+                          <select
+                            value={m.transitivity || 'transitive'}
+                            onChange={(e) => {
+                              const stems = structuredClone(draftRoot.stems);
+                              const list = stems[sIdx].meanings || [];
+                              list[mIdx] = {
+                                ...m,
+                                transitivity: e.target.value,
+                                telicity: e.target.value === 'intransitive' ? m.telicity || 'telic' : undefined,
+                              };
+                              stems[sIdx].meanings = list;
+                              setDraftRoot({ ...draftRoot, stems });
+                              setDirty(true);
+                            }}
+                            className="sm:col-span-2 h-7 px-1 text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                          >
+                            <option value="transitive">trans.</option>
+                            <option value="intransitive">intrans.</option>
+                          </select>
+                          {m.transitivity === 'intransitive' ? (
+                            <select
+                              value={m.telicity || ''}
+                              onChange={(e) => {
+                                const stems = structuredClone(draftRoot.stems);
+                                const list = stems[sIdx].meanings || [];
+                                list[mIdx] = { ...m, telicity: e.target.value || undefined };
+                                stems[sIdx].meanings = list;
+                                setDraftRoot({ ...draftRoot, stems });
+                                setDirty(true);
+                              }}
+                              className="sm:col-span-2 h-7 px-1 text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                            >
+                              <option value="">telicity?</option>
+                              <option value="telic">telic</option>
+                              <option value="atelic">atelic</option>
+                            </select>
+                          ) : (
+                            <div className="hidden sm:block sm:col-span-2 text-[10.5px] font-mono text-[#8A867C] px-1">
+                              {m.id || `#${mIdx + 1}`}
+                            </div>
+                          )}
+                          <input
+                            value={m.meaning_en || ''}
+                            onChange={(e) => {
+                              const stems = structuredClone(draftRoot.stems);
+                              const list = stems[sIdx].meanings || [];
+                              list[mIdx] = { ...m, meaning_en: e.target.value };
+                              stems[sIdx].meanings = list;
+                              setDraftRoot({ ...draftRoot, stems });
+                              setDirty(true);
+                            }}
+                            placeholder="to … (English)"
+                            className="sm:col-span-4 h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                          />
+                          <input
+                            dir="rtl"
+                            value={m.meaning_he || ''}
+                            onChange={(e) => {
+                              const stems = structuredClone(draftRoot.stems);
+                              const list = stems[sIdx].meanings || [];
+                              list[mIdx] = { ...m, meaning_he: e.target.value };
+                              stems[sIdx].meanings = list;
+                              setDraftRoot({ ...draftRoot, stems });
+                              setDirty(true);
+                            }}
+                            placeholder="ל…"
+                            className="sm:col-span-3 h-7 px-2 text-xs font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const stems = structuredClone(draftRoot.stems);
+                              stems[sIdx].meanings = (stems[sIdx].meanings || []).filter((_, i) => i !== mIdx);
+                              setDraftRoot({ ...draftRoot, stems });
+                              setDirty(true);
+                            }}
+                            className="sm:col-span-1 justify-self-end text-[#8A867C] hover:text-red-600 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const stems = structuredClone(draftRoot.stems);
+                          stems[sIdx].meanings = [
+                            ...(stems[sIdx].meanings || []),
+                            { id: '', transitivity: 'transitive', meaning_en: '', meaning_he: '' },
+                          ];
+                          setDraftRoot({ ...draftRoot, stems });
+                          setDirty(true);
+                        }}
+                        className="text-[11px] text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer"
+                      >
+                        + Meaning on Stem {st.stem}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : (
+            <div className="py-12 text-center text-sm text-[#6C6960]">Select a word or root to inspect and edit.</div>
+          )}
+
+          {/* Cross-References (Auto-Reciprocal cf) + Backlinks — Universal ID Resolution */}
+          {((mode === 'word' && draftWord) || (mode === 'root' && draftRoot)) && (
+            <div className="border-t border-[#ECEAE2] dark:border-[#22272E] pt-3 space-y-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                Cross-References (Auto-Reciprocal) & Backlinks
+              </h3>
+              <div className="flex flex-wrap gap-1.5 items-center text-xs">
+                {((mode === 'word' ? draftWord?.cf : draftRoot?.cf) || []).map((c, idx) => {
+                  const id = cfId(c);
+                  const rel = cfRel(c);
+                  return (
+                    <EntityRefLink
+                      key={`${id}-${idx}`}
+                      id={id}
+                      relation={rel}
+                      resolver={resolver}
+                      onJump={(t, tid) => (t === 'word' ? selectWord(tid) : selectRoot(tid))}
+                      onRemove={() => {
+                        if (mode === 'word' && draftWord) {
+                          setDraftWord({ ...draftWord, cf: (draftWord.cf || []).filter((_, i) => i !== idx) });
+                        } else if (mode === 'root' && draftRoot) {
+                          setDraftRoot({ ...draftRoot, cf: (draftRoot.cf || []).filter((_, i) => i !== idx) });
+                        }
+                        setDirty(true);
+                      }}
+                    />
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  value={cfRelInput}
+                  onChange={(e) => setCfRelInput(e.target.value)}
+                  className="h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                >
+                  <option value="">related (cf)</option>
+                  <option value="synonym">synonym</option>
+                  <option value="antonym">antonym</option>
+                </select>
+                <EntitySearchPicker
+                  resolver={resolver}
+                  kind="all"
+                  excludeIds={activeEntryId ? [activeEntryId] : []}
+                  placeholder="Search word or root by headword, gloss, or ID to link…"
+                  onSelect={(ref) => {
+                    const item: CfItem = cfRelInput ? { id: ref.id, relation: cfRelInput } : ref.id;
+                    if (mode === 'word' && draftWord) {
+                      setDraftWord({ ...draftWord, cf: [...(draftWord.cf || []), item] });
+                    } else if (mode === 'root' && draftRoot) {
+                      setDraftRoot({ ...draftRoot, cf: [...(draftRoot.cf || []), item] });
+                    }
+                    setDirty(true);
+                  }}
+                />
+              </div>
+
+              {entryBacklinks.length > 0 && (
+                <div className="text-[11.5px] text-[#6C6960] dark:text-[#8E959E] flex flex-wrap gap-1.5 items-center pt-1">
+                  <span>Referenced by:</span>
+                  {entryBacklinks.map((bl) => (
+                    <EntityRefLink
+                      key={`${bl.id}-${bl.kind}`}
+                      id={bl.id}
+                      relation={bl.kind === 'cf' ? undefined : bl.kind}
+                      resolver={resolver}
+                      compact
+                      onJump={(t, tid) => (t === 'word' ? selectWord(tid) : selectRoot(tid))}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Academic Metadata: Etymology Stratum, Naghada Dialect Feature Tags & SIL RWC Domains */}
+          {((mode === 'word' && draftWord) || (mode === 'root' && draftRoot)) && (
+            <div className="border-t border-[#ECEAE2] dark:border-[#22272E] pt-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                  Academic Classification (Naghada Dialectology & SIL RWC)
+                </h3>
+                {metaDirty && activeEntryId && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveAcademicMetaOnly()}
+                    className="h-6 px-2.5 rounded bg-[#0F5C6E] text-white text-[11px] font-medium cursor-pointer"
+                  >
+                    Save Metadata
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs">
+                <div className="sm:col-span-4">
+                  <label className="block text-[11px] text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Etymological Stratum
+                  </label>
+                  <select
+                    value={metaDraft.etymologyStratum || ''}
+                    onChange={(e) => {
+                      setMetaDraft((p) => ({
+                        ...p,
+                        etymologyStratum: (e.target.value || undefined) as EtymologyStratum | undefined,
+                      }));
+                      setMetaDirty(true);
+                    }}
+                    className="w-full h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                  >
+                    <option value="">Auto / Unspecified</option>
+                    {ETYMOLOGY_STRATA.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-4">
+                  <label className="block text-[11px] text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Comparative Urmia / Mahabad Cognate
+                  </label>
+                  <input
+                    value={metaDraft.comparativeUrmia || ''}
+                    onChange={(e) => {
+                      setMetaDraft((p) => ({ ...p, comparativeUrmia: e.target.value }));
+                      setMetaDirty(true);
+                    }}
+                    placeholder="e.g. Urmia form if different…"
+                    className="w-full h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                  />
+                </div>
+
+                <div className="sm:col-span-4">
+                  <label className="block text-[11px] text-[#6C6960] dark:text-[#8E959E] mb-1">
+                    Linguistic Note
+                  </label>
+                  <input
+                    value={metaDraft.academicNote || ''}
+                    onChange={(e) => {
+                      setMetaDraft((p) => ({ ...p, academicNote: e.target.value }));
+                      setMetaDirty(true);
+                    }}
+                    placeholder="Phonological / register note…"
+                    className="w-full h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">Naghada Dialect Feature Tags</div>
+                <div className="flex flex-wrap gap-1">
+                  {DIALECT_TAG_OPTIONS.map((tag) => {
+                    const active = metaDraft.dialectTags.includes(tag.id);
+                    return (
+                      <button
+                        key={tag.id}
+                        type="button"
+                        onClick={() => {
+                          setMetaDraft((p) => ({
+                            ...p,
+                            dialectTags: active
+                              ? p.dialectTags.filter((x) => x !== tag.id)
+                              : [...p.dialectTags, tag.id],
+                          }));
+                          setMetaDirty(true);
+                        }}
+                        className={`px-2 py-0.5 rounded border text-[11px] transition-colors cursor-pointer ${
+                          active
+                            ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white font-medium'
+                            : 'border-[#D8D4C8] dark:border-[#2C323B] text-[#57544C] dark:text-[#9CA3AF] hover:border-[#0F5C6E]'
+                        }`}
+                      >
+                        {tag.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">SIL Semantic Domains (RWC / NENA)</div>
+                <div className="flex flex-wrap gap-1">
+                  {SEMANTIC_DOMAIN_OPTIONS.map((dom) => {
+                    const active = metaDraft.semanticDomains.includes(dom.id);
+                    return (
+                      <button
+                        key={dom.id}
+                        type="button"
+                        onClick={() => {
+                          setMetaDraft((p) => ({
+                            ...p,
+                            semanticDomains: active
+                              ? p.semanticDomains.filter((x) => x !== dom.id)
+                              : [...p.semanticDomains, dom.id],
+                          }));
+                          setMetaDirty(true);
+                        }}
+                        className={`px-2 py-0.5 rounded border text-[11px] transition-colors cursor-pointer ${
+                          active
+                            ? 'border-[#0F5C6E] bg-[#0F5C6E]/15 text-[#0F5C6E] dark:text-[#38BDF8] font-medium'
+                            : 'border-[#D8D4C8] dark:border-[#2C323B] text-[#57544C] dark:text-[#9CA3AF] hover:border-[#0F5C6E]'
+                        }`}
+                      >
+                        {dom.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Form-Exact Audio Attestations Panel for This Entry */}
+          {entryAttestations.length > 0 && (
+            <div className="border-t border-[#ECEAE2] dark:border-[#22272E] pt-3 space-y-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                Spoken Audio Attestations ({entryAttestations.length})
+              </h3>
+              <div className="divide-y divide-[#ECEAE2] dark:divide-[#22272E] border border-[#E4E1D8] dark:border-[#252A30] rounded">
+                {entryAttestations.map((att) => (
+                  <div key={att.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-semibold text-[#171614] dark:text-white">{att.target.surface}</span>
+                        <span className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
+                          {att.target.formKey ? `${att.target.formKey}` : att.target.kind} · {att.speaker} ·{' '}
+                          {att.startSec.toFixed(1)}s–{att.endSec.toFixed(1)}s
+                        </span>
+                      </div>
+                      {att.contextLd && (
+                        <p className="text-[11.5px] text-[#57544C] dark:text-[#9CA3AF] truncate mt-0.5">
+                          {att.contextLd}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onPlayAttestation(att)}
+                        className="h-6 px-2 rounded bg-[#0F5C6E] text-white inline-flex items-center gap-1 font-mono text-[11px] cursor-pointer"
+                      >
+                        <Play className="w-2.5 h-2.5 fill-current" /> Play
+                      </button>
+                      {att.recordingId && (
+                        <button
+                          type="button"
+                          onClick={() => onJumpToTranscript(att.recordingId, att.segmentId, att.startSec)}
+                          className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
+                        >
+                          Context
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

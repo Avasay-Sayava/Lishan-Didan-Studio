@@ -1,0 +1,687 @@
+import type {
+  AIProviderId,
+  AIProviderStatus,
+  AISettings,
+  Attestation,
+  BatchJobStatus,
+  CoverageReport,
+  DetectorReport,
+  ElicitationItem,
+  EntryAcademicMeta,
+  GitHubSyncStatus,
+  IgtGloss,
+  IgtToken,
+  PrivacyStatus,
+  RootEntry,
+  SpeakerProfile,
+  StagingCandidate,
+  StudioMeta,
+  SurfaceMatch,
+  TranscriptRecording,
+  WordEntry,
+} from '../../shared/types';
+import { localStore } from './localStore';
+
+async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const isFormData = init?.body instanceof FormData;
+  const headers: Record<string, string> = {};
+  if (!isFormData && init?.body) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const res = await fetch(url, {
+    ...init,
+    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+  });
+  const text = await res.text();
+  let data: unknown = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 160)}`);
+  }
+  if (!res.ok) {
+    const errMsg = (data as { error?: string })?.error || `HTTP ${res.status}`;
+    throw new Error(errMsg);
+  }
+  return data as T;
+}
+
+// Build a compact Naghada few-shot grounding snippet from the user's own browser IndexedDB
+// so stateless AI routes stay anchored to Naghada dialect without storing user data on the server.
+function buildFewShotContext(): string {
+  const st = localStore.getState();
+  const wordLines = st.words
+    .slice(0, 10)
+    .map(
+      (w) =>
+        `${w.word} (${w.pos || ''}${w.gender ? ', ' + w.gender : ''}) = EN: ${w.meanings?.[0]?.meaning_en || ''} | HE: ${w.meanings?.[0]?.meaning_he || ''}`,
+    )
+    .join('\n');
+  const rootLines = st.roots
+    .slice(0, 5)
+    .map(
+      (r) =>
+        `${r.root} (${r.stems?.[0]?.stem || 'I'}: realis ${r.stems?.[0]?.bases?.realis || ''}, past ${r.stems?.[0]?.bases?.past || ''}) = ${r.stems?.[0]?.meanings?.[0]?.meaning_en || ''}`,
+    )
+    .join('\n');
+  return [wordLines, rootLines].filter(Boolean).join('\n');
+}
+
+// ---- Client-side Pausable / Cancellable Batch Job Runner (stateless server, local IndexedDB persistence) ----
+const clientJobs = new Map<string, BatchJobStatus>();
+const jobControl = new Map<string, { paused: boolean; cancelled: boolean }>();
+const jobListeners = new Set<(jobs: BatchJobStatus[]) => void>();
+
+function emitJobs() {
+  const list = [...clientJobs.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 20);
+  jobListeners.forEach((fn) => fn(list));
+}
+
+export function subscribeClientJobs(fn: (jobs: BatchJobStatus[]) => void): () => void {
+  jobListeners.add(fn);
+  return () => jobListeners.delete(fn);
+}
+
+async function waitWhilePaused(jobId: string): Promise<boolean> {
+  while (true) {
+    const ctrl = jobControl.get(jobId);
+    if (!ctrl || ctrl.cancelled) return false;
+    if (!ctrl.paused) return true;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
+
+export async function resolvePlayableAudio(ref: {
+  audioUrl?: string;
+  filename?: string;
+  driveFileId?: string;
+}): Promise<string | null> {
+  return localStore.resolvePlayableAudioUrl(ref);
+}
+
+export function clearAudioCache(): void {
+  localStore.clearAudioObjectUrls();
+}
+
+export interface BootstrapPayload {
+  meta: StudioMeta;
+  words: WordEntry[];
+  roots: RootEntry[];
+  transcripts: TranscriptRecording[];
+  attestations: Attestation[];
+  staging: StagingCandidate[];
+  speakers: SpeakerProfile[];
+  igt: IgtGloss[];
+  entryMeta: EntryAcademicMeta[];
+  coverage: CoverageReport;
+  ai: { providers: AIProviderStatus[]; settings: AISettings };
+  jobs: BatchJobStatus[];
+}
+
+export const api = {
+  // ---- Privacy Shield (combines stateless server bundle check + client IndexedDB + Google Drive status) ----
+  privacyStatus: async (): Promise<PrivacyStatus> => {
+    await localStore.ensureLoaded();
+    const [serverCheck, audioStats] = await Promise.all([
+      jsonFetch<{
+        publicBundleClean: boolean;
+        unexpectedPublicFiles: string[];
+        serverStateless: boolean;
+        githubTokenConfigured: boolean;
+        defaultGithubRepo: string;
+        defaultGithubBranch: string;
+      }>('/api/privacy/bundle-check'),
+      localStore.getAudioStats(),
+    ]);
+    const st = localStore.getState();
+    return {
+      publicBundleClean: serverCheck.publicBundleClean,
+      unexpectedPublicFiles: serverCheck.unexpectedPublicFiles,
+      serverStateless: serverCheck.serverStateless,
+      localCache: {
+        wordCount: st.words.length,
+        rootCount: st.roots.length,
+        transcriptCount: st.transcripts.length,
+        attestationCount: st.attestations.length,
+        speakerCount: st.speakers.length,
+        igtCount: st.igt.length,
+        stagingCount: st.staging.length,
+        audioFileCount: audioStats.count,
+        audioBytes: audioStats.bytes,
+      },
+    };
+  },
+
+  wipeLocalCache: async () => localStore.wipeLocalCache(),
+
+  importDataPack: async (payload: {
+    wordsYaml?: string;
+    rootsYaml?: string;
+    transcriptsJson?: string;
+    dismissedJson?: string;
+    attestationsJson?: string;
+    speakersJson?: string;
+    igtJson?: string;
+    entryMetaJson?: string;
+    archiveJson?: string;
+  }) => localStore.importDataPack(payload),
+
+  // ---- Bootstrap / Meta / Undo ----
+  bootstrap: async (): Promise<BootstrapPayload> => {
+    await localStore.ensureLoaded();
+    const st = localStore.getState();
+    let ai: { providers: AIProviderStatus[]; settings: AISettings };
+    try {
+      ai = await jsonFetch<{ providers: AIProviderStatus[]; settings: AISettings }>('/api/ai/providers');
+    } catch {
+      ai = {
+        providers: [],
+        settings: {
+          providerOrder: ['gemini', 'groq', 'zai', 'siliconflow', 'modelscope', 'kilo'],
+          audioProvider: 'gemini',
+          audioModel: 'gemini-3.5-transcribe',
+          providers: {
+            gemini: { enabled: true, model: 'gemini-4-hydrogen' },
+            groq: { enabled: true, model: 'llama-3.3-70b-versatile' },
+            zai: { enabled: true, model: 'glm-4.7-flash' },
+            siliconflow: { enabled: false, model: 'Qwen/Qwen3-8B' },
+            modelscope: { enabled: false, model: 'Qwen/Qwen3.5-35B-A3B' },
+            kilo: { enabled: false, model: 'kilo-auto/free' },
+          },
+        },
+      };
+    }
+
+    return {
+      meta: localStore.getMeta(),
+      words: st.words,
+      roots: st.roots,
+      transcripts: st.transcripts,
+      attestations: st.attestations,
+      staging: st.staging,
+      speakers: st.speakers,
+      igt: st.igt,
+      entryMeta: st.entryMeta,
+      coverage: localStore.computeCoverage(),
+      ai,
+      jobs: [...clientJobs.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 20),
+    };
+  },
+
+  meta: async () => {
+    await localStore.ensureLoaded();
+    return localStore.getMeta();
+  },
+  undo: () => localStore.undo(),
+  redo: () => localStore.redo(),
+
+  // ---- Words & Roots (Per-User Local IndexedDB) ----
+  saveWord: (word: WordEntry) => localStore.saveWord(word),
+  deleteWord: (id: string) => localStore.deleteWord(id),
+  saveRoot: (root: RootEntry) => localStore.saveRoot(root),
+  deleteRoot: (id: string) => localStore.deleteRoot(id),
+  mergeEntries: (entryType: 'word' | 'root', keepId: string, dropId: string) =>
+    localStore.mergeEntries(entryType, keepId, dropId),
+
+  lookupToken: async (q: string) => {
+    await localStore.ensureLoaded();
+    return { token: q, matches: localStore.lookupSurface(q) };
+  },
+
+  // ---- Speakers, IGT, Academic Entry Meta, Coverage ----
+  speakers: async () => {
+    await localStore.ensureLoaded();
+    return localStore.getState().speakers;
+  },
+  saveSpeaker: (profile: Partial<SpeakerProfile> & { name: string }) => localStore.saveSpeaker(profile),
+  deleteSpeaker: (id: string) => localStore.deleteSpeaker(id),
+
+  igtList: async (recordingId?: string) => {
+    await localStore.ensureLoaded();
+    const list = localStore.getState().igt;
+    return recordingId ? list.filter((g) => g.recordingId === recordingId) : list;
+  },
+  saveIgt: (
+    recordingId: string,
+    segmentId: string,
+    body: {
+      tokens: IgtToken[];
+      freeEn: string;
+      freeHe: string;
+      verified: boolean;
+      provider?: string;
+    },
+  ) => localStore.saveIgt(recordingId, segmentId, body),
+  deleteIgt: (id: string) => localStore.deleteIgt(id),
+
+  saveEntryMeta: (entryId: string, body: Omit<EntryAcademicMeta, 'entryId' | 'updatedAt'>) =>
+    localStore.saveEntryMeta(entryId, body),
+
+  coverage: async () => {
+    await localStore.ensureLoaded();
+    return localStore.computeCoverage();
+  },
+
+  // ---- Attestations & Private Local Audio (IndexedDB Blob + Drive Sync) ----
+  saveAttestation: (att: Omit<Attestation, 'id' | 'createdAt'> & { id?: string; createdAt?: string }) =>
+    localStore.saveAttestation(att),
+  deleteAttestation: (id: string) => localStore.deleteAttestation(id),
+
+  previewAutoAttest: async (recordingId?: string) => {
+    await localStore.ensureLoaded();
+    return { proposals: localStore.previewAutoAttestations(recordingId) };
+  },
+
+  applyAutoAttest: async (items: Array<Omit<Attestation, 'id' | 'createdAt'>>) => {
+    const saved: Attestation[] = [];
+    for (const item of items) {
+      const res = await localStore.saveAttestation(item);
+      saved.push(res.attestation);
+    }
+    return { count: saved.length, attestations: saved, meta: localStore.getMeta() };
+  },
+
+  uploadAudio: (file: File | Blob, filename: string) => localStore.saveAudioBlob(file, filename),
+
+  saveTranscript: (rec: TranscriptRecording) => localStore.saveTranscript(rec),
+  createTranscript: (rec: TranscriptRecording) => localStore.saveTranscript(rec),
+
+  // ---- Private Cross-Device Workbench (Staging & Dismissed) ----
+  saveStaging: (item: Partial<StagingCandidate> & { word: string }) => localStore.saveStaging(item),
+  deleteStaging: (id: string) => localStore.deleteStaging(id),
+  clearStaging: () => localStore.clearStaging(),
+  extractWhatsApp: (payload: {
+    text: string;
+    minYear?: number;
+    includeHebrewOnly?: boolean;
+    saveToStaging?: boolean;
+  }) => localStore.extractWhatsApp(payload),
+
+  detectors: () => localStore.runDetectors(),
+  dismissedList: async () => {
+    await localStore.ensureLoaded();
+    return localStore.getState().dismissed;
+  },
+  dismissFlag: (key: string, category: string) => localStore.dismissFlag(key, category),
+  restoreDismissed: (key: string) => localStore.restoreDismissed(key),
+
+  elicitation: async () => {
+    await localStore.ensureLoaded();
+    return { items: localStore.buildElicitationQueue() };
+  },
+
+  // ---- Stateless Multi-Provider AI Routes (Server Proxy) ----
+  aiProviders: () => jsonFetch<{ providers: AIProviderStatus[]; settings: AISettings }>('/api/ai/providers'),
+  saveAISettings: (settings: AISettings) =>
+    jsonFetch<{ providers: AIProviderStatus[]; settings: AISettings }>('/api/ai/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+  aiModels: (provider: AIProviderId, refresh = false) =>
+    jsonFetch<{ provider: AIProviderId; models: string[] }>(
+      `/api/ai/models/${provider}${refresh ? '?refresh=1' : ''}`,
+    ),
+  aiGlossToken: (payload: {
+    token: string;
+    contextLd?: string;
+    contextHe?: string;
+    contextEn?: string;
+    preferredProvider?: AIProviderId;
+  }) =>
+    jsonFetch<{
+      data: {
+        lemma: string;
+        pos: string;
+        gender?: string;
+        meaning_en: string;
+        meaning_he: string;
+        rootGuess?: string;
+        patternGuess?: string;
+        morphologyNote: string;
+      };
+      provider: AIProviderId;
+      model: string;
+    }>('/api/ai/gloss-token', {
+      method: 'POST',
+      body: JSON.stringify({ ...payload, fewShotContext: buildFewShotContext() }),
+    }),
+
+  aiGlossIgt: async (payload: { ld: string; en?: string; he?: string; preferredProvider?: AIProviderId }) => {
+    await localStore.ensureLoaded();
+    const rawTokens = (payload.ld || '')
+      .trim()
+      .split(/\s+/)
+      .flatMap((w) =>
+        w
+          .replace(/^[.,;:!?()"'«»״׳[\]{}]+|[.,;:!?()"'«»״׳[\]{}]+$/g, '')
+          .split('-')
+          .filter(Boolean),
+      );
+    const knownHints = rawTokens.map((tok) => ({
+      token: tok,
+      matches: localStore
+        .lookupSurface(tok)
+        .slice(0, 2)
+        .map((h) => ({
+          entryId: h.entryId,
+          headword: h.headword,
+          glossEn: h.glossEn,
+          slot: h.slot.formKey || h.slot.baseKey || h.slot.kind,
+        })),
+    }));
+    return jsonFetch<{
+      data: { tokens: IgtToken[]; freeEn: string; freeHe: string };
+      provider: AIProviderId;
+      model: string;
+    }>('/api/ai/gloss-igt', {
+      method: 'POST',
+      body: JSON.stringify({ ...payload, knownHints, fewShotContext: buildFewShotContext() }),
+    });
+  },
+
+  aiAutofill: (entryType: 'word' | 'root', draft: Record<string, unknown>, preferredProvider?: AIProviderId) =>
+    jsonFetch<{ data: Record<string, string>; provider: AIProviderId; model: string }>('/api/ai/autofill-entry', {
+      method: 'POST',
+      body: JSON.stringify({ entryType, draft, preferredProvider, fewShotContext: buildFewShotContext() }),
+    }),
+
+  aiTranscribe: (payload: {
+    file?: File | Blob;
+    filename?: string;
+    referenceText?: string;
+    provider?: 'gemini' | 'groq';
+    model?: string;
+  }) => {
+    const fd = new FormData();
+    if (payload.file) fd.append('audio', payload.file, payload.filename || 'clip.mp3');
+    if (payload.referenceText) fd.append('referenceText', payload.referenceText);
+    if (payload.provider) fd.append('provider', payload.provider);
+    if (payload.model) fd.append('model', payload.model);
+    fd.append('fewShotContext', buildFewShotContext());
+    return jsonFetch<{
+      provider: string;
+      model: string;
+      ld: string;
+      en?: string;
+      he?: string;
+      words: Array<{ word: string; start: number; end: number }>;
+    }>('/api/ai/transcribe', { method: 'POST', body: fd });
+  },
+
+  // ---- Client-Driven Batch Jobs (Pausable / Cancellable) ----
+  jobs: async () => [...clientJobs.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 20),
+
+  startTranslateJob: async (recordingId: string, preferredProvider?: AIProviderId): Promise<BatchJobStatus> => {
+    await localStore.ensureLoaded();
+    const rec = localStore.getState().transcripts.find((t) => t.id === recordingId);
+    if (!rec) throw new Error(`Recording "${recordingId}" not found`);
+    const targets = rec.segments.filter((s) => s.ld && (!s.en || !s.he));
+    const now = new Date().toISOString();
+    const job: BatchJobStatus = {
+      id: `job_tr_${Date.now()}`,
+      kind: 'translate_segments',
+      status: targets.length === 0 ? 'completed' : 'running',
+      total: targets.length,
+      completed: 0,
+      failed: 0,
+      currentLabel: targets[0]?.id || 'All segments already translated',
+      startedAt: now,
+      updatedAt: now,
+    };
+    clientJobs.set(job.id, job);
+    jobControl.set(job.id, { paused: false, cancelled: false });
+    emitJobs();
+
+    if (targets.length > 0) {
+      void (async () => {
+        for (const seg of targets) {
+          const ok = await waitWhilePaused(job.id);
+          if (!ok) {
+            job.status = 'cancelled';
+            emitJobs();
+            return;
+          }
+          job.currentLabel = seg.id;
+          emitJobs();
+          try {
+            const res = await jsonFetch<{ data: { en: string; he: string }; provider: AIProviderId; model: string }>(
+              '/api/ai/translate-segment',
+              {
+                method: 'POST',
+                body: JSON.stringify({
+                  ld: seg.ld,
+                  en: seg.en,
+                  he: seg.he,
+                  preferredProvider,
+                  fewShotContext: buildFewShotContext(),
+                }),
+              },
+            );
+            const latest = localStore.getState().transcripts.find((t) => t.id === recordingId);
+            if (latest) {
+              const updated: TranscriptRecording = {
+                ...latest,
+                segments: latest.segments.map((s) =>
+                  s.id === seg.id
+                    ? { ...s, en: s.en || res.data.en || '', he: s.he || res.data.he || '' }
+                    : s,
+                ),
+              };
+              await localStore.saveTranscript(updated);
+            }
+            job.completed++;
+          } catch (err) {
+            job.failed++;
+            job.error = `${seg.id}: ${err instanceof Error ? err.message : String(err)}`;
+          }
+          emitJobs();
+        }
+        job.status = 'completed';
+        emitJobs();
+      })();
+    }
+
+    return job;
+  },
+
+  startEnrichStagingJob: async (preferredProvider?: AIProviderId): Promise<BatchJobStatus> => {
+    await localStore.ensureLoaded();
+    const targets = localStore
+      .getState()
+      .staging.filter((c) => c.status === 'pending' && (!c.meaning_en || !c.meaning_he || !c.pos));
+    const now = new Date().toISOString();
+    const job: BatchJobStatus = {
+      id: `job_stg_${Date.now()}`,
+      kind: 'enrich_staging',
+      status: targets.length === 0 ? 'completed' : 'running',
+      total: targets.length,
+      completed: 0,
+      failed: 0,
+      currentLabel: targets[0]?.word || 'No unenriched staging candidates',
+      startedAt: now,
+      updatedAt: now,
+    };
+    clientJobs.set(job.id, job);
+    jobControl.set(job.id, { paused: false, cancelled: false });
+    emitJobs();
+
+    if (targets.length > 0) {
+      void (async () => {
+        for (const item of targets) {
+          const ok = await waitWhilePaused(job.id);
+          if (!ok) {
+            job.status = 'cancelled';
+            emitJobs();
+            return;
+          }
+          job.currentLabel = item.word;
+          emitJobs();
+          try {
+            const res = await jsonFetch<{
+              data: { word: string; pos: string; gender?: string; meaning_en: string; meaning_he: string; notes?: string };
+              provider: AIProviderId;
+              model: string;
+            }>('/api/ai/enrich-candidate', {
+              method: 'POST',
+              body: JSON.stringify({
+                word: item.word,
+                meaning_en: item.meaning_en,
+                meaning_he: item.meaning_he,
+                source_quote: item.context?.[0] || '',
+                preferredProvider,
+                fewShotContext: buildFewShotContext(),
+              }),
+            });
+            await localStore.saveStaging({
+              ...item,
+              word: res.data.word || item.word,
+              pos: item.pos || res.data.pos,
+              gender: item.gender || res.data.gender,
+              meaning_en: item.meaning_en || res.data.meaning_en,
+              meaning_he: item.meaning_he || res.data.meaning_he,
+            });
+            job.completed++;
+          } catch (err) {
+            job.failed++;
+            job.error = `${item.word}: ${err instanceof Error ? err.message : String(err)}`;
+          }
+          emitJobs();
+        }
+        job.status = 'completed';
+        emitJobs();
+      })();
+    }
+
+    return job;
+  },
+
+  controlJob: async (id: string, action: 'pause' | 'resume' | 'cancel'): Promise<BatchJobStatus> => {
+    const job = clientJobs.get(id);
+    const ctrl = jobControl.get(id);
+    if (!job || !ctrl) throw new Error('Job not found');
+    if (action === 'pause') {
+      ctrl.paused = true;
+      job.status = 'paused';
+    } else if (action === 'resume') {
+      ctrl.paused = false;
+      job.status = 'running';
+    } else {
+      ctrl.cancelled = true;
+      ctrl.paused = false;
+      job.status = 'cancelled';
+    }
+    emitJobs();
+    return job;
+  },
+
+  // ---- Optional Secondary Private GitHub Backup (Stateless Server Proxy, Strictly Private Repos Only) ----
+  githubStatus: async (): Promise<{
+    status: GitHubSyncStatus & { isPrivate: boolean | null; privacyError?: string };
+    patchedBuildYml: string;
+  }> => {
+    await localStore.ensureLoaded();
+    const st = localStore.getState();
+    const res = await jsonFetch<{
+      repo: string;
+      branch: string;
+      tokenConfigured: boolean;
+      isPrivate: boolean | null;
+      privacyError?: string;
+      patchedBuildYml: string;
+    }>('/api/github/status', {
+      method: 'POST',
+      body: JSON.stringify({ repo: st.githubRepo || undefined, branch: st.githubBranch || undefined }),
+    });
+    return {
+      status: {
+        repo: res.repo,
+        branch: res.branch,
+        tokenConfigured: res.tokenConfigured,
+        autoPushEnabled: false,
+        dirtyCount: st.dirtyCount,
+        isPrivate: res.isPrivate,
+        privacyError: res.privacyError,
+      },
+      patchedBuildYml: res.patchedBuildYml,
+    };
+  },
+
+  updateGitHubSettings: async (patch: { repo?: string; branch?: string }) => {
+    await localStore.setGitHubSettings(patch);
+    return api.githubStatus();
+  },
+
+  githubPullPreview: async () => {
+    await localStore.ensureLoaded();
+    const st = localStore.getState();
+    return jsonFetch<{
+      repo: string;
+      branch: string;
+      remoteCommitSha: string;
+      remoteWordsCount: number;
+      remoteRootsCount: number;
+      localWordsCount: number;
+      localRootsCount: number;
+      addedWords: string[];
+      changedWords: string[];
+      addedRoots: string[];
+      changedRoots: string[];
+      isEmptyRepo?: boolean;
+    }>('/api/github/pull-preview', {
+      method: 'POST',
+      body: JSON.stringify({
+        repo: st.githubRepo || undefined,
+        branch: st.githubBranch || undefined,
+        localWords: st.words,
+        localRoots: st.roots,
+      }),
+    });
+  },
+
+  githubPull: async () => {
+    await localStore.ensureLoaded();
+    const st = localStore.getState();
+    const pulled = await jsonFetch<{
+      sha: string;
+      roots: RootEntry[];
+      words: WordEntry[];
+      transcripts?: TranscriptRecording[];
+      attestations?: Attestation[];
+      speakers?: SpeakerProfile[];
+      igt?: IgtGloss[];
+      entryMeta?: EntryAcademicMeta[];
+    }>('/api/github/pull', {
+      method: 'POST',
+      body: JSON.stringify({ repo: st.githubRepo || undefined, branch: st.githubBranch || undefined }),
+    });
+    const applied = await localStore.applyGitHubPullData(pulled);
+    return { sha: pulled.sha, roots: applied.roots, words: applied.words, meta: applied.meta };
+  },
+
+  githubPush: async (payload?: { message?: string; includeStudioData?: boolean }) => {
+    await localStore.ensureLoaded();
+    const st = localStore.getState();
+    const res = await jsonFetch<{ commitSha: string; commitUrl: string; filesCommitted: string[] }>(
+      '/api/github/push',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          repo: st.githubRepo || undefined,
+          branch: st.githubBranch || undefined,
+          message: payload?.message,
+          includeStudioData: payload?.includeStudioData,
+          words: st.words,
+          roots: st.roots,
+          transcripts: st.transcripts,
+          attestations: st.attestations,
+          speakers: st.speakers,
+          igt: st.igt,
+          entryMeta: st.entryMeta,
+        }),
+      },
+    );
+    return { ...res, meta: localStore.getMeta() };
+  },
+
+  importYaml: (payload: { rootsYaml?: string; wordsYaml?: string; apply: boolean }) => localStore.importYaml(payload),
+};

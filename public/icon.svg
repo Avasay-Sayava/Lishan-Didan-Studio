@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="96" fill="#0F5C6E"/>
+  <rect x="28" y="28" width="456" height="456" rx="76" fill="none" stroke="#F6F5F0" stroke-opacity="0.22" stroke-width="6"/>
+  <rect x="176" y="132" width="160" height="14" rx="7" fill="#38BDF8"/>
+  <text x="256" y="318" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-weight="700" font-size="188" letter-spacing="-6" fill="#F6F5F0">LD</text>
+  <text x="256" y="392" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="600" font-size="40" letter-spacing="8" fill="#BAE6FD">NAGHADA</text>
+</svg>

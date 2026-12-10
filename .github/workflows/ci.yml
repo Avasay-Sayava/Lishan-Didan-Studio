@@ -1,0 +1,60 @@
+name: Studio CI & Privacy Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-and-guard:
+    name: Typecheck, Build & Privacy Guard
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Privacy & Secret Leak Guard
+        run: |
+          set -euo pipefail
+          echo "Checking tracked files for secrets or private language data..."
+
+          # 1. Block any tracked .env files (except .env.example)
+          ENV_LEAKS=$(git ls-files | grep -E '(^|/)\.env(\.|$)' | grep -vE '(^|/)\.env\.example$' || true)
+          if [ -n "$ENV_LEAKS" ]; then
+            echo "ERROR: Private .env file tracked in repository:"
+            echo "$ENV_LEAKS"
+            exit 1
+          fi
+
+          # 2. Block any tracked data/, database, or audio recordings
+          DATA_LEAKS=$(git ls-files | grep -iE '(^data/|\.(db|sqlite|sqlite3|mp3|wav|m4a|ogg|opus|webm|flac|aac)$)' || true)
+          if [ -n "$DATA_LEAKS" ]; then
+            echo "ERROR: Private database or audio file tracked in repository:"
+            echo "$DATA_LEAKS"
+            exit 1
+          fi
+
+          # 3. Block private YAML/JSON corpora inside public/ or seed/ (wordnet_antonyms.json is allowed)
+          CORPUS_LEAKS=$(git ls-files public seed | grep -vE '^seed/wordnet_antonyms\.json$' | grep -iE '(\.(ya?ml|json)$|words|roots|transcript|attest|grandma|dismissed|staging)' || true)
+          if [ -n "$CORPUS_LEAKS" ]; then
+            echo "ERROR: Private corpus or staging file detected under public/ or seed/:"
+            echo "$CORPUS_LEAKS"
+            exit 1
+          fi
+
+          echo "Privacy Guard passed: zero secrets, audio, databases, or private lexicon files tracked."
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Production build (client + PWA service worker)
+        run: npm run build

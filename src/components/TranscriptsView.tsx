@@ -1,0 +1,1448 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AudioLines,
+  BookmarkPlus,
+  Check,
+  Edit3,
+  FolderOpen,
+  Languages,
+  Pause,
+  Play,
+  Plus,
+  Repeat,
+  RotateCcw,
+  Sparkles,
+  Timer,
+  Upload,
+  Wand2,
+  X,
+} from 'lucide-react';
+import type {
+  Attestation,
+  BatchJobStatus,
+  IgtGloss,
+  IgtToken,
+  SpeakerProfile,
+  SurfaceMatch,
+  TranscriptRecording,
+  TranscriptSegment,
+  WordTiming,
+} from '../../shared/types';
+import { api, resolvePlayableAudio } from '../lib/api';
+import type { EntityIndex } from '../lib/entityResolver';
+import { EntityRefLink } from './EntityRefLink';
+
+interface TranscriptsViewProps {
+  transcripts: TranscriptRecording[];
+  speakers: SpeakerProfile[];
+  igtList: IgtGloss[];
+  resolver: EntityIndex;
+  localAudioMap: Map<string, string>;
+  onAttachLocalFiles: (files: FileList) => void;
+  focusTarget: { recordingId: string; segmentId?: string; startSec?: number } | null;
+  jobs: BatchJobStatus[];
+  onTranscriptSaved: (rec: TranscriptRecording) => void;
+  onIgtSaved: (igt: IgtGloss) => void;
+  onAttestationSaved: (att: Attestation) => void;
+  onOpenEntry: (type: 'word' | 'root', id: string) => void;
+  onRefreshBootstrap: () => void;
+  onNotify: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+function fmtSec(s: number): string {
+  const m = Math.floor(s / 60);
+  const rem = (s % 60).toFixed(1).padStart(4, '0');
+  return `${m}:${rem}`;
+}
+
+// Split hyphenated Naghada clitic/preposition complexes (e.g. "əm-rēši" -> ["əm", "rēši"])
+// into individually clickable sub-words while preserving proportional timings and visual "-" joiner.
+interface ClickableSubToken {
+  display: string;
+  clean: string;
+  timed?: WordTiming;
+}
+
+function splitHyphenSubTokens(rawText: string, timed?: WordTiming): ClickableSubToken[] {
+  const parts = rawText.split('-');
+  if (parts.length <= 1 || parts.some((p) => p.length === 0)) {
+    const clean = rawText.replace(/^[,.;:!?()[\]"'״׳—–]+|[,.;:!?()[\]"'״׳—–]+$/g, '');
+    return [{ display: rawText, clean, timed }];
+  }
+  const totalChars = Math.max(1, parts.reduce((acc, p) => acc + p.length, 0));
+  const dur = timed ? Math.max(0.05, timed.end - timed.start) : 0;
+  let offset = timed ? timed.start : 0;
+
+  return parts.map((part, idx) => {
+    const clean = part.replace(/^[,.;:!?()[\]"'״׳—–]+|[,.;:!?()[\]"'״׳—–]+$/g, '');
+    let subTimed: WordTiming | undefined;
+    if (timed) {
+      const share = dur * (part.length / totalChars);
+      const start = Number(offset.toFixed(2));
+      const end = idx === parts.length - 1 ? timed.end : Number((offset + share).toFixed(2));
+      offset += share;
+      subTimed = { word: clean || part, start, end, confidence: timed.confidence };
+    }
+    return { display: part, clean, timed: subTimed };
+  });
+}
+
+// Split a sentence into flat atomic tokens (including splitting hyphenated clitics like əm-rēši)
+function splitSentenceForTimingOrIgt(ld: string): string[] {
+  const out: string[] = [];
+  for (const w of (ld || '').split(/\s+/).filter(Boolean)) {
+    const parts = w.split('-').filter(Boolean);
+    if (parts.length > 1) {
+      out.push(...parts);
+    } else {
+      out.push(w);
+    }
+  }
+  return out;
+}
+
+export function TranscriptsView({
+  transcripts,
+  speakers,
+  igtList,
+  resolver,
+  localAudioMap,
+  onAttachLocalFiles,
+  focusTarget,
+  jobs,
+  onTranscriptSaved,
+  onIgtSaved,
+  onAttestationSaved,
+  onOpenEntry,
+  onRefreshBootstrap,
+  onNotify,
+}: TranscriptsViewProps) {
+  const [selectedId, setSelectedId] = useState<string>(focusTarget?.recordingId || transcripts[0]?.id || '');
+  const [visibleSegs, setVisibleSegs] = useState(40);
+  const [editingSegId, setEditingSegId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<TranscriptSegment | null>(null);
+  const [clipUndoStack, setClipUndoStack] = useState<TranscriptRecording[]>([]);
+
+  // Audio deck state
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const [curTime, setCurTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [speed, setSpeed] = useState(1);
+  const [loopSeg, setLoopSeg] = useState<TranscriptSegment | null>(null);
+
+  // M-key manual word timing tapper
+  const [timingSegId, setTimingSegId] = useState<string | null>(null);
+  const [timingTokens, setTimingTokens] = useState<string[]>([]);
+  const [timingIdx, setTimingIdx] = useState(0);
+  const [timingCaptured, setTimingCaptured] = useState<WordTiming[]>([]);
+
+  // Clicked token inspector
+  const [inspected, setInspected] = useState<{
+    token: string;
+    seg: TranscriptSegment;
+    startSec: number;
+    endSec: number;
+    matches: SurfaceMatch[];
+    loading: boolean;
+    aiGloss?: {
+      lemma: string;
+      pos: string;
+      gender?: string;
+      meaning_en: string;
+      meaning_he: string;
+      rootGuess?: string;
+      morphologyNote: string;
+      provider: string;
+    };
+  } | null>(null);
+
+  // Auto-attest preview modal
+  const [autoAttestProposals, setAutoAttestProposals] = useState<
+    Array<{
+      recordingId: string;
+      segmentId: string;
+      speaker: string;
+      startSec: number;
+      endSec: number;
+      token: string;
+      match: SurfaceMatch;
+      contextLd: string;
+      contextHe?: string;
+      contextEn?: string;
+      audioUrl?: string;
+      selected: boolean;
+    }>
+  >([]);
+  const [showAutoAttest, setShowAutoAttest] = useState(false);
+  const [aiAudioBusy, setAiAudioBusy] = useState(false);
+  const [aiAudioProvider, setAiAudioProvider] = useState<'gemini' | 'groq'>('gemini');
+  const [mobileListOpen, setMobileListOpen] = useState(false);
+
+  // Inline Leipzig 4-Tier Interlinear Gloss (IGT) Editor state
+  const [openIgtSegId, setOpenIgtSegId] = useState<string | null>(null);
+  const [igtDraft, setIgtDraft] = useState<{
+    tokens: IgtToken[];
+    freeEn: string;
+    freeHe: string;
+    verified: boolean;
+    provider?: string;
+  } | null>(null);
+  const [igtBusy, setIgtBusy] = useState(false);
+
+  const igtByKey = useMemo(() => new Map(igtList.map((g) => [g.id, g])), [igtList]);
+
+  const selectedRec = useMemo(
+    () => transcripts.find((t) => t.id === selectedId) || transcripts[0],
+    [transcripts, selectedId],
+  );
+
+  // Jump from Glossary attestation context button
+  useEffect(() => {
+    if (focusTarget?.recordingId) {
+      setSelectedId(focusTarget.recordingId);
+      if (focusTarget.startSec !== undefined && audioRef.current) {
+        audioRef.current.currentTime = focusTarget.startSec;
+      }
+    }
+  }, [focusTarget]);
+
+  // Resolve playable audio src (matched session-local file OR IndexedDB blob OR private Google Drive audio/)
+  const sessionAudioSrc = useMemo(() => {
+    if (!selectedRec) return '';
+    const candidates = [
+      selectedRec.id,
+      selectedRec.local_filename,
+      selectedRec.audio_url ? decodeURIComponent(selectedRec.audio_url.split('/').pop() || '') : '',
+    ].filter(Boolean) as string[];
+    for (const c of candidates) {
+      const key = c.toLowerCase();
+      if (localAudioMap.has(key)) return localAudioMap.get(key)!;
+      for (const [k, url] of localAudioMap.entries()) {
+        if (k.includes(key) || key.includes(k.replace(/\.[^.]+$/, ''))) return url;
+      }
+    }
+    return '';
+  }, [selectedRec, localAudioMap]);
+
+  const [resolvedAudioSrc, setResolvedAudioSrc] = useState('');
+  useEffect(() => {
+    let cancelled = false;
+    if (!selectedRec) {
+      setResolvedAudioSrc('');
+      return;
+    }
+    if (sessionAudioSrc) {
+      setResolvedAudioSrc(sessionAudioSrc);
+      return;
+    }
+    void resolvePlayableAudio({
+      audioUrl: selectedRec.audio_url,
+      filename: selectedRec.local_filename,
+      driveFileId: selectedRec.driveFileId,
+    })
+      .then((url) => {
+        if (!cancelled) setResolvedAudioSrc(url || '');
+      })
+      .catch(() => {
+        if (!cancelled) setResolvedAudioSrc('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedRec, sessionAudioSrc]);
+
+  useEffect(() => {
+    const a = audioRef.current;
+    if (!a) return;
+    a.playbackRate = speed;
+  }, [speed, resolvedAudioSrc]);
+
+  // Audio loop + time tracking
+  useEffect(() => {
+    const a = audioRef.current;
+    if (!a) return;
+    const onTime = () => {
+      setCurTime(a.currentTime);
+      if (loopSeg && a.currentTime >= loopSeg.end) {
+        a.currentTime = loopSeg.start;
+      }
+    };
+    const onMeta = () => setDuration(a.duration || 0);
+    const onPlay = () => setPlaying(true);
+    const onPause = () => setPlaying(false);
+    a.addEventListener('timeupdate', onTime);
+    a.addEventListener('loadedmetadata', onMeta);
+    a.addEventListener('play', onPlay);
+    a.addEventListener('pause', onPause);
+    return () => {
+      a.removeEventListener('timeupdate', onTime);
+      a.removeEventListener('loadedmetadata', onMeta);
+      a.removeEventListener('play', onPlay);
+      a.removeEventListener('pause', onPause);
+    };
+  }, [loopSeg, resolvedAudioSrc]);
+
+  // Space to play/pause & M-key manual word timing tapper!
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.code === 'Space' && resolvedAudioSrc) {
+        e.preventDefault();
+        const a = audioRef.current;
+        if (a) a.paused ? void a.play() : a.pause();
+      } else if (e.key.toLowerCase() === 'm' && timingSegId && audioRef.current) {
+        e.preventDefault();
+        const now = Number(audioRef.current.currentTime.toFixed(2));
+        if (timingIdx < timingTokens.length) {
+          setTimingCaptured((prev) => {
+            const copy = [...prev];
+            if (copy.length > 0 && copy[copy.length - 1].end <= copy[copy.length - 1].start) {
+              copy[copy.length - 1] = { ...copy[copy.length - 1], end: Math.max(now, copy[copy.length - 1].start + 0.08) };
+            }
+            copy.push({ word: timingTokens[timingIdx], start: now, end: now + 0.35 });
+            return copy;
+          });
+          setTimingIdx((i) => i + 1);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [resolvedAudioSrc, timingSegId, timingIdx, timingTokens]);
+
+  const seekAndPlay = (sec: number) => {
+    const a = audioRef.current;
+    if (!a || !resolvedAudioSrc) {
+      onNotify('Attach the local audio file or folder first to play.', 'error');
+      return;
+    }
+    a.currentTime = Math.max(0, sec);
+    void a.play();
+  };
+
+  const handleTokenClick = async (token: string, seg: TranscriptSegment, timed?: WordTiming) => {
+    const clean = token.replace(/^[,.;:!?()\[\]"'״׳—–]+|[,.;:!?()\[\]"'״׳—–]+$/g, '');
+    if (!clean) return;
+    const startSec = timed ? timed.start : seg.start;
+    const endSec = timed ? timed.end : seg.end;
+    setInspected({ token: clean, seg, startSec, endSec, matches: [], loading: true });
+    try {
+      const res = await api.lookupToken(clean);
+      setInspected((prev) => (prev && prev.token === clean ? { ...prev, matches: res.matches, loading: false } : prev));
+    } catch {
+      setInspected((prev) => (prev ? { ...prev, loading: false } : prev));
+    }
+  };
+
+  const handlePinAttestation = async (match: SurfaceMatch) => {
+    if (!inspected || !selectedRec) return;
+    try {
+      const { attestation } = await api.saveAttestation({
+        target: match.slot,
+        recordingId: selectedRec.id,
+        segmentId: inspected.seg.id,
+        audioUrl: selectedRec.audio_url,
+        audioFilename: selectedRec.local_filename,
+        driveFileId: selectedRec.driveFileId,
+        startSec: inspected.startSec,
+        endSec: inspected.endSec,
+        speaker: inspected.seg.sender || selectedRec.speaker || 'Naghada speaker',
+        contextLd: inspected.seg.ld,
+        contextHe: inspected.seg.he,
+        contextEn: inspected.seg.en,
+        verified: true,
+      });
+      onAttestationSaved(attestation);
+      onNotify(
+        `Pinned audio cut (${inspected.startSec.toFixed(1)}s–${inspected.endSec.toFixed(1)}s) → ${match.slot.surface} (${match.entryId})`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to pin audio cut', 'error');
+    }
+  };
+
+  const handleAiGlossInspected = async () => {
+    if (!inspected) return;
+    setInspected((p) => (p ? { ...p, loading: true } : p));
+    try {
+      const res = await api.aiGlossToken({
+        token: inspected.token,
+        contextLd: inspected.seg.ld,
+        contextHe: inspected.seg.he,
+        contextEn: inspected.seg.en,
+      });
+      setInspected((p) =>
+        p
+          ? {
+              ...p,
+              loading: false,
+              aiGloss: { ...res.data, provider: `${res.provider}/${res.model}` },
+            }
+          : p,
+      );
+    } catch (err) {
+      setInspected((p) => (p ? { ...p, loading: false } : p));
+      onNotify(err instanceof Error ? err.message : 'AI gloss failed', 'error');
+    }
+  };
+
+  const handleStageInspected = async () => {
+    if (!inspected || !selectedRec) return;
+    try {
+      const g = inspected.aiGloss;
+      await api.saveStaging({
+        word: g?.lemma || inspected.token,
+        entryType: 'word',
+        pos: g?.pos,
+        gender: g?.gender,
+        meaning_en: g?.meaning_en,
+        meaning_he: g?.meaning_he,
+        rootGuess: g?.rootGuess,
+        source: 'transcript',
+        sourceMeta: `${selectedRec.title} · ${inspected.seg.id}`,
+        context: [inspected.seg.ld],
+        status: 'pending',
+      });
+      onRefreshBootstrap();
+      onNotify(`Added "${g?.lemma || inspected.token}" to Staging`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to add to Staging', 'error');
+    }
+  };
+
+  const saveSegmentEdit = async () => {
+    if (!selectedRec || !editDraft) return;
+    setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const nextRec: TranscriptRecording = {
+      ...selectedRec,
+      segments: selectedRec.segments.map((s) => (s.id === editDraft.id ? editDraft : s)),
+    };
+    try {
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      setEditingSegId(null);
+      setEditDraft(null);
+      onNotify(`Saved segment ${editDraft.id}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to save segment', 'error');
+    }
+  };
+
+  const saveManualWordTimings = async () => {
+    if (!selectedRec || !timingSegId) return;
+    setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const nextRec: TranscriptRecording = {
+      ...selectedRec,
+      segments: selectedRec.segments.map((s) => (s.id === timingSegId ? { ...s, words: timingCaptured } : s)),
+    };
+    try {
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      setTimingSegId(null);
+      onNotify(`Saved ${timingCaptured.length} word timestamps`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to save timings', 'error');
+    }
+  };
+
+  const handleClipUndo = async () => {
+    const prev = clipUndoStack[clipUndoStack.length - 1];
+    if (!prev) return;
+    try {
+      const { transcript } = await api.saveTranscript(prev);
+      setClipUndoStack((s) => s.slice(0, -1));
+      onTranscriptSaved(transcript);
+      onNotify('Reverted last clip edit');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Undo failed', 'error');
+    }
+  };
+
+  const handleUploadAndTranscribe = async (file: File) => {
+    if (!selectedRec) return;
+    setAiAudioBusy(true);
+    try {
+      const uploaded = await api.uploadAudio(file, file.name);
+      const refText = selectedRec.segments.map((s) => s.ld).filter(Boolean).join(' ').trim();
+      const res = await api.aiTranscribe({
+        file,
+        filename: file.name,
+        referenceText: refText || undefined,
+        provider: aiAudioProvider,
+      });
+
+      const nextRec: TranscriptRecording = structuredClone(selectedRec);
+      nextRec.audio_url = uploaded.audioUrl;
+      nextRec.local_filename = uploaded.filename;
+      if (nextRec.segments.length === 0) {
+        nextRec.segments = [
+          {
+            id: `${nextRec.id}_00`,
+            start: 0,
+            end: res.words.length ? res.words[res.words.length - 1].end : 30,
+            sender: nextRec.speaker || 'Grandma',
+            language: 'Naghada LD',
+            ld: res.ld,
+            en: res.en,
+            he: res.he,
+            words: res.words,
+          },
+        ];
+      } else {
+        // Attach aligned words to first segment if single-segment or preserve existing segments
+        if (nextRec.segments.length === 1) {
+          nextRec.segments[0].ld = res.ld || nextRec.segments[0].ld;
+          if (res.en && !nextRec.segments[0].en) nextRec.segments[0].en = res.en;
+          if (res.he && !nextRec.segments[0].he) nextRec.segments[0].he = res.he;
+          if (res.words.length) nextRec.segments[0].words = res.words;
+        }
+      }
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      onNotify(`Transcribed & aligned via ${res.provider}/${res.model} (${res.words.length} timed words)`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'AI transcription failed', 'error');
+    } finally {
+      setAiAudioBusy(false);
+    }
+  };
+
+  const handleOpenAutoAttest = async () => {
+    if (!selectedRec) return;
+    try {
+      const res = await api.previewAutoAttest(selectedRec.id);
+      setAutoAttestProposals(res.proposals.map((p) => ({ ...p, selected: true })));
+      setShowAutoAttest(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Auto-attest scan failed', 'error');
+    }
+  };
+
+  const handleApplyAutoAttest = async () => {
+    const chosen = autoAttestProposals.filter((p) => p.selected);
+    if (chosen.length === 0) return;
+    try {
+      const res = await api.applyAutoAttest(
+        chosen.map((p) => ({
+          target: p.match.slot,
+          recordingId: p.recordingId,
+          segmentId: p.segmentId,
+          audioUrl: p.audioUrl,
+          startSec: p.startSec,
+          endSec: p.endSec,
+          speaker: p.speaker,
+          contextLd: p.contextLd,
+          contextHe: p.contextHe,
+          contextEn: p.contextEn,
+          verified: false,
+        })),
+      );
+      setShowAutoAttest(false);
+      onRefreshBootstrap();
+      onNotify(`Auto-linked ${res.count} form-exact audio attestations`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Apply failed', 'error');
+    }
+  };
+
+  const openIgtEditor = (seg: TranscriptSegment) => {
+    if (!selectedRec) return;
+    if (openIgtSegId === seg.id) {
+      setOpenIgtSegId(null);
+      setIgtDraft(null);
+      return;
+    }
+    const existing = igtByKey.get(`${selectedRec.id}::${seg.id}`);
+    if (existing) {
+      setIgtDraft({
+        tokens: structuredClone(existing.tokens),
+        freeEn: existing.freeEn,
+        freeHe: existing.freeHe,
+        verified: existing.verified,
+        provider: existing.provider,
+      });
+    } else {
+      const baseTokens = splitSentenceForTimingOrIgt(seg.ld || '').map((tok) => {
+        const clean = tok.replace(/^[,.;:!?()[\]"'״׳—–]+|[,.;:!?()[\]"'״׳—–]+$/g, '');
+        return { surface: clean || tok, morphemes: clean || tok, gloss: '' };
+      });
+      setIgtDraft({
+        tokens: baseTokens,
+        freeEn: seg.en || '',
+        freeHe: seg.he || '',
+        verified: false,
+      });
+    }
+    setOpenIgtSegId(seg.id);
+  };
+
+  const handleAiGlossIgt = async (seg: TranscriptSegment) => {
+    setIgtBusy(true);
+    try {
+      const res = await api.aiGlossIgt({ ld: seg.ld, en: seg.en, he: seg.he });
+      setIgtDraft({
+        tokens: res.data.tokens || [],
+        freeEn: res.data.freeEn || seg.en || '',
+        freeHe: res.data.freeHe || seg.he || '',
+        verified: false,
+        provider: `${res.provider}/${res.model}`,
+      });
+      onNotify(`Drafted Leipzig IGT via ${res.provider}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'AI IGT glossing failed', 'error');
+    } finally {
+      setIgtBusy(false);
+    }
+  };
+
+  const handleSaveIgt = async (seg: TranscriptSegment) => {
+    if (!selectedRec || !igtDraft) return;
+    setIgtBusy(true);
+    try {
+      const res = await api.saveIgt(selectedRec.id, seg.id, igtDraft);
+      onIgtSaved(res.igt);
+      onNotify(`Saved Leipzig IGT for ${seg.id}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to save IGT', 'error');
+    } finally {
+      setIgtBusy(false);
+    }
+  };
+
+  const activeTranslateJobs = jobs.filter((j) => j.kind === 'translate_segments' && (j.status === 'running' || j.status === 'paused'));
+
+  return (
+    <div className="flex-1 min-h-0 flex overflow-hidden">
+      {/* Left Clip Browser */}
+      <aside
+        className={`${
+          mobileListOpen ? 'flex' : 'hidden md:flex'
+        } w-full md:w-[290px] shrink-0 flex-col border-r border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A]`}
+      >
+        <div className="px-3 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-[#171614] dark:text-white">
+            Recordings <span className="font-mono font-normal opacity-70">{transcripts.length}</span>
+          </span>
+          <label className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap">
+            <FolderOpen className="w-3 h-3" />
+            Attach Audio
+            <input
+              type="file"
+              accept="audio/*"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) onAttachLocalFiles(e.target.files);
+              }}
+            />
+          </label>
+        </div>
+
+        <div className="flex-1 overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#1F242B]">
+          {transcripts.map((rec) => {
+            const active = selectedRec?.id === rec.id;
+            const segCount = rec.segments?.length || 0;
+            const hasUncertain = (rec.segments || []).some((s) => s.ld?.includes('[?]'));
+            return (
+              <button
+                key={rec.id}
+                type="button"
+                onClick={() => {
+                  setSelectedId(rec.id);
+                  setMobileListOpen(false);
+                  setLoopSeg(null);
+                  setTimingSegId(null);
+                }}
+                className={`w-full text-left px-3 py-2 transition-colors cursor-pointer ${
+                  active ? 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12' : 'hover:bg-[#EFECE3]/60 dark:hover:bg-[#1C2026]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-xs text-[#171614] dark:text-white truncate">{rec.title}</span>
+                  <span className="font-mono text-[10px] text-[#6C6960] dark:text-[#8E959E] shrink-0">
+                    {segCount === 0 ? 'untranscribed' : `${segCount} seg`}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate mt-0.5 flex items-center gap-1.5">
+                  <span>{rec.speaker || rec.source || rec.id}</span>
+                  {hasUncertain && <span className="font-mono text-[#B45309] dark:text-[#FBBF24]">· [?]</span>}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </aside>
+
+      {/* Main Transcript & Audio Workspace */}
+      <section className="flex-1 min-w-0 flex flex-col bg-white dark:bg-[#111315] overflow-hidden">
+        {/* Compact Audio Deck + Clip Actions */}
+        {selectedRec && (
+          <div className="px-3 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] space-y-2 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setMobileListOpen((v) => !v)}
+                  className="md:hidden h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer"
+                >
+                  Clips
+                </button>
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-[#171614] dark:text-white truncate">{selectedRec.title}</h2>
+                  <p className="text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate">
+                    {selectedRec.speaker || 'Naghada speaker'} · <span className="font-mono">{selectedRec.id}</span>
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {clipUndoStack.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClipUndo}
+                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" /> Undo
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleOpenAutoAttest}
+                  className="h-7 px-2.5 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Wand2 className="w-3.5 h-3.5" /> Auto-Attest Forms
+                </button>
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await api.startTranslateJob(selectedRec.id);
+                      onRefreshBootstrap();
+                      onNotify('Started background segment translation job');
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : 'Batch translate failed', 'error');
+                    }
+                  }}
+                  className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Languages className="w-3.5 h-3.5" /> Batch Translate
+                </button>
+
+                <div className="inline-flex items-center rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden bg-white dark:bg-[#1E2228]">
+                  <select
+                    value={aiAudioProvider}
+                    onChange={(e) => setAiAudioProvider(e.target.value as 'gemini' | 'groq')}
+                    className="h-7 px-1.5 text-[11px] bg-transparent border-r border-[#D8D4C8] dark:border-[#2C323B]"
+                  >
+                    <option value="gemini">Gemini</option>
+                    <option value="groq">Groq Whisper</option>
+                  </select>
+                  <label className="h-7 px-2.5 text-xs font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-[#EFECE3]/60 dark:hover:bg-[#262B33] whitespace-nowrap">
+                    <Upload className="w-3.5 h-3.5" />
+                    {aiAudioBusy ? 'Processing…' : 'AI Transcribe / Align'}
+                    <input
+                      type="file"
+                      accept="audio/*"
+                      disabled={aiAudioBusy}
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void handleUploadAndTranscribe(f);
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {/* Active Batch Job Progress Strip */}
+            {activeTranslateJobs.map((job) => (
+              <div
+                key={job.id}
+                className="px-2.5 py-1.5 rounded bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12 flex items-center justify-between gap-2 text-xs"
+              >
+                <span className="font-mono text-[11px]">
+                  Batch translate ({job.status}): {job.completed}/{job.total} · {job.currentLabel}
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => api.controlJob(job.id, job.status === 'running' ? 'pause' : 'resume').then(onRefreshBootstrap)}
+                    className="px-2 py-0.5 rounded border border-current text-[11px] cursor-pointer"
+                  >
+                    {job.status === 'running' ? 'Pause' : 'Resume'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => api.controlJob(job.id, 'cancel').then(onRefreshBootstrap)}
+                    className="px-2 py-0.5 rounded border border-current text-[11px] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ))}
+
+            {/* Audio Player Bar */}
+            <div className="flex items-center gap-2 text-xs">
+              <audio ref={audioRef} src={resolvedAudioSrc || undefined} preload="metadata" />
+              <button
+                type="button"
+                disabled={!resolvedAudioSrc}
+                onClick={() => {
+                  const a = audioRef.current;
+                  if (a) a.paused ? void a.play() : a.pause();
+                }}
+                className="h-7 w-7 rounded bg-[#0F5C6E] disabled:opacity-40 text-white inline-flex items-center justify-center shrink-0 cursor-pointer"
+                title="Play / Pause (Space)"
+              >
+                {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+              </button>
+              <button
+                type="button"
+                disabled={!resolvedAudioSrc}
+                onClick={() => audioRef.current && (audioRef.current.currentTime = Math.max(0, audioRef.current.currentTime - 2))}
+                className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] font-mono text-[11px] disabled:opacity-40 cursor-pointer"
+              >
+                -2s
+              </button>
+              <button
+                type="button"
+                disabled={!resolvedAudioSrc}
+                onClick={() => audioRef.current && (audioRef.current.currentTime = audioRef.current.currentTime + 2)}
+                className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] font-mono text-[11px] disabled:opacity-40 cursor-pointer"
+              >
+                +2s
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={duration || 100}
+                step={0.1}
+                value={curTime}
+                disabled={!resolvedAudioSrc}
+                onChange={(e) => {
+                  if (audioRef.current) audioRef.current.currentTime = Number(e.target.value);
+                }}
+                className="flex-1 accent-[#0F5C6E] h-1.5"
+              />
+              <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E] whitespace-nowrap">
+                {fmtSec(curTime)} / {fmtSec(duration)}
+              </span>
+              <select
+                value={speed}
+                onChange={(e) => setSpeed(Number(e.target.value))}
+                className="h-7 px-1 font-mono text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228]"
+              >
+                <option value={0.5}>0.5×</option>
+                <option value={0.75}>0.75×</option>
+                <option value={1}>1.0×</option>
+                <option value={1.25}>1.25×</option>
+              </select>
+              {loopSeg && (
+                <button
+                  type="button"
+                  onClick={() => setLoopSeg(null)}
+                  className="h-7 px-2 rounded bg-[#0F5C6E]/15 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Repeat className="w-3 h-3" /> Loop {loopSeg.id} ×
+                </button>
+              )}
+              {!resolvedAudioSrc && (
+                <span className="text-[11px] text-[#8A867C] hidden sm:inline">
+                  No local audio attached — click Attach Audio or AI Transcribe
+                </span>
+              )}
+            </div>
+
+            {/* M-Key Word Timing Banner */}
+            {timingSegId && (
+              <div className="px-2.5 py-1.5 rounded border border-[#0F5C6E] bg-[#0F5C6E]/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <Timer className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8]" />
+                  <span>
+                    Press <kbd className="px-1.5 py-0.5 rounded bg-white dark:bg-[#1E2228] border font-mono font-semibold">M</kbd> as each word begins:{' '}
+                    <strong className="text-[#0F5C6E] dark:text-[#38BDF8]">
+                      {timingTokens[timingIdx] || 'All words stamped!'}
+                    </strong>{' '}
+                    <span className="font-mono text-[11px]">
+                      ({timingIdx}/{timingTokens.length})
+                    </span>
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={saveManualWordTimings}
+                    className="h-6 px-2.5 rounded bg-[#0F5C6E] text-white text-xs font-medium cursor-pointer"
+                  >
+                    Save Timings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTimingSegId(null)}
+                    className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Segments + Token Inspector Split */}
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+          <div
+            className="flex-1 overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#1F242B]"
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              if (
+                selectedRec &&
+                el.scrollTop + el.clientHeight > el.scrollHeight - 250 &&
+                visibleSegs < selectedRec.segments.length
+              ) {
+                setVisibleSegs((n) => n + 40);
+              }
+            }}
+          >
+            {selectedRec && selectedRec.segments.length === 0 && (
+              <div className="p-8 text-center space-y-2">
+                <AudioLines className="w-8 h-8 mx-auto text-[#8A867C]" />
+                <p className="text-sm font-medium text-[#171614] dark:text-white">
+                  {selectedRec.title} has no transcript segments yet
+                </p>
+                <p className="text-xs text-[#6C6960] dark:text-[#8E959E]">
+                  Use <strong>AI Transcribe / Align</strong> above with Gemini or Groq Whisper to generate Naghada segments & word timings automatically.
+                </p>
+              </div>
+            )}
+
+            {selectedRec?.segments.slice(0, visibleSegs).map((seg) => {
+              const isEditing = editingSegId === seg.id && editDraft;
+              const isActive = resolvedAudioSrc && curTime >= seg.start && curTime <= seg.end;
+              const tokens = seg.words?.length
+                ? seg.words.map((w, i) => ({ text: w.word, timed: w, key: `${seg.id}-w-${i}` }))
+                : (seg.ld || '')
+                    .split(/\s+/)
+                    .filter(Boolean)
+                    .map((t, i) => ({ text: t, timed: undefined, key: `${seg.id}-t-${i}` }));
+
+              return (
+                <div
+                  key={seg.id}
+                  className={`px-4 py-3 space-y-1.5 transition-colors ${
+                    isActive ? 'bg-[#0F5C6E]/6 dark:bg-[#38BDF8]/8' : ''
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[#6C6960] dark:text-[#8E959E]">
+                    <div className="flex items-center gap-2 font-mono">
+                      <button
+                        type="button"
+                        onClick={() => seekAndPlay(seg.start)}
+                        className="inline-flex items-center gap-1 text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        {fmtSec(seg.start)}–{fmtSec(seg.end)}
+                      </button>
+                      <span>{seg.sender || selectedRec.speaker}</span>
+                      <span>· {seg.id}</span>
+                      {seg.words?.length ? <span>· {seg.words.length} timed</span> : null}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setLoopSeg(loopSeg?.id === seg.id ? null : seg)}
+                        title="Loop this segment"
+                        className={`p-1 rounded hover:bg-[#EFECE3] dark:hover:bg-[#1E2228] cursor-pointer ${
+                          loopSeg?.id === seg.id ? 'text-[#0F5C6E] dark:text-[#38BDF8]' : ''
+                        }`}
+                      >
+                        <Repeat className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openIgtEditor(seg)}
+                        title="Leipzig 4-Tier Interlinear Gloss (IGT)"
+                        className={`h-5 px-1.5 rounded border text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer ${
+                          igtByKey.has(`${selectedRec.id}::${seg.id}`)
+                            ? 'border-[#0F5C6E]/50 text-[#0F5C6E] dark:text-[#38BDF8] bg-[#0F5C6E]/8'
+                            : 'border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E]'
+                        }`}
+                      >
+                        IGT{igtByKey.get(`${selectedRec.id}::${seg.id}`)?.verified ? ' ✓' : ''}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTimingSegId(seg.id);
+                          setTimingTokens(splitSentenceForTimingOrIgt(seg.ld || ''));
+                          setTimingIdx(0);
+                          setTimingCaptured([]);
+                          seekAndPlay(seg.start);
+                        }}
+                        title="Tap M-key to stamp exact word timings (splits hyphenated clitics like əm-rēši)"
+                        className="p-1 rounded hover:bg-[#EFECE3] dark:hover:bg-[#1E2228] cursor-pointer"
+                      >
+                        <Timer className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingSegId(seg.id);
+                          setEditDraft(structuredClone(seg));
+                        }}
+                        title="Edit segment"
+                        className="p-1 rounded hover:bg-[#EFECE3] dark:hover:bg-[#1E2228] cursor-pointer"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isEditing ? (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="text-[#6C6960] dark:text-[#8E959E]">Speaker:</span>
+                        {speakers.length > 0 && (
+                          <select
+                            value={speakers.some((sp) => sp.name === editDraft.sender) ? editDraft.sender : ''}
+                            onChange={(e) => {
+                              if (e.target.value) setEditDraft({ ...editDraft, sender: e.target.value });
+                            }}
+                            className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                          >
+                            <option value="">Choose from registry…</option>
+                            {speakers.map((sp) => (
+                              <option key={sp.id} value={sp.name}>
+                                {sp.name} ({sp.accessTier})
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <input
+                          value={editDraft.sender || ''}
+                          onChange={(e) => setEditDraft({ ...editDraft, sender: e.target.value })}
+                          placeholder="Speaker name"
+                          className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] flex-1 max-w-xs"
+                        />
+                      </div>
+                      <textarea
+                        rows={3}
+                        value={editDraft.ld}
+                        onChange={(e) => setEditDraft({ ...editDraft, ld: e.target.value })}
+                        className="w-full p-2 text-xs rounded border border-[#0F5C6E] bg-white dark:bg-[#171A1E]"
+                      />
+                      <textarea
+                        rows={2}
+                        value={editDraft.en || ''}
+                        onChange={(e) => setEditDraft({ ...editDraft, en: e.target.value })}
+                        placeholder="English translation…"
+                        className="w-full p-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                      />
+                      <textarea
+                        dir="rtl"
+                        rows={2}
+                        value={editDraft.he || ''}
+                        onChange={(e) => setEditDraft({ ...editDraft, he: e.target.value })}
+                        placeholder="תרגום עברי…"
+                        className="w-full p-2 text-xs font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                      />
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={saveSegmentEdit}
+                          className="h-7 px-3 rounded bg-[#0F5C6E] text-white text-xs font-medium cursor-pointer"
+                        >
+                          Save Segment
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingSegId(null);
+                            setEditDraft(null);
+                          }}
+                          className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Clickable Naghada Tokens — Hyphen-separated clitics like əm-rēši render as distinct clickable words */}
+                      <div className="text-[13.5px] leading-relaxed flex flex-wrap gap-x-1 gap-y-0.5">
+                        {tokens.map((t) => {
+                          const subTokens = splitHyphenSubTokens(t.text, t.timed);
+                          if (subTokens.length === 1) {
+                            const sub = subTokens[0];
+                            const isUncertain = t.text.includes('[?]');
+                            const isWordPlaying =
+                              sub.timed && resolvedAudioSrc && curTime >= sub.timed.start && curTime <= sub.timed.end;
+                            return (
+                              <button
+                                key={t.key}
+                                type="button"
+                                onClick={() => void handleTokenClick(sub.display, seg, sub.timed)}
+                                className={`px-0.5 rounded transition-colors cursor-pointer ${
+                                  isWordPlaying
+                                    ? 'bg-[#0F5C6E] text-white'
+                                    : isUncertain
+                                      ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
+                                      : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
+                                }`}
+                              >
+                                {sub.display}
+                              </button>
+                            );
+                          }
+
+                          return (
+                            <span key={t.key} className="inline-flex items-baseline">
+                              {subTokens.map((sub, sIdx) => {
+                                const isUncertain = sub.display.includes('[?]');
+                                const isSubPlaying =
+                                  sub.timed && resolvedAudioSrc && curTime >= sub.timed.start && curTime <= sub.timed.end;
+                                return (
+                                  <span key={`${t.key}-h-${sIdx}`} className="inline-flex items-baseline">
+                                    {sIdx > 0 && (
+                                      <span className="text-[#8A867C] select-none px-0">-</span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleTokenClick(sub.display, seg, sub.timed)}
+                                      title={`Inspect "${sub.clean || sub.display}" (part of ${t.text})`}
+                                      className={`px-0.5 rounded transition-colors cursor-pointer ${
+                                        isSubPlaying
+                                          ? 'bg-[#0F5C6E] text-white'
+                                          : isUncertain
+                                            ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
+                                            : 'hover:bg-[#0F5C6E]/15 dark:hover:bg-[#38BDF8]/20 text-[#171614] dark:text-[#ECEEEB]'
+                                      }`}
+                                    >
+                                      {sub.display}
+                                    </button>
+                                  </span>
+                                );
+                              })}
+                            </span>
+                          );
+                        })}
+                      </div>
+                      {seg.en && (
+                        <p className="text-xs text-[#57544C] dark:text-[#9CA3AF] leading-snug">{seg.en}</p>
+                      )}
+                      {seg.he && (
+                        <p dir="rtl" className="text-xs font-hebrew text-[#0F5C6E] dark:text-[#7DD3FC] leading-snug">
+                          {seg.he}
+                        </p>
+                      )}
+
+                      {/* Inline Leipzig 4-Tier Interlinear Gloss (IGT) Editor */}
+                      {openIgtSegId === seg.id && igtDraft && (
+                        <div className="mt-2 p-2.5 rounded border border-[#0F5C6E]/35 bg-[#FAF9F5] dark:bg-[#15181C] space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-[11px] uppercase tracking-wider text-[#0F5C6E] dark:text-[#38BDF8]">
+                              Leipzig 4-Tier Interlinear Gloss (IGT)
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={igtBusy}
+                                onClick={() => void handleAiGlossIgt(seg)}
+                                className="h-6 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                <Sparkles className="w-3 h-3" /> {igtBusy ? 'Drafting…' : 'AI Auto-Gloss'}
+                              </button>
+                              <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={igtDraft.verified}
+                                  onChange={(e) => setIgtDraft({ ...igtDraft, verified: e.target.checked })}
+                                />
+                                Verified
+                              </label>
+                              <button
+                                type="button"
+                                disabled={igtBusy}
+                                onClick={() => void handleSaveIgt(seg)}
+                                className="h-6 px-2.5 rounded bg-[#0F5C6E] text-white text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                              >
+                                Save IGT
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="overflow-x-auto pb-1">
+                            <div className="flex gap-1.5 min-w-max">
+                              {igtDraft.tokens.map((tk, idx) => (
+                                <div
+                                  key={`${seg.id}-igt-${idx}`}
+                                  className="w-32 p-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#111315] space-y-1 shrink-0"
+                                >
+                                  <div className="font-semibold text-[12px] text-[#171614] dark:text-white truncate">
+                                    {tk.surface}
+                                  </div>
+                                  <input
+                                    value={tk.morphemes}
+                                    onChange={(e) => {
+                                      const next = [...igtDraft.tokens];
+                                      next[idx] = { ...tk, morphemes: e.target.value };
+                                      setIgtDraft({ ...igtDraft, tokens: next });
+                                    }}
+                                    placeholder="morph-emes"
+                                    className="w-full h-6 px-1.5 font-mono text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#171A1E]"
+                                  />
+                                  <input
+                                    value={tk.gloss}
+                                    onChange={(e) => {
+                                      const next = [...igtDraft.tokens];
+                                      next[idx] = { ...tk, gloss: e.target.value };
+                                      setIgtDraft({ ...igtDraft, tokens: next });
+                                    }}
+                                    placeholder="GLOSS.1SG"
+                                    className="w-full h-6 px-1.5 font-mono text-[10.5px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#171A1E] text-[#0F5C6E] dark:text-[#7DD3FC]"
+                                  />
+                                  {tk.entryId && (
+                                    <div className="pt-0.5">
+                                      <EntityRefLink
+                                        id={tk.entryId}
+                                        resolver={resolver}
+                                        compact
+                                        showId={false}
+                                        onJump={(t, id) => onOpenEntry(t, id)}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            <input
+                              value={igtDraft.freeEn}
+                              onChange={(e) => setIgtDraft({ ...igtDraft, freeEn: e.target.value })}
+                              placeholder="Free English translation…"
+                              className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                            />
+                            <input
+                              dir="rtl"
+                              value={igtDraft.freeHe}
+                              onChange={(e) => setIgtDraft({ ...igtDraft, freeHe: e.target.value })}
+                              placeholder="תרגום חופשי בעברית…"
+                              className="h-7 px-2 font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Right Token Inspector & Form-Exact Audio Pin Drawer */}
+          {inspected && (
+            <aside className="w-full lg:w-[320px] shrink-0 border-t lg:border-t-0 lg:border-l border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A] p-3 overflow-y-auto space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-base font-semibold text-[#171614] dark:text-white">{inspected.token}</div>
+                  <div className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
+                    {fmtSec(inspected.startSec)}–{fmtSec(inspected.endSec)} · {inspected.seg.id}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInspected(null)}
+                  className="p-1 text-[#6C6960] hover:text-[#171614] dark:hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => seekAndPlay(inspected.startSec)}
+                  className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-xs inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Play className="w-3 h-3 fill-current" /> Play Cut
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAiGlossInspected}
+                  disabled={inspected.loading}
+                  className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <Sparkles className="w-3 h-3" /> {inspected.loading ? 'Glossing…' : 'AI Gloss'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleStageInspected}
+                  className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-xs inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" /> Stage
+                </button>
+              </div>
+
+              {/* Exact Glossary Surface Matches (e.g., axni -> w0385.forms.plural.axni) */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                  Exact Glossary Matches ({inspected.matches.length})
+                </div>
+                {inspected.matches.length === 0 && !inspected.loading && (
+                  <p className="text-xs text-[#6C6960] dark:text-[#8E959E]">
+                    Not yet indexed in words/roots. Use AI Gloss or Stage to capture it.
+                  </p>
+                )}
+                {inspected.matches.map((m, idx) => (
+                  <div
+                    key={`${m.entryId}-${idx}`}
+                    className="p-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#181B20] space-y-1.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <EntityRefLink
+                        id={m.entryId}
+                        resolver={resolver}
+                        compact
+                        onJump={(t, id) => onOpenEntry(t, id)}
+                      />
+                      {m.slot.kind === 'word_form' && (
+                        <span className="text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
+                          {m.slot.formKey}: <strong className="text-[#171614] dark:text-white">{m.slot.surface}</strong>
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handlePinAttestation(m)}
+                      className="w-full h-7 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <BookmarkPlus className="w-3 h-3" />
+                      Pin Audio Cut to exact form "{m.slot.surface}"
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {/* AI Contextual Gloss Result */}
+              {inspected.aiGloss && (
+                <div className="p-2.5 rounded border border-[#0F5C6E]/35 bg-[#0F5C6E]/6 dark:bg-[#38BDF8]/10 space-y-1 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[#171614] dark:text-white">
+                      {inspected.aiGloss.lemma}{' '}
+                      <span className="font-normal text-[#6C6960] dark:text-[#8E959E]">
+                        ({inspected.aiGloss.pos}
+                        {inspected.aiGloss.gender ? `, ${inspected.aiGloss.gender}` : ''})
+                      </span>
+                    </span>
+                    <span className="font-mono text-[10px] opacity-70">{inspected.aiGloss.provider}</span>
+                  </div>
+                  <div>{inspected.aiGloss.meaning_en}</div>
+                  <div dir="rtl" className="font-hebrew text-[#0F5C6E] dark:text-[#7DD3FC]">
+                    {inspected.aiGloss.meaning_he}
+                  </div>
+                  {inspected.aiGloss.morphologyNote && (
+                    <p className="text-[11px] text-[#57544C] dark:text-[#9CA3AF] pt-1">
+                      {inspected.aiGloss.morphologyNote}
+                    </p>
+                  )}
+                </div>
+              )}
+            </aside>
+          )}
+        </div>
+      </section>
+
+      {/* Auto-Attest Batch Preview Modal */}
+      {showAutoAttest && (
+        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl max-h-[80vh] flex flex-col rounded-md border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] shadow-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#E4E1D8] dark:border-[#252A30] flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold">Auto-Attest Form-Exact Audio Cuts</h3>
+                <p className="text-xs text-[#6C6960] dark:text-[#8E959E]">
+                  Matches spoken tokens directly to headwords, inflected sub-forms (e.g. axni → w0385.plural), and verb bases.
+                </p>
+              </div>
+              <button type="button" onClick={() => setShowAutoAttest(false)} className="p-1 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#232830]">
+              {autoAttestProposals.length === 0 ? (
+                <div className="p-8 text-center text-xs text-[#6C6960]">
+                  No new unlinked form matches found in this clip.
+                </div>
+              ) : (
+                autoAttestProposals.map((p, idx) => (
+                  <label
+                    key={`${p.segmentId}-${p.token}-${idx}`}
+                    className="px-4 py-2 flex items-center justify-between gap-3 text-xs hover:bg-[#FAF9F5] dark:hover:bg-[#1C2026] cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={p.selected}
+                        onChange={(e) => {
+                          const next = [...autoAttestProposals];
+                          next[idx] = { ...p, selected: e.target.checked };
+                          setAutoAttestProposals(next);
+                        }}
+                      />
+                      <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold">{p.match.slot.surface}</span>
+                        <span className="text-[#6C6960] dark:text-[#8E959E]">→</span>
+                        <EntityRefLink
+                          id={p.match.entryId}
+                          relation={p.match.slot.formKey || p.match.slot.baseKey || undefined}
+                          resolver={resolver}
+                          compact
+                          onJump={(t, id) => {
+                            setShowAutoAttest(false);
+                            onOpenEntry(t, id);
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E] shrink-0">
+                      {p.speaker} · {fmtSec(p.startSec)}–{fmtSec(p.endSec)}
+                    </span>
+                  </label>
+                ))
+              )}
+            </div>
+            <div className="px-4 py-2.5 border-t border-[#E4E1D8] dark:border-[#252A30] flex items-center justify-between">
+              <span className="text-xs font-mono text-[#6C6960]">
+                {autoAttestProposals.filter((p) => p.selected).length} selected
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAutoAttest(false)}
+                  className="h-7 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleApplyAutoAttest}
+                  className="h-7 px-3 rounded bg-[#0F5C6E] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" /> Link Selected Audio Cuts
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

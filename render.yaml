@@ -1,0 +1,29 @@
+# Render Blueprint — 1-click auto-deploy from your public Lishan-Didan-Studio GitHub repo
+# Recommended over serverless for full 45 MB audio upload & transcription support.
+# API keys are marked sync: false so Render prompts you privately (never committed to GitHub).
+services:
+  - type: web
+    name: naghada-lishan-didan-studio
+    runtime: node
+    plan: free
+    autoDeploy: true
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: ZAI_API_KEY
+        sync: false
+      - key: SILICONFLOW_API_KEY
+        sync: false
+      - key: MODELSCOPE_API_KEY
+        sync: false
+      - key: KILO_API_KEY
+        sync: false
+      - key: GITHUB_TOKEN
+        sync: false

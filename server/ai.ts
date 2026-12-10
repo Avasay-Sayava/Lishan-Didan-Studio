@@ -1,0 +1,569 @@
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import type {
+  AIProviderId,
+  AIProviderStatus,
+  AISettings,
+  WordTiming,
+} from '../shared/types.js';
+import { foldForSearch } from './yaml.js';
+
+interface ProviderMeta {
+  id: AIProviderId;
+  label: string;
+  envVar: string;
+  defaultModel: string;
+  endpoint?: string;
+  modelsEndpoint?: string;
+  supportsAudio: boolean;
+  anonymousAllowed?: boolean;
+  description: string;
+}
+
+export const PROVIDERS: Record<AIProviderId, ProviderMeta> = {
+  gemini: {
+    id: 'gemini',
+    label: 'Google Gemini',
+    envVar: 'GEMINI_API_KEY',
+    defaultModel: 'gemini-4-hydrogen',
+    supportsAudio: true,
+    description: 'Primary structured JSON glossing (gemini-4-hydrogen) & audio transcription (gemini-3.5-transcribe).',
+  },
+  groq: {
+    id: 'groq',
+    label: 'Groq',
+    envVar: 'GROQ_API_KEY',
+    defaultModel: 'llama-3.3-70b-versatile',
+    endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+    modelsEndpoint: 'https://api.groq.com/openai/v1/models',
+    supportsAudio: true,
+    description: 'Fast Whisper audio transcription/alignment (whisper-large-v3) & Llama text models.',
+  },
+  zai: {
+    id: 'zai',
+    label: 'Z.ai',
+    envVar: 'ZAI_API_KEY',
+    defaultModel: 'glm-4.7-flash',
+    endpoint: 'https://api.z.ai/api/paas/v4/chat/completions',
+    modelsEndpoint: 'https://api.z.ai/api/paas/v4/models',
+    supportsAudio: false,
+    description: 'GLM-4.7-Flash OpenAI-compatible text translation & glossing.',
+  },
+  siliconflow: {
+    id: 'siliconflow',
+    label: 'SiliconFlow',
+    envVar: 'SILICONFLOW_API_KEY',
+    defaultModel: 'Qwen/Qwen3-8B',
+    endpoint: 'https://api.siliconflow.cn/v1/chat/completions',
+    modelsEndpoint: 'https://api.siliconflow.cn/v1/models',
+    supportsAudio: false,
+    description: 'OpenAI-compatible Qwen3 / DeepSeek inference API.',
+  },
+  modelscope: {
+    id: 'modelscope',
+    label: 'ModelScope',
+    envVar: 'MODELSCOPE_API_KEY',
+    defaultModel: 'Qwen/Qwen3.5-35B-A3B',
+    endpoint: 'https://api-inference.modelscope.cn/v1/chat/completions',
+    modelsEndpoint: 'https://api-inference.modelscope.cn/v1/models',
+    supportsAudio: false,
+    description: 'ModelScope free inference endpoint (Qwen3.5-35B-A3B).',
+  },
+  kilo: {
+    id: 'kilo',
+    label: 'Kilo Gateway',
+    envVar: 'KILO_API_KEY',
+    defaultModel: 'kilo-auto/free',
+    endpoint: 'https://ai-gateway.kilo.ai/api/v1/chat/completions',
+    modelsEndpoint: 'https://ai-gateway.kilo.ai/api/v1/models',
+    supportsAudio: false,
+    anonymousAllowed: true,
+    description: 'Kilo free route; supports API key or opt-in anonymous route.',
+  },
+};
+
+const ALL_PROVIDER_IDS: AIProviderId[] = ['gemini', 'groq', 'zai', 'siliconflow', 'modelscope', 'kilo'];
+
+export function getDefaultAISettings(): AISettings {
+  return {
+    providerOrder: [...ALL_PROVIDER_IDS],
+    audioProvider: 'gemini',
+    audioModel: 'gemini-3.5-transcribe',
+    providers: {
+      gemini: { enabled: true, model: PROVIDERS.gemini.defaultModel },
+      groq: { enabled: true, model: PROVIDERS.groq.defaultModel },
+      zai: { enabled: true, model: PROVIDERS.zai.defaultModel },
+      siliconflow: { enabled: false, model: PROVIDERS.siliconflow.defaultModel },
+      modelscope: { enabled: false, model: PROVIDERS.modelscope.defaultModel },
+      kilo: { enabled: false, model: PROVIDERS.kilo.defaultModel, anonymousEnabled: false },
+    },
+  };
+}
+
+// Stateless in-memory server defaults (no disk DB; client can also pass settings override)
+let serverAiSettings: AISettings = getDefaultAISettings();
+
+export function saveAISettings(next: Partial<AISettings>): AISettings {
+  const base = serverAiSettings;
+  const order = Array.isArray(next.providerOrder)
+    ? (next.providerOrder.filter((id): id is AIProviderId => id in PROVIDERS) as AIProviderId[])
+    : base.providerOrder;
+  const fullOrder = Array.from(new Set([...order, ...ALL_PROVIDER_IDS]));
+  const mergedProviders = { ...base.providers };
+  if (next.providers) {
+    for (const id of ALL_PROVIDER_IDS) {
+      if (next.providers[id]) {
+        mergedProviders[id] = {
+          enabled: Boolean(next.providers[id].enabled),
+          model: String(next.providers[id].model || PROVIDERS[id].defaultModel),
+          anonymousEnabled: Boolean(next.providers[id].anonymousEnabled),
+        };
+      }
+    }
+  }
+  serverAiSettings = {
+    providerOrder: fullOrder,
+    audioProvider: next.audioProvider === 'groq' ? 'groq' : 'gemini',
+    audioModel: String(next.audioModel || base.audioModel || 'gemini-3.5-transcribe'),
+    providers: mergedProviders,
+  };
+  return serverAiSettings;
+}
+
+const keyCursor: Record<string, number> = {};
+const modelCache = new Map<AIProviderId, { fetchedAt: number; models: string[] }>();
+
+function getEnvKeys(envVar: string): string[] {
+  const raw = process.env[envVar] || process.env[`${envVar}S`] || '';
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && !s.startsWith('MY_'));
+}
+
+function nextKey(provider: AIProviderId): string | null {
+  const keys = getEnvKeys(PROVIDERS[provider].envVar);
+  if (keys.length === 0) return null;
+  const idx = (keyCursor[provider] ?? 0) % keys.length;
+  keyCursor[provider] = idx + 1;
+  return keys[idx];
+}
+
+export function getProviderStatuses(override?: AISettings): { providers: AIProviderStatus[]; settings: AISettings } {
+  const settings = override || serverAiSettings;
+  const list: AIProviderStatus[] = settings.providerOrder.map((id) => {
+    const meta = PROVIDERS[id];
+    const keys = getEnvKeys(meta.envVar);
+    const cfg = settings.providers[id] || { enabled: false, model: meta.defaultModel };
+    const configured = keys.length > 0 || Boolean(meta.anonymousAllowed && cfg.anonymousEnabled);
+    return {
+      id,
+      label: meta.label,
+      configured,
+      enabled: cfg.enabled,
+      model: cfg.model || meta.defaultModel,
+      defaultModel: meta.defaultModel,
+      envVar: meta.envVar,
+      keyCount: keys.length,
+      supportsAudio: meta.supportsAudio,
+      anonymousAllowed: meta.anonymousAllowed,
+      anonymousEnabled: cfg.anonymousEnabled,
+      description: meta.description,
+    };
+  });
+  return { providers: list, settings };
+}
+
+export async function fetchProviderModels(providerId: AIProviderId, forceRefresh = false): Promise<string[]> {
+  if (!(providerId in PROVIDERS)) {
+    throw new Error(`Unknown AI provider: ${providerId}`);
+  }
+  const cached = modelCache.get(providerId);
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < 5 * 60 * 1000) {
+    return cached.models;
+  }
+
+  const meta = PROVIDERS[providerId];
+  let models: string[] = [meta.defaultModel];
+
+  if (providerId === 'gemini') {
+    models = ['gemini-4-hydrogen', 'gemini-3.5-transcribe', 'gemini-3.5-flash-lite'];
+  } else if (meta.modelsEndpoint) {
+    const key = nextKey(providerId);
+    const canAnon = meta.anonymousAllowed && serverAiSettings.providers[providerId]?.anonymousEnabled;
+    if (key || canAnon) {
+      try {
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (key) headers.Authorization = `Bearer ${key}`;
+        const res = await fetch(meta.modelsEndpoint, { headers, signal: AbortSignal.timeout(8000) });
+        if (res.ok) {
+          const body = (await res.json()) as { data?: Array<{ id: string }> };
+          const fetched = (body.data || []).map((m) => m.id).filter(Boolean);
+          if (fetched.length > 0) {
+            models = Array.from(new Set([meta.defaultModel, ...fetched])).slice(0, 80);
+          }
+        }
+      } catch {
+        // Keep defaults on transient network error
+      }
+    }
+    if (providerId === 'groq') {
+      models = Array.from(
+        new Set([
+          meta.defaultModel,
+          'whisper-large-v3',
+          'whisper-large-v3-turbo',
+          'llama-3.1-8b-instant',
+          ...models,
+        ]),
+      );
+    }
+  }
+
+  modelCache.set(providerId, { fetchedAt: Date.now(), models });
+  return models;
+}
+
+export function extractJsonFromText<T>(raw: string): T {
+  const cleaned = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/```json\s*/gi, '')
+    .replace(/```\s*/g, '')
+    .trim();
+
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstObj = cleaned.indexOf('{');
+    const lastObj = cleaned.lastIndexOf('}');
+    const firstArr = cleaned.indexOf('[');
+    const lastArr = cleaned.lastIndexOf(']');
+
+    if (firstObj !== -1 && lastObj > firstObj && (firstArr === -1 || firstObj < firstArr)) {
+      return JSON.parse(cleaned.slice(firstObj, lastObj + 1)) as T;
+    }
+    if (firstArr !== -1 && lastArr > firstArr) {
+      return JSON.parse(cleaned.slice(firstArr, lastArr + 1)) as T;
+    }
+    throw new Error('Model did not return valid JSON');
+  }
+}
+
+// Stateless Naghada system prompt; accepts optional client-supplied few-shot samples from the caller's own local workspace
+function buildNaghadaContextPrompt(fewShotContext?: string): string {
+  const extra = fewShotContext && fewShotContext.trim()
+    ? `\n\nSample attested Naghada entries from the user's current lexicon:\n${fewShotContext.slice(0, 2000)}`
+    : '';
+
+  return `You are an expert computational linguist specializing in **Naghada (Naqadeh / Solduz) Jewish Neo-Aramaic (Lishan Didan)** — specifically the Naghada dialect, NOT Urmia and NOT Christian NENA.
+Orthography rules:
+- Use '+' before emphatic segments (e.g. +a, +r), '∅' for weak/zero radical, 'ə' for schwa, macrons ā ē ī ū ō, and consonants š č ž ṣ ṭ ġ/γ ḥ ʿ ʾ.
+- Respect Naghada features (e.g., axni/axnan 'we', ge/g- 'in', x-d-r 'become', annexed/construct forms, hyphenated clitics such as əm-rēši = əm + rēši).
+- Keep Hebrew glosses concise and natural in modern Israeli Hebrew.${extra}`;
+}
+
+async function callGeminiText(
+  prompt: string,
+  model: string,
+  expectJson: boolean,
+  fewShotContext?: string,
+): Promise<string> {
+  const apiKey = nextKey('gemini');
+  if (!apiKey) throw new Error('GEMINI_API_KEY is not configured');
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  const config: Record<string, unknown> = {
+    systemInstruction: buildNaghadaContextPrompt(fewShotContext),
+  };
+  if (expectJson) {
+    config.responseMimeType = 'application/json';
+  }
+  if (model === 'gemini-4-hydrogen') {
+    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+  }
+
+  const resp = await ai.models.generateContent({
+    model,
+    contents: prompt,
+    config,
+  });
+  return resp.text || '';
+}
+
+async function callOpenAICompatible(
+  providerId: AIProviderId,
+  prompt: string,
+  model: string,
+  expectJson: boolean,
+  settings: AISettings,
+  fewShotContext?: string,
+): Promise<string> {
+  const meta = PROVIDERS[providerId];
+  const key = nextKey(providerId);
+  const canAnon = meta.anonymousAllowed && settings.providers[providerId]?.anonymousEnabled;
+
+  if (!key && !canAnon) {
+    throw new Error(`${meta.label} (${meta.envVar}) is not configured`);
+  }
+  if (!meta.endpoint) throw new Error(`${meta.label} has no text endpoint`);
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (key) headers.Authorization = `Bearer ${key}`;
+
+  const body: Record<string, unknown> = {
+    model,
+    messages: [
+      { role: 'system', content: buildNaghadaContextPrompt(fewShotContext) },
+      { role: 'user', content: prompt },
+    ],
+  };
+  if (expectJson) {
+    body.response_format = { type: 'json_object' };
+  }
+
+  const res = await fetch(meta.endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(45000),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`${meta.label} HTTP ${res.status}: ${errText.slice(0, 220)}`);
+  }
+
+  const json = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = json.choices?.[0]?.message?.content || '';
+  if (!content) throw new Error(`${meta.label} returned empty response`);
+  return content;
+}
+
+export async function runAITextTask<T = unknown>(options: {
+  prompt: string;
+  expectJson?: boolean;
+  preferredProvider?: AIProviderId;
+  fewShotContext?: string;
+}): Promise<{ data: T; provider: AIProviderId; model: string }> {
+  const { providers, settings } = getProviderStatuses();
+  const ordered = options.preferredProvider
+    ? [
+        ...providers.filter((p) => p.id === options.preferredProvider),
+        ...providers.filter((p) => p.id !== options.preferredProvider && p.enabled && p.configured),
+      ]
+    : providers.filter((p) => p.enabled && p.configured);
+
+  if (ordered.length === 0) {
+    throw new Error('No AI providers are enabled and configured. Check Secrets or Provider Settings.');
+  }
+
+  const errors: string[] = [];
+  for (const p of ordered) {
+    const model = settings.providers[p.id]?.model || p.defaultModel;
+    try {
+      const raw =
+        p.id === 'gemini'
+          ? await callGeminiText(options.prompt, model, Boolean(options.expectJson), options.fewShotContext)
+          : await callOpenAICompatible(
+              p.id,
+              options.prompt,
+              model,
+              Boolean(options.expectJson),
+              settings,
+              options.fewShotContext,
+            );
+
+      const data = options.expectJson ? extractJsonFromText<T>(raw) : (raw as unknown as T);
+      return { data, provider: p.id, model };
+    } catch (err) {
+      errors.push(`${p.label}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  throw new Error(`All enabled AI providers failed: ${errors.join(' | ')}`);
+}
+
+// Fuzzy SequenceMatcher-style alignment mapping Whisper word timestamps onto reference Naghada transcript words
+function alignWordsToReference(whisperWords: WordTiming[], referenceText: string): WordTiming[] {
+  const refTokens = referenceText
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (refTokens.length === 0) return whisperWords;
+  if (whisperWords.length === 0) return [];
+
+  const norm = (s: string) => foldForSearch(s);
+  const out: WordTiming[] = [];
+  const ratio = whisperWords.length / refTokens.length;
+
+  for (let i = 0; i < refTokens.length; i++) {
+    const target = norm(refTokens[i]);
+    const approx = Math.min(whisperWords.length - 1, Math.floor(i * ratio));
+    let bestIdx = approx;
+    let bestScore = -1;
+
+    const winStart = Math.max(0, approx - 3);
+    const winEnd = Math.min(whisperWords.length - 1, approx + 3);
+    for (let j = winStart; j <= winEnd; j++) {
+      const cand = norm(whisperWords[j].word);
+      let score = 0;
+      if (cand === target) score = 3;
+      else if (cand.startsWith(target.slice(0, 2)) || target.startsWith(cand.slice(0, 2))) score = 1.5;
+      else score = 1 / (1 + Math.abs(j - approx));
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = j;
+      }
+    }
+    const w = whisperWords[bestIdx];
+    out.push({
+      word: refTokens[i],
+      start: Number(w.start.toFixed(2)),
+      end: Number(Math.max(w.end, w.start + 0.08).toFixed(2)),
+      confidence: bestScore >= 3 ? 0.95 : 0.7,
+    });
+  }
+  return out;
+}
+
+export async function transcribeOrAlignAudio(options: {
+  audioBuffer: Buffer;
+  mimeType: string;
+  filename: string;
+  referenceText?: string;
+  provider?: 'gemini' | 'groq';
+  model?: string;
+  fewShotContext?: string;
+}): Promise<{
+  provider: string;
+  model: string;
+  ld: string;
+  en?: string;
+  he?: string;
+  words: WordTiming[];
+}> {
+  const provider = options.provider || serverAiSettings.audioProvider || 'gemini';
+
+  if (provider === 'groq') {
+    const key = nextKey('groq');
+    if (!key) throw new Error('GROQ_API_KEY is not configured');
+    const model = options.model || 'whisper-large-v3';
+    const form = new FormData();
+    const blob = new Blob([new Uint8Array(options.audioBuffer)], { type: options.mimeType || 'audio/mpeg' });
+    form.append('file', blob, options.filename || 'clip.mp3');
+    form.append('model', model);
+    form.append('response_format', 'verbose_json');
+    form.append('timestamp_granularities[]', 'word');
+    if (options.referenceText) {
+      form.append('prompt', options.referenceText.slice(0, 400));
+    }
+
+    const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}` },
+      body: form,
+      signal: AbortSignal.timeout(90000),
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`Groq Whisper HTTP ${res.status}: ${txt.slice(0, 220)}`);
+    }
+    const json = (await res.json()) as {
+      text?: string;
+      words?: Array<{ word: string; start: number; end: number }>;
+    };
+    const rawWords: WordTiming[] = (json.words || []).map((w) => ({
+      word: w.word,
+      start: Number(w.start || 0),
+      end: Number(w.end || 0),
+    }));
+    const aligned = options.referenceText
+      ? alignWordsToReference(rawWords, options.referenceText)
+      : rawWords;
+
+    return {
+      provider: 'groq',
+      model,
+      ld: options.referenceText || json.text || '',
+      words: aligned,
+    };
+  }
+
+  // Gemini audio transcription / alignment
+  const apiKey = nextKey('gemini');
+  if (!apiKey) throw new Error('GEMINI_API_KEY is not configured');
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  const base64Audio = options.audioBuffer.toString('base64');
+  const model = options.referenceText ? 'gemini-4-hydrogen' : options.model || 'gemini-3.5-transcribe';
+
+  const prompt = options.referenceText
+    ? `Listen carefully to this Naghada Jewish Neo-Aramaic (Lishan Didan) audio clip.
+Align the spoken audio to this reference transcript and estimate start/end seconds for each word, plus English and Hebrew translations.
+Reference transcript:
+${options.referenceText}
+
+Return ONLY valid JSON:
+{
+  "ld": "cleaned Naghada transcript",
+  "en": "natural English translation",
+  "he": "natural Hebrew translation",
+  "words": [{"word": "token", "start": 0.0, "end": 0.45}]
+}`
+    : `Transcribe this Naghada Jewish Neo-Aramaic (Lishan Didan) recording (note speakers may code-switch with Hebrew or Persian).
+Use Naghada Latin transcription (ə, š, č, ž, ṣ, ṭ, ā, ē, ī, ō, ū, + for emphatic) and mark uncertain words with [?].
+Return ONLY valid JSON:
+{
+  "ld": "Naghada Lishan Didan transcript",
+  "en": "English translation",
+  "he": "Hebrew translation",
+  "words": [{"word": "token", "start": 0.0, "end": 0.45}]
+}`;
+
+  const config: Record<string, unknown> = {
+    systemInstruction: buildNaghadaContextPrompt(options.fewShotContext),
+    responseMimeType: 'application/json',
+  };
+  if (model === 'gemini-4-hydrogen') {
+    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+  }
+
+  const resp = await ai.models.generateContent({
+    model,
+    contents: [
+      {
+        inlineData: {
+          mimeType: options.mimeType || 'audio/mpeg',
+          data: base64Audio,
+        },
+      },
+      prompt,
+    ],
+    config,
+  });
+
+  const parsed = extractJsonFromText<{
+    ld?: string;
+    en?: string;
+    he?: string;
+    words?: WordTiming[];
+  }>(resp.text || '{}');
+
+  return {
+    provider: 'gemini',
+    model,
+    ld: parsed.ld || options.referenceText || '',
+    en: parsed.en,
+    he: parsed.he,
+    words: Array.isArray(parsed.words) ? parsed.words : [],
+  };
+}

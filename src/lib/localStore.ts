@@ -1,0 +1,1768 @@
+import type {
+  Attestation,
+  CfItem,
+  CoverageReport,
+  DetectorCfGap,
+  DetectorDuplicate,
+  DetectorReport,
+  DetectorRootMatch,
+  DetectorSchemaIssue,
+  DetectorUnindexedToken,
+  ElicitationItem,
+  EntryAcademicMeta,
+  IgtGloss,
+  RootEntry,
+  SpeakerProfile,
+  StagingCandidate,
+  StudioMeta,
+  SurfaceMatch,
+  TargetSlot,
+  TranscriptRecording,
+  WordEntry,
+} from '../../shared/types';
+import {
+  assignCanonicalIds,
+  dumpCanonicalYaml,
+  extractConsonantSkeleton,
+  foldForSearch,
+  nextId,
+  normalizeOrthography,
+  parseRootsYaml,
+  parseWordsYaml,
+  sortRootsInPlace,
+  sortWordsInPlace,
+} from '../../server/yaml';
+import { computeCoverageReport } from '../../server/coverage';
+import {
+  filterByPrivacyTier,
+  generateBibTex,
+  generateCitationCff,
+  generateElanEaf,
+  generateLatexSource,
+  generateLiftXml,
+  generatePreservationBundle,
+} from '../../server/exportArchive';
+import { downloadDriveAudioBlob, type DrivePullResult, type DriveSyncSnapshot } from './googleDrive';
+
+const IDB_NAME = 'naghada_ld_studio_v2';
+const IDB_VERSION = 1;
+const STORE_WORKSPACE = 'workspace';
+const STORE_AUDIO = 'audio_blobs';
+
+export interface LocalAudioRecord {
+  filename: string;
+  blob: Blob;
+  mimeType: string;
+  bytes: number;
+  driveFileId?: string;
+  dirty: boolean;
+  updatedAt: string;
+}
+
+export interface WorkspaceState {
+  words: WordEntry[];
+  roots: RootEntry[];
+  transcripts: TranscriptRecording[];
+  attestations: Attestation[];
+  speakers: SpeakerProfile[];
+  igt: IgtGloss[];
+  entryMeta: EntryAcademicMeta[];
+  staging: StagingCandidate[];
+  dismissed: Array<{ key: string; category: string; created_at: string }>;
+  dirtyCount: number;
+  lastDriveSyncAt?: string;
+  driveFolderId?: string;
+  driveFolderUrl?: string;
+  driveAudioIndex: Record<string, { fileId: string; name: string; mimeType: string; size: number }>;
+  githubRepo: string;
+  githubBranch: string;
+}
+
+interface HistorySnapshot {
+  action: string;
+  words: WordEntry[];
+  roots: RootEntry[];
+  transcripts: TranscriptRecording[];
+  attestations: Attestation[];
+}
+
+function emptyWorkspace(): WorkspaceState {
+  return {
+    words: [],
+    roots: [],
+    transcripts: [],
+    attestations: [],
+    speakers: [],
+    igt: [],
+    entryMeta: [],
+    staging: [],
+    dismissed: [],
+    dirtyCount: 0,
+    driveAudioIndex: {},
+    githubRepo: '',
+    githubBranch: 'main',
+  };
+}
+
+function getCfId(item: CfItem): string {
+  return typeof item === 'string' ? item : item.id;
+}
+
+function isCfOneWay(item: CfItem): boolean {
+  return typeof item === 'object' && Boolean(item.one_way);
+}
+
+function openIdb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_WORKSPACE)) {
+        db.createObjectStore(STORE_WORKSPACE);
+      }
+      if (!db.objectStoreNames.contains(STORE_AUDIO)) {
+        db.createObjectStore(STORE_AUDIO, { keyPath: 'filename' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error('IndexedDB unavailable'));
+  });
+}
+
+async function idbGet<T>(storeName: string, key: string): Promise<T | undefined> {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).get(key);
+    req.onsuccess = () => resolve(req.result as T | undefined);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGetAll<T>(storeName: string): Promise<T[]> {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).getAll();
+    req.onsuccess = () => resolve((req.result || []) as T[]);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPut(storeName: string, value: unknown, key?: string): Promise<void> {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    if (key !== undefined) tx.objectStore(storeName).put(value, key);
+    else tx.objectStore(storeName).put(value);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbClear(storeName: string): Promise<void> {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    tx.objectStore(storeName).clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+class LocalStudioStore {
+  private state: WorkspaceState = emptyWorkspace();
+  private loaded = false;
+  private undoStack: HistorySnapshot[] = [];
+  private redoStack: HistorySnapshot[] = [];
+  private audioUrlCache = new Map<string, string>();
+  private wordnetAntonyms: Record<string, string[]> = {};
+  private antonymsLoaded = false;
+
+  async ensureLoaded(): Promise<WorkspaceState> {
+    if (this.loaded) return this.state;
+    try {
+      const saved = await idbGet<WorkspaceState>(STORE_WORKSPACE, 'state');
+      if (saved) {
+        this.state = {
+          ...emptyWorkspace(),
+          ...saved,
+          driveAudioIndex: saved.driveAudioIndex || {},
+        };
+      }
+    } catch {
+      this.state = emptyWorkspace();
+    }
+    this.loaded = true;
+    return this.state;
+  }
+
+  private async persist(): Promise<void> {
+    await idbPut(STORE_WORKSPACE, this.state, 'state');
+  }
+
+  private pushUndo(action: string) {
+    this.undoStack.push({
+      action,
+      words: structuredClone(this.state.words),
+      roots: structuredClone(this.state.roots),
+      transcripts: structuredClone(this.state.transcripts),
+      attestations: structuredClone(this.state.attestations),
+    });
+    if (this.undoStack.length > 35) this.undoStack.shift();
+    this.redoStack = [];
+  }
+
+  async loadWordnetAntonyms(): Promise<Record<string, string[]>> {
+    if (this.antonymsLoaded) return this.wordnetAntonyms;
+    try {
+      const res = await fetch('/api/wordnet-antonyms');
+      if (res.ok) {
+        this.wordnetAntonyms = (await res.json()) as Record<string, string[]>;
+      }
+    } catch {
+      // non-fatal
+    }
+    this.antonymsLoaded = true;
+    return this.wordnetAntonyms;
+  }
+
+  getState(): WorkspaceState {
+    return this.state;
+  }
+
+  getMeta(): StudioMeta {
+    const pendingStaging = this.state.staging.filter((s) => s.status === 'pending').length;
+    return {
+      dbEngine: 'Browser IndexedDB (Private Per-Device) + Google Drive Vault',
+      dbPath: this.state.driveFolderId ? 'Google Drive · Naghada Lishan Didan Vault' : 'Local Browser Workspace',
+      wordCount: this.state.words.length,
+      rootCount: this.state.roots.length,
+      transcriptCount: this.state.transcripts.length,
+      attestationCount: this.state.attestations.length,
+      stagingPendingCount: pendingStaging,
+      canUndo: this.undoStack.length > 0,
+      canRedo: this.redoStack.length > 0,
+      undoLabel: this.undoStack[this.undoStack.length - 1]?.action,
+      github: {
+        repo: this.state.githubRepo,
+        branch: this.state.githubBranch || 'main',
+        tokenConfigured: false,
+        dirtyCount: this.state.dirtyCount,
+        autoPushEnabled: false,
+        lastSyncedAt: this.state.lastDriveSyncAt,
+      },
+    };
+  }
+
+  async undo(): Promise<{ ok: boolean; action?: string; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const prev = this.undoStack.pop();
+    if (!prev) return { ok: false, meta: this.getMeta() };
+    this.redoStack.push({
+      action: prev.action,
+      words: structuredClone(this.state.words),
+      roots: structuredClone(this.state.roots),
+      transcripts: structuredClone(this.state.transcripts),
+      attestations: structuredClone(this.state.attestations),
+    });
+    this.state.words = prev.words;
+    this.state.roots = prev.roots;
+    this.state.transcripts = prev.transcripts;
+    this.state.attestations = prev.attestations;
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, action: prev.action, meta: this.getMeta() };
+  }
+
+  async redo(): Promise<{ ok: boolean; action?: string; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const next = this.redoStack.pop();
+    if (!next) return { ok: false, meta: this.getMeta() };
+    this.undoStack.push({
+      action: next.action,
+      words: structuredClone(this.state.words),
+      roots: structuredClone(this.state.roots),
+      transcripts: structuredClone(this.state.transcripts),
+      attestations: structuredClone(this.state.attestations),
+    });
+    this.state.words = next.words;
+    this.state.roots = next.roots;
+    this.state.transcripts = next.transcripts;
+    this.state.attestations = next.attestations;
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, action: next.action, meta: this.getMeta() };
+  }
+
+  private ensureReciprocalCf(sourceId: string, cfs?: CfItem[]) {
+    for (const item of cfs || []) {
+      const targetId = getCfId(item);
+      if (!targetId || targetId === sourceId || isCfOneWay(item)) continue;
+      const relation = typeof item === 'object' ? item.relation : undefined;
+      const reciprocal: CfItem = relation ? { id: sourceId, relation } : sourceId;
+      const tw = this.state.words.find((w) => w.id === targetId);
+      if (tw) {
+        if (!(tw.cf || []).some((c) => getCfId(c) === sourceId)) {
+          tw.cf = [...(tw.cf || []), reciprocal];
+        }
+        continue;
+      }
+      const tr = this.state.roots.find((r) => r.id === targetId);
+      if (tr) {
+        if (!(tr.cf || []).some((c) => getCfId(c) === sourceId)) {
+          tr.cf = [...(tr.cf || []), reciprocal];
+        }
+      }
+    }
+  }
+
+  async saveWord(input: WordEntry): Promise<{ word: WordEntry; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const isNew = !input.id || !this.state.words.some((w) => w.id === input.id);
+    const id = input.id || nextId(this.state.words, 'w');
+    const allM = [...this.state.words, ...this.state.roots];
+    const meanings = (input.meanings || []).map((m) => ({
+      ...m,
+      id: m.id || nextId(allM, 'm'),
+    }));
+    const entry: WordEntry = {
+      ...input,
+      id,
+      word: normalizeOrthography(input.word || '').trim(),
+      meanings,
+    };
+    this.pushUndo(`${isNew ? 'Add' : 'Edit'} word "${entry.word}"`);
+    this.state.words = sortWordsInPlace([
+      ...this.state.words.filter((w) => w.id !== id),
+      entry,
+    ]);
+    this.ensureReciprocalCf(id, entry.cf);
+    this.state.dirtyCount++;
+    await this.persist();
+    return { word: entry, meta: this.getMeta() };
+  }
+
+  async deleteWord(id: string): Promise<{ ok: boolean; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const target = this.state.words.find((w) => w.id === id);
+    if (!target) return { ok: false, meta: this.getMeta() };
+    this.pushUndo(`Delete word "${target.word}"`);
+    this.state.words = this.state.words.filter((w) => w.id !== id);
+    for (const w of this.state.words) {
+      if (w.cf) w.cf = w.cf.filter((c) => getCfId(c) !== id);
+    }
+    for (const r of this.state.roots) {
+      if (r.cf) r.cf = r.cf.filter((c) => getCfId(c) !== id);
+    }
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, meta: this.getMeta() };
+  }
+
+  async saveRoot(input: RootEntry): Promise<{ root: RootEntry; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const isNew = !input.id || !this.state.roots.some((r) => r.id === input.id);
+    const id = input.id || nextId(this.state.roots, 'r');
+    const allItems = [...this.state.words, ...this.state.roots];
+    const stems = (input.stems || []).map((st) => ({
+      ...st,
+      id: st.id || nextId(this.state.roots, 's'),
+      meanings: (st.meanings || []).map((m) => ({
+        ...m,
+        id: m.id || nextId(allItems, 'm'),
+      })),
+    }));
+    const entry: RootEntry = {
+      ...input,
+      id,
+      root: normalizeOrthography(input.root || '').trim(),
+      stems,
+    };
+    this.pushUndo(`${isNew ? 'Add' : 'Edit'} root "${entry.root}"`);
+    this.state.roots = sortRootsInPlace([
+      ...this.state.roots.filter((r) => r.id !== id),
+      entry,
+    ]);
+    this.ensureReciprocalCf(id, entry.cf);
+    this.state.dirtyCount++;
+    await this.persist();
+    return { root: entry, meta: this.getMeta() };
+  }
+
+  async deleteRoot(id: string): Promise<{ ok: boolean; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const target = this.state.roots.find((r) => r.id === id);
+    if (!target) return { ok: false, meta: this.getMeta() };
+    this.pushUndo(`Delete root "${target.root}"`);
+    this.state.roots = this.state.roots.filter((r) => r.id !== id);
+    for (const w of this.state.words) {
+      if (w.cf) w.cf = w.cf.filter((c) => getCfId(c) !== id);
+    }
+    for (const r of this.state.roots) {
+      if (r.cf) r.cf = r.cf.filter((c) => getCfId(c) !== id);
+    }
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, meta: this.getMeta() };
+  }
+
+  async mergeEntries(entryType: 'word' | 'root', keepId: string, dropId: string): Promise<{ merged: WordEntry | RootEntry; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    if (entryType === 'word') {
+      const keep = structuredClone(this.state.words.find((w) => w.id === keepId));
+      const drop = this.state.words.find((w) => w.id === dropId);
+      if (!keep || !drop) throw new Error('Entry not found for merge');
+      this.pushUndo(`Merge ${drop.word} into ${keep.word}`);
+      const seenEn = new Set((keep.meanings || []).map((m) => (m.meaning_en || '').toLowerCase()));
+      for (const m of drop.meanings || []) {
+        if (!seenEn.has((m.meaning_en || '').toLowerCase())) keep.meanings.push(m);
+      }
+      if (drop.forms) keep.forms = { ...(drop.forms || {}), ...(keep.forms || {}) };
+      if (!keep.root && drop.root) keep.root = drop.root;
+      if (!keep.from && drop.from) keep.from = drop.from;
+      const seenCf = new Set((keep.cf || []).map(getCfId));
+      for (const c of drop.cf || []) {
+        const cid = getCfId(c);
+        if (cid !== keepId && cid !== dropId && !seenCf.has(cid)) {
+          keep.cf = [...(keep.cf || []), c];
+        }
+      }
+      this.state.words = sortWordsInPlace([...this.state.words.filter((w) => w.id !== keepId && w.id !== dropId), keep]);
+      this.rewriteRefs(dropId, keepId);
+      this.state.dirtyCount++;
+      await this.persist();
+      return { merged: keep, meta: this.getMeta() };
+    } else {
+      const keep = structuredClone(this.state.roots.find((r) => r.id === keepId));
+      const drop = this.state.roots.find((r) => r.id === dropId);
+      if (!keep || !drop) throw new Error('Root not found for merge');
+      this.pushUndo(`Merge ${drop.root} into ${keep.root}`);
+      for (const st of drop.stems || []) {
+        if (!keep.stems.some((ks) => ks.stem === st.stem)) keep.stems.push(st);
+      }
+      this.state.roots = sortRootsInPlace([...this.state.roots.filter((r) => r.id !== keepId && r.id !== dropId), keep]);
+      this.rewriteRefs(dropId, keepId);
+      this.state.dirtyCount++;
+      await this.persist();
+      return { merged: keep, meta: this.getMeta() };
+    }
+  }
+
+  private rewriteRefs(oldId: string, newId: string) {
+    const rx = new RegExp(`\\b${oldId}\\b`, 'g');
+    for (const w of this.state.words) {
+      if (w.root && rx.test(w.root)) w.root = w.root.replace(rx, newId);
+      if (w.cf) {
+        w.cf = w.cf
+          .map((c) => (getCfId(c) === oldId ? (typeof c === 'string' ? newId : { ...c, id: newId }) : c))
+          .filter((c) => getCfId(c) !== w.id);
+      }
+    }
+    for (const r of this.state.roots) {
+      if (r.cf) {
+        r.cf = r.cf
+          .map((c) => (getCfId(c) === oldId ? (typeof c === 'string' ? newId : { ...c, id: newId }) : c))
+          .filter((c) => getCfId(c) !== r.id);
+      }
+    }
+    for (const a of this.state.attestations) {
+      if (a.target.entryId === oldId) a.target.entryId = newId;
+    }
+  }
+
+  private syncSpeakersFromCorpus() {
+    const existing = new Set(this.state.speakers.map((s) => s.name.trim().toLowerCase()));
+    const names = new Set<string>();
+    for (const tr of this.state.transcripts) {
+      if (tr.speaker?.trim()) names.add(tr.speaker.trim());
+      for (const seg of tr.segments || []) {
+        if (seg.sender?.trim()) names.add(seg.sender.trim());
+      }
+    }
+    for (const att of this.state.attestations) {
+      if (att.speaker?.trim()) names.add(att.speaker.trim());
+    }
+    const now = new Date().toISOString();
+    for (const name of names) {
+      if (name.toLowerCase() === 'unknown' || existing.has(name.toLowerCase())) continue;
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+      const initials = name.split(/\s+/).map((p) => p[0] || '').join('').toUpperCase().slice(0, 3) || 'SPK';
+      this.state.speakers.push({
+        id: `spk_${slug || Math.random().toString(36).slice(2, 7)}`,
+        name,
+        initials,
+        role: /grandma|סבתא/i.test(name) ? 'Elder / Primary Consultant' : 'Community Speaker',
+        originPlace: 'Naghada (Naqadeh / Solduz)',
+        consentStatus: 'family_archive_only',
+        accessTier: 'family_private',
+        updatedAt: now,
+      });
+      existing.add(name.toLowerCase());
+    }
+  }
+
+  async saveSpeaker(profile: Partial<SpeakerProfile> & { name: string }): Promise<{ speaker: SpeakerProfile; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const now = new Date().toISOString();
+    const id =
+      profile.id ||
+      `spk_${profile.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || Date.now()}`;
+    const initials =
+      profile.initials?.trim() ||
+      profile.name.split(/\s+/).map((p) => p[0] || '').join('').toUpperCase().slice(0, 3) ||
+      'SPK';
+    const record: SpeakerProfile = {
+      id,
+      name: profile.name.trim(),
+      initials,
+      role: profile.role || 'Community Speaker',
+      birthYear: profile.birthYear || undefined,
+      originPlace: profile.originPlace || 'Naghada (Naqadeh / Solduz)',
+      dialectNotes: profile.dialectNotes,
+      consentStatus: profile.consentStatus || 'family_archive_only',
+      accessTier: profile.accessTier || 'family_private',
+      notes: profile.notes,
+      updatedAt: now,
+    };
+    this.state.speakers = [...this.state.speakers.filter((s) => s.id !== id), record].sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    this.state.dirtyCount++;
+    await this.persist();
+    return { speaker: record, meta: this.getMeta() };
+  }
+
+  async deleteSpeaker(id: string): Promise<{ ok: boolean; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    this.state.speakers = this.state.speakers.filter((s) => s.id !== id);
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, meta: this.getMeta() };
+  }
+
+  async saveIgt(
+    recordingId: string,
+    segmentId: string,
+    payload: Partial<IgtGloss>,
+  ): Promise<{ igt: IgtGloss; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const id = `${recordingId}::${segmentId}`;
+    const record: IgtGloss = {
+      id,
+      recordingId,
+      segmentId,
+      tokens: Array.isArray(payload.tokens) ? payload.tokens : [],
+      freeEn: payload.freeEn || '',
+      freeHe: payload.freeHe || '',
+      verified: Boolean(payload.verified),
+      provider: payload.provider,
+      updatedAt: new Date().toISOString(),
+    };
+    this.state.igt = [...this.state.igt.filter((g) => g.id !== id), record];
+    this.state.dirtyCount++;
+    await this.persist();
+    return { igt: record, meta: this.getMeta() };
+  }
+
+  async deleteIgt(id: string): Promise<{ ok: boolean; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    this.state.igt = this.state.igt.filter((g) => g.id !== id);
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, meta: this.getMeta() };
+  }
+
+  async saveEntryMeta(
+    entryId: string,
+    payload: Partial<EntryAcademicMeta>,
+  ): Promise<{ entryMeta: EntryAcademicMeta; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const record: EntryAcademicMeta = {
+      entryId,
+      ipaOverride: payload.ipaOverride || undefined,
+      dialectTags: Array.isArray(payload.dialectTags) ? payload.dialectTags : [],
+      etymologyStratum: payload.etymologyStratum,
+      semanticDomains: Array.isArray(payload.semanticDomains) ? payload.semanticDomains : [],
+      comparativeUrmia: payload.comparativeUrmia || undefined,
+      academicNote: payload.academicNote || undefined,
+      updatedAt: new Date().toISOString(),
+    };
+    this.state.entryMeta = [...this.state.entryMeta.filter((m) => m.entryId !== entryId), record];
+    this.state.dirtyCount++;
+    await this.persist();
+    return { entryMeta: record, meta: this.getMeta() };
+  }
+
+  async saveTranscript(rec: TranscriptRecording): Promise<{ transcript: TranscriptRecording; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const record: TranscriptRecording = {
+      ...rec,
+      id: rec.id || `rec_${Date.now()}`,
+    };
+    this.state.transcripts = [...this.state.transcripts.filter((t) => t.id !== record.id), record];
+    this.syncSpeakersFromCorpus();
+    this.state.dirtyCount++;
+    await this.persist();
+    return { transcript: record, meta: this.getMeta() };
+  }
+
+  async saveAttestation(att: Omit<Attestation, 'id' | 'createdAt'> & { id?: string }): Promise<{ attestation: Attestation; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const record: Attestation = {
+      ...att,
+      id: att.id || `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      createdAt: new Date().toISOString(),
+    };
+    this.state.attestations = [record, ...this.state.attestations.filter((a) => a.id !== record.id)];
+    this.syncSpeakersFromCorpus();
+    this.state.dirtyCount++;
+    await this.persist();
+    return { attestation: record, meta: this.getMeta() };
+  }
+
+  async deleteAttestation(id: string): Promise<{ ok: boolean; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    this.state.attestations = this.state.attestations.filter((a) => a.id !== id);
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, meta: this.getMeta() };
+  }
+
+  async saveStaging(item: Partial<StagingCandidate> & { word: string }): Promise<{ item: StagingCandidate; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const record: StagingCandidate = {
+      id: item.id || `stg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      word: normalizeOrthography(item.word || '').trim(),
+      normalizedWord: item.normalizedWord || foldForSearch(item.word || ''),
+      entryType: item.entryType || 'word',
+      pos: item.pos,
+      gender: item.gender,
+      meaning_en: item.meaning_en,
+      meaning_he: item.meaning_he,
+      rootGuess: item.rootGuess,
+      source: item.source || 'manual',
+      sourceMeta: item.sourceMeta,
+      context: item.context,
+      confidence: item.confidence,
+      status: item.status || 'pending',
+      createdAt: item.createdAt || new Date().toISOString(),
+    };
+    this.state.staging = [record, ...this.state.staging.filter((s) => s.id !== record.id)];
+    this.state.dirtyCount++;
+    await this.persist();
+    return { item: record, meta: this.getMeta() };
+  }
+
+  async deleteStaging(id: string): Promise<{ ok: boolean; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    this.state.staging = this.state.staging.filter((s) => s.id !== id);
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, meta: this.getMeta() };
+  }
+
+  async clearStaging(): Promise<{ ok: boolean; cleared: number; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const cleared = this.state.staging.length;
+    this.state.staging = [];
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, cleared, meta: this.getMeta() };
+  }
+
+  async dismissFlag(key: string, category: string): Promise<{ ok: boolean }> {
+    await this.ensureLoaded();
+    this.state.dismissed = [
+      { key, category, created_at: new Date().toISOString() },
+      ...this.state.dismissed.filter((d) => d.key !== key),
+    ];
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true };
+  }
+
+  async restoreDismissed(key: string): Promise<{ ok: boolean }> {
+    await this.ensureLoaded();
+    this.state.dismissed = this.state.dismissed.filter((d) => d.key !== key);
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true };
+  }
+
+  // ---- Audio Blob Storage in IndexedDB + Google Drive On-Demand Streaming ----
+  async saveAudioBlob(blob: Blob, filenameRaw: string): Promise<{ filename: string; audioUrl: string; bytes: number }> {
+    const safeName = `${Date.now()}_${filenameRaw.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+    const rec: LocalAudioRecord = {
+      filename: safeName,
+      blob,
+      mimeType: blob.type || 'audio/webm',
+      bytes: blob.size,
+      dirty: true,
+      updatedAt: new Date().toISOString(),
+    };
+    await idbPut(STORE_AUDIO, rec);
+    const objectUrl = URL.createObjectURL(blob);
+    this.audioUrlCache.set(safeName, objectUrl);
+    this.state.dirtyCount++;
+    await this.persist();
+    return {
+      filename: safeName,
+      audioUrl: `local_audio:${safeName}`,
+      bytes: blob.size,
+    };
+  }
+
+  async getAudioStats(): Promise<{ count: number; bytes: number; pendingCount: number }> {
+    const all = await idbGetAll<LocalAudioRecord>(STORE_AUDIO);
+    let bytes = 0;
+    let pendingCount = 0;
+    for (const r of all) {
+      bytes += r.bytes || r.blob?.size || 0;
+      if (r.dirty) pendingCount++;
+    }
+    return { count: all.length, bytes, pendingCount };
+  }
+
+  async resolvePlayableAudioUrl(ref: { audioUrl?: string; filename?: string; driveFileId?: string }): Promise<string | null> {
+    const fname =
+      ref.filename ||
+      (ref.audioUrl?.startsWith('local_audio:') ? ref.audioUrl.slice(12) : '') ||
+      '';
+
+    if (fname && this.audioUrlCache.has(fname)) {
+      return this.audioUrlCache.get(fname)!;
+    }
+
+    if (fname) {
+      const local = await idbGet<LocalAudioRecord>(STORE_AUDIO, fname);
+      if (local?.blob) {
+        const url = URL.createObjectURL(local.blob);
+        this.audioUrlCache.set(fname, url);
+        return url;
+      }
+    }
+
+    // Fall back to private Google Drive on-demand download (cached in IndexedDB for offline replay!)
+    const driveId = ref.driveFileId || (fname ? this.state.driveAudioIndex[fname]?.fileId : undefined);
+    if (driveId) {
+      const blob = await downloadDriveAudioBlob(driveId);
+      const cacheKey = fname || `drive_${driveId}.webm`;
+      await idbPut(STORE_AUDIO, {
+        filename: cacheKey,
+        blob,
+        mimeType: blob.type || 'audio/webm',
+        bytes: blob.size,
+        driveFileId: driveId,
+        dirty: false,
+        updatedAt: new Date().toISOString(),
+      } satisfies LocalAudioRecord);
+      const url = URL.createObjectURL(blob);
+      this.audioUrlCache.set(cacheKey, url);
+      return url;
+    }
+
+    if (ref.audioUrl && (ref.audioUrl.startsWith('blob:') || ref.audioUrl.startsWith('http'))) {
+      return ref.audioUrl;
+    }
+    return null;
+  }
+
+  clearAudioObjectUrls() {
+    for (const u of this.audioUrlCache.values()) {
+      try {
+        URL.revokeObjectURL(u);
+      } catch {
+        // ignore
+      }
+    }
+    this.audioUrlCache.clear();
+  }
+
+  // ---- Google Drive Vault Sync Integration ----
+  async buildDriveSnapshot(): Promise<DriveSyncSnapshot> {
+    await this.ensureLoaded();
+    const allAudio = await idbGetAll<LocalAudioRecord>(STORE_AUDIO);
+    const pendingAudio = allAudio
+      .filter((a) => a.dirty || !a.driveFileId)
+      .map((a) => ({
+        filename: a.filename,
+        blob: a.blob,
+        mimeType: a.mimeType,
+        bytes: a.bytes,
+      }));
+    return {
+      words: this.state.words,
+      roots: this.state.roots,
+      transcripts: this.state.transcripts,
+      attestations: this.state.attestations,
+      speakers: this.state.speakers,
+      igt: this.state.igt,
+      entryMeta: this.state.entryMeta,
+      staging: this.state.staging,
+      dismissed: this.state.dismissed,
+      pendingAudio,
+    };
+  }
+
+  async markDriveSynced(result: {
+    folderId: string;
+    folderUrl: string;
+    syncedAt: string;
+    uploadedAudio: Record<string, { fileId: string; name: string; mimeType: string; size: number }>;
+  }) {
+    await this.ensureLoaded();
+    this.state.driveFolderId = result.folderId;
+    this.state.driveFolderUrl = result.folderUrl;
+    this.state.lastDriveSyncAt = result.syncedAt;
+    this.state.driveAudioIndex = { ...this.state.driveAudioIndex, ...result.uploadedAudio };
+    this.state.dirtyCount = 0;
+
+    // Mark local audio blobs synced with their Drive file IDs
+    const allAudio = await idbGetAll<LocalAudioRecord>(STORE_AUDIO);
+    for (const a of allAudio) {
+      const hit = result.uploadedAudio[a.filename];
+      if (hit && (a.dirty || a.driveFileId !== hit.fileId)) {
+        await idbPut(STORE_AUDIO, { ...a, driveFileId: hit.fileId, dirty: false });
+      }
+    }
+
+    // Link driveFileIds onto transcripts & attestations
+    this.state.transcripts = this.state.transcripts.map((tr) => {
+      const fn = tr.local_filename || (tr.audio_url?.startsWith('local_audio:') ? tr.audio_url.slice(12) : '');
+      const hit = fn ? this.state.driveAudioIndex[fn] : undefined;
+      return hit ? { ...tr, driveFileId: hit.fileId } : tr;
+    });
+    this.state.attestations = this.state.attestations.map((att) => {
+      const fn = att.audioFilename || (att.audioUrl?.startsWith('local_audio:') ? att.audioUrl.slice(12) : '');
+      const hit = fn ? this.state.driveAudioIndex[fn] : undefined;
+      return hit ? { ...att, driveFileId: hit.fileId } : att;
+    });
+
+    await this.persist();
+  }
+
+  async applyDrivePull(res: DrivePullResult) {
+    await this.ensureLoaded();
+    this.pushUndo('Pull vault from Google Drive');
+    if (res.words) this.state.words = sortWordsInPlace([...res.words]);
+    if (res.roots) this.state.roots = sortRootsInPlace([...res.roots]);
+    if (res.words || res.roots) assignCanonicalIds(this.state.roots, this.state.words);
+    if (res.transcripts) this.state.transcripts = res.transcripts;
+    if (res.attestations) this.state.attestations = res.attestations;
+    if (res.speakers) this.state.speakers = res.speakers;
+    if (res.igt) this.state.igt = res.igt;
+    if (res.entryMeta) this.state.entryMeta = res.entryMeta;
+    if (res.staging) this.state.staging = res.staging;
+    if (res.dismissed) this.state.dismissed = res.dismissed;
+    this.state.driveFolderId = res.folderId;
+    this.state.driveFolderUrl = res.folderUrl;
+    this.state.driveAudioIndex = res.audioIndex || {};
+    this.state.lastDriveSyncAt = new Date().toISOString();
+    this.state.dirtyCount = 0;
+    this.syncSpeakersFromCorpus();
+    await this.persist();
+  }
+
+  async wipeLocalCache(): Promise<{ ok: boolean; clearedAudioFiles: number; meta: StudioMeta }> {
+    const stats = await this.getAudioStats();
+    this.clearAudioObjectUrls();
+    this.undoStack = [];
+    this.redoStack = [];
+    const repo = this.state.githubRepo;
+    const branch = this.state.githubBranch;
+    this.state = { ...emptyWorkspace(), githubRepo: repo, githubBranch: branch };
+    await idbClear(STORE_AUDIO);
+    await this.persist();
+    return { ok: true, clearedAudioFiles: stats.count, meta: this.getMeta() };
+  }
+
+  // ---- Local Imports (YAML & Multi-File Data Pack) ----
+  async importYaml(payload: { rootsYaml?: string; wordsYaml?: string; apply?: boolean }) {
+    await this.ensureLoaded();
+    const nextRoots = payload.rootsYaml ? parseRootsYaml(payload.rootsYaml) : this.state.roots;
+    const nextWords = payload.wordsYaml ? parseWordsYaml(payload.wordsYaml) : this.state.words;
+    if (payload.apply) {
+      this.pushUndo('Import YAML files');
+      assignCanonicalIds(nextRoots, nextWords);
+      this.state.roots = sortRootsInPlace([...nextRoots]);
+      this.state.words = sortWordsInPlace([...nextWords]);
+      this.state.dirtyCount++;
+      await this.persist();
+    }
+    return {
+      applied: Boolean(payload.apply),
+      rootsCount: nextRoots.length,
+      wordsCount: nextWords.length,
+      meta: this.getMeta(),
+    };
+  }
+
+  async importDataPack(payload: {
+    wordsYaml?: string;
+    rootsYaml?: string;
+    transcriptsJson?: string;
+    dismissedJson?: string;
+    attestationsJson?: string;
+    speakersJson?: string;
+    igtJson?: string;
+    entryMetaJson?: string;
+    archiveJson?: string;
+  }) {
+    await this.ensureLoaded();
+    this.pushUndo('Import local Data Pack');
+    let importedWords = 0;
+    let importedRoots = 0;
+    let importedTranscripts = 0;
+
+    if (payload.archiveJson) {
+      const archive = JSON.parse(payload.archiveJson) as Partial<WorkspaceState>;
+      if (Array.isArray(archive.words)) {
+        this.state.words = sortWordsInPlace([...archive.words]);
+        importedWords = this.state.words.length;
+      }
+      if (Array.isArray(archive.roots)) {
+        this.state.roots = sortRootsInPlace([...archive.roots]);
+        importedRoots = this.state.roots.length;
+      }
+      if (Array.isArray(archive.transcripts)) {
+        this.state.transcripts = archive.transcripts;
+        importedTranscripts = archive.transcripts.length;
+      }
+      if (Array.isArray(archive.attestations)) this.state.attestations = archive.attestations;
+      if (Array.isArray(archive.speakers)) this.state.speakers = archive.speakers;
+      if (Array.isArray(archive.igt)) this.state.igt = archive.igt;
+      if (Array.isArray(archive.entryMeta)) this.state.entryMeta = archive.entryMeta;
+    }
+
+    if (payload.wordsYaml || payload.rootsYaml) {
+      if (payload.rootsYaml) {
+        this.state.roots = sortRootsInPlace(parseRootsYaml(payload.rootsYaml));
+        importedRoots = this.state.roots.length;
+      }
+      if (payload.wordsYaml) {
+        this.state.words = sortWordsInPlace(parseWordsYaml(payload.wordsYaml));
+        importedWords = this.state.words.length;
+      }
+    }
+
+    if (payload.transcriptsJson) {
+      const parsed = JSON.parse(payload.transcriptsJson) as TranscriptRecording[] | { recordings?: TranscriptRecording[] };
+      const recs = Array.isArray(parsed) ? parsed : parsed.recordings || [];
+      this.state.transcripts = recs;
+      importedTranscripts = recs.length;
+    }
+    if (payload.attestationsJson) {
+      const parsed = JSON.parse(payload.attestationsJson);
+      if (Array.isArray(parsed)) this.state.attestations = parsed;
+    }
+    if (payload.speakersJson) {
+      const parsed = JSON.parse(payload.speakersJson);
+      if (Array.isArray(parsed)) this.state.speakers = parsed;
+    }
+    if (payload.igtJson) {
+      const parsed = JSON.parse(payload.igtJson);
+      if (Array.isArray(parsed)) this.state.igt = parsed;
+    }
+    if (payload.entryMetaJson) {
+      const parsed = JSON.parse(payload.entryMetaJson);
+      if (Array.isArray(parsed)) this.state.entryMeta = parsed;
+    }
+    if (payload.dismissedJson) {
+      const raw = JSON.parse(payload.dismissedJson);
+      const now = new Date().toISOString();
+      if (Array.isArray(raw)) {
+        this.state.dismissed = raw.map((d) => ({
+          key: String(d.key || d),
+          category: String(d.category || 'imported'),
+          created_at: String(d.created_at || now),
+        }));
+      } else if (raw && typeof raw === 'object') {
+        const list: Array<{ key: string; category: string; created_at: string }> = [];
+        for (const [cat, vals] of Object.entries(raw as Record<string, unknown>)) {
+          if (Array.isArray(vals)) {
+            for (const v of vals) list.push({ key: `${cat}:${String(v)}`, category: cat, created_at: now });
+          }
+        }
+        this.state.dismissed = list;
+      }
+    }
+
+    assignCanonicalIds(this.state.roots, this.state.words);
+    this.syncSpeakersFromCorpus();
+    this.state.dirtyCount++;
+    await this.persist();
+
+    return {
+      ok: true,
+      importedWords,
+      importedRoots,
+      importedTranscripts,
+      meta: this.getMeta(),
+    };
+  }
+
+  // ---- Pure Client-Side Linguistic Engines (Coverage, Lookup, Auto-Attest, Detectors, WhatsApp, Exports) ----
+  computeCoverage(): CoverageReport {
+    return computeCoverageReport(
+      this.state.words,
+      this.state.roots,
+      this.state.attestations,
+      new Map(this.state.entryMeta.map((m) => [m.entryId, m])),
+    );
+  }
+
+  private buildSurfaceIndex(): Map<string, SurfaceMatch[]> {
+    const index = new Map<string, SurfaceMatch[]>();
+    const attCounts = new Map<string, number>();
+    for (const a of this.state.attestations) {
+      const k = `${a.target.entryId}|${a.target.kind}|${a.target.formKey || ''}|${foldForSearch(a.target.surface)}`;
+      attCounts.set(k, (attCounts.get(k) || 0) + 1);
+    }
+    const add = (surface: string, match: Omit<SurfaceMatch, 'attestationCount'>) => {
+      const key = foldForSearch(surface);
+      if (!key || key.length < 2) return;
+      const attKey = `${match.entryId}|${match.slot.kind}|${match.slot.formKey || ''}|${key}`;
+      const entry: SurfaceMatch = { ...match, attestationCount: attCounts.get(attKey) || 0 };
+      const arr = index.get(key) || [];
+      if (!arr.some((x) => x.entryId === entry.entryId && x.slot.kind === entry.slot.kind && x.slot.surface === entry.slot.surface)) {
+        arr.push(entry);
+        index.set(key, arr);
+      }
+    };
+    for (const w of this.state.words) {
+      const glossEn = (w.meanings || []).map((m) => m.meaning_en).filter(Boolean).slice(0, 2).join('; ');
+      const glossHe = (w.meanings || []).map((m) => m.meaning_he).filter(Boolean).slice(0, 2).join('; ');
+      add(w.word, {
+        entryType: 'word',
+        entryId: w.id,
+        headword: w.word,
+        slot: { kind: 'word_head', entryId: w.id, surface: w.word },
+        glossEn,
+        glossHe,
+        pos: w.pos,
+      });
+      if (w.forms) {
+        for (const [formKey, val] of Object.entries(w.forms)) {
+          if (!val) continue;
+          for (const v of Array.isArray(val) ? val : [val]) {
+            if (!v) continue;
+            add(v, {
+              entryType: 'word',
+              entryId: w.id,
+              headword: w.word,
+              slot: { kind: 'word_form', entryId: w.id, formKey, surface: v },
+              glossEn,
+              glossHe,
+              pos: w.pos,
+            });
+          }
+        }
+      }
+    }
+    for (const r of this.state.roots) {
+      const glossEn = (r.stems || []).flatMap((s) => (s.meanings || []).map((m) => m.meaning_en)).filter(Boolean).slice(0, 2).join('; ');
+      const glossHe = (r.stems || []).flatMap((s) => (s.meanings || []).map((m) => m.meaning_he)).filter(Boolean).slice(0, 2).join('; ');
+      for (const st of r.stems || []) {
+        for (const [baseKey, val] of Object.entries(st.bases || {})) {
+          if (!val) continue;
+          add(val, {
+            entryType: 'root',
+            entryId: r.id,
+            headword: r.root,
+            slot: { kind: 'root_base', entryId: r.id, stemId: st.id, baseKey, surface: val },
+            glossEn,
+            glossHe,
+            pos: `verb (${st.stem})`,
+          });
+        }
+      }
+    }
+    return index;
+  }
+
+  private matchSurface(idx: Map<string, SurfaceMatch[]>, token: string, allowFuzzy: boolean): SurfaceMatch[] {
+    const folded = foldForSearch(token);
+    if (!folded) return [];
+    const exact = idx.get(folded);
+    if (exact?.length) return exact;
+    const stripped = folded.replace(/^(g|b|l|m|d|w|k|ba|la|ga|ma)/, '');
+    if (stripped.length >= 2 && stripped !== folded) {
+      const m = idx.get(stripped);
+      if (m?.length) return m;
+    }
+    // Naghada nominal possessive suffixes (e.g. rēši -> rēša)
+    const possBase = folded.replace(/(oxun|axun|ux|ax|av|an|un|i|u|e)$/, '');
+    if (possBase.length >= 2 && possBase !== folded) {
+      for (const cand of [`${possBase}a`, possBase, `${possBase}ta`]) {
+        const m = idx.get(cand);
+        if (m?.length) return m;
+      }
+    }
+    if (!allowFuzzy) return [];
+    const fuzzy: SurfaceMatch[] = [];
+    for (const [k, matches] of idx.entries()) {
+      if (k.length >= 3 && (k.startsWith(folded) || folded.startsWith(k)) && Math.abs(k.length - folded.length) <= 2) {
+        fuzzy.push(...matches);
+        if (fuzzy.length >= 6) break;
+      }
+    }
+    return fuzzy.slice(0, 6);
+  }
+
+  lookupSurface(token: string): SurfaceMatch[] {
+    return this.matchSurface(this.buildSurfaceIndex(), token, true);
+  }
+
+  previewAutoAttestations(recordingId?: string) {
+    const idx = this.buildSurfaceIndex();
+    const existingSig = new Set(
+      this.state.attestations.map((a) => `${a.recordingId}|${a.segmentId || ''}|${a.target.entryId}|${foldForSearch(a.target.surface)}`),
+    );
+    const recs = recordingId
+      ? this.state.transcripts.filter((t) => t.id === recordingId)
+      : this.state.transcripts;
+
+    const proposals: Array<{
+      recordingId: string;
+      segmentId: string;
+      speaker: string;
+      startSec: number;
+      endSec: number;
+      token: string;
+      match: SurfaceMatch;
+      contextLd: string;
+      contextHe?: string;
+      contextEn?: string;
+      audioUrl?: string;
+    }> = [];
+
+    for (const rec of recs) {
+      for (const seg of rec.segments || []) {
+        const timedWords = seg.words || [];
+        if (timedWords.length > 0) {
+          for (const tw of timedWords) {
+            const parts = tw.word.split('-').map((p) => p.trim()).filter(Boolean);
+            const totalLen = Math.max(1, parts.reduce((acc, p) => acc + p.length, 0));
+            const span = Math.max(0.08, tw.end - tw.start);
+            let cursor = tw.start;
+            for (const part of parts) {
+              const pStart = Number(cursor.toFixed(2));
+              const pEnd = Number((cursor + span * (part.length / totalLen)).toFixed(2));
+              cursor = pEnd;
+              const matches = this.matchSurface(idx, part, false);
+              if (!matches.length) continue;
+              const best = matches.find((m) => m.slot.kind === 'word_form') || matches[0];
+              const sig = `${rec.id}|${seg.id}|${best.entryId}|${foldForSearch(part)}`;
+              if (existingSig.has(sig)) continue;
+              existingSig.add(sig);
+              proposals.push({
+                recordingId: rec.id,
+                segmentId: seg.id,
+                speaker: seg.sender || rec.speaker || 'Naghada speaker',
+                startSec: pStart,
+                endSec: pEnd,
+                token: part,
+                match: best,
+                contextLd: seg.ld,
+                contextHe: seg.he,
+                contextEn: seg.en,
+                audioUrl: rec.audio_url,
+              });
+            }
+          }
+        } else if (seg.ld && seg.end > seg.start) {
+          const tokens = seg.ld.split(/[\s,.;:!?()\[\]"'״׳—–\-]+/).filter(Boolean);
+          for (const tok of tokens) {
+            const matches = this.matchSurface(idx, tok, false);
+            if (!matches.length) continue;
+            const best = matches.find((m) => m.slot.kind === 'word_form') || matches[0];
+            const sig = `${rec.id}|${seg.id}|${best.entryId}|${foldForSearch(tok)}`;
+            if (existingSig.has(sig)) continue;
+            existingSig.add(sig);
+            proposals.push({
+              recordingId: rec.id,
+              segmentId: seg.id,
+              speaker: seg.sender || rec.speaker || 'Naghada speaker',
+              startSec: seg.start,
+              endSec: seg.end,
+              token: tok,
+              match: best,
+              contextLd: seg.ld,
+              contextHe: seg.he,
+              contextEn: seg.en,
+              audioUrl: rec.audio_url,
+            });
+            if (proposals.length >= 150) return proposals;
+          }
+        }
+      }
+    }
+    return proposals.slice(0, 150);
+  }
+
+  async runDetectors(): Promise<DetectorReport> {
+    await this.ensureLoaded();
+    const antonyms = await this.loadWordnetAntonyms();
+    const { words, roots, transcripts } = this.state;
+    const dismissed = new Set(this.state.dismissed.map((d) => d.key));
+    const wordById = new Map(words.map((w) => [w.id, w]));
+    const rootById = new Map(roots.map((r) => [r.id, r]));
+    const isDism = (k: string) => dismissed.has(k);
+
+    const wGloss = (w: WordEntry) => ({
+      en: (w.meanings || []).map((m) => m.meaning_en).filter(Boolean).slice(0, 2).join('; '),
+      he: (w.meanings || []).map((m) => m.meaning_he).filter(Boolean).slice(0, 2).join('; '),
+    });
+    const rGloss = (r: RootEntry) => ({
+      en: (r.stems || []).flatMap((s) => (s.meanings || []).map((m) => m.meaning_en)).filter(Boolean).slice(0, 2).join('; '),
+      he: (r.stems || []).flatMap((s) => (s.meanings || []).map((m) => m.meaning_he)).filter(Boolean).slice(0, 2).join('; '),
+    });
+
+    // 1. Duplicates
+    const duplicates: DetectorDuplicate[] = [];
+    const byFold = new Map<string, WordEntry[]>();
+    for (const w of words) {
+      const f = foldForSearch(w.word);
+      if (!f) continue;
+      const arr = byFold.get(f) || [];
+      arr.push(w);
+      byFold.set(f, arr);
+    }
+    for (const g of byFold.values()) {
+      for (let i = 0; i < g.length; i++) {
+        for (let j = i + 1; j < g.length; j++) {
+          const [a, b] = [g[i], g[j]];
+          const key = `dup:word:${[a.id, b.id].sort().join(':')}`;
+          if (isDism(key)) continue;
+          duplicates.push({
+            key,
+            entryType: 'word',
+            entryA: { id: a.id, label: a.word, gloss: wGloss(a).en || wGloss(a).he },
+            entryB: { id: b.id, label: b.word, gloss: wGloss(b).en || wGloss(b).he },
+            reason: 'Same folded headword',
+            similarity: 0.9,
+          });
+        }
+      }
+    }
+
+    // 2. Multi-root matches
+    const rootMatches: DetectorRootMatch[] = [];
+    const rootSkels = roots.map((r) => ({
+      root: r,
+      skel: r.root.replace(/[+\-∅/\s]/g, '').toLowerCase().replace(/γ/g, 'ġ'),
+      gloss: rGloss(r),
+    }));
+    for (const w of words) {
+      if (w.root) continue;
+      if (w.pos && ['particle', 'conjunction', 'interjection', 'pronoun', 'preposition'].includes(w.pos)) continue;
+      const key = `rootmatch:${w.id}`;
+      if (isDism(key)) continue;
+      const skel = extractConsonantSkeleton(w.word);
+      if (skel.length < 2) continue;
+      const cands: DetectorRootMatch['candidates'] = [];
+      for (const rs of rootSkels) {
+        if (rs.skel.length < 2) continue;
+        let score = 0;
+        if (skel === rs.skel) score = 0.78;
+        else if (skel.includes(rs.skel) && rs.skel.length >= 3) score = 0.58;
+        else if (rs.skel.includes(skel) && skel.length >= 3) score = 0.5;
+        if (score > 0) {
+          cands.push({
+            rootId: rs.root.id,
+            root: rs.root.root,
+            stems: (rs.root.stems || []).map((s) => s.stem),
+            gloss: rs.gloss.en || rs.gloss.he,
+            score,
+          });
+        }
+      }
+      if (cands.length) {
+        cands.sort((a, b) => b.score - a.score);
+        rootMatches.push({
+          key,
+          wordId: w.id,
+          word: w.word,
+          gloss: wGloss(w).en || wGloss(w).he,
+          skeleton: skel,
+          candidates: cands.slice(0, 6),
+        });
+      }
+    }
+
+    // 3. cf & Antonym gaps
+    const cfGaps: DetectorCfGap[] = [];
+    const checkCf = (sourceId: string, sourceLabel: string, cfs?: CfItem[]) => {
+      for (const item of cfs || []) {
+        const targetId = getCfId(item);
+        if (!targetId) continue;
+        const tw = wordById.get(targetId);
+        const tr = rootById.get(targetId);
+        if (!tw && !tr) {
+          const key = `broken:${sourceId}:${targetId}`;
+          if (!isDism(key)) {
+            cfGaps.push({
+              key,
+              kind: 'broken_ref',
+              sourceId,
+              sourceLabel,
+              targetId,
+              targetLabel: targetId,
+              detail: `Broken reference "${targetId}"`,
+            });
+          }
+          continue;
+        }
+        if (isCfOneWay(item)) continue;
+        const targetCfs = tw ? tw.cf : tr?.cf;
+        if (!(targetCfs || []).some((c) => getCfId(c) === sourceId)) {
+          const key = `asym:${sourceId}:${targetId}`;
+          if (!isDism(key)) {
+            cfGaps.push({
+              key,
+              kind: 'asymmetric_cf',
+              sourceId,
+              sourceLabel,
+              targetId,
+              targetLabel: tw ? tw.word : tr!.root,
+              relation: typeof item === 'object' ? item.relation : undefined,
+              detail: 'Missing reciprocal cf link',
+            });
+          }
+        }
+      }
+    };
+    for (const w of words) checkCf(w.id, w.word, w.cf);
+    for (const r of roots) checkCf(r.id, r.root, r.cf);
+
+    // WordNet antonyms
+    const byEn = new Map<string, Array<{ word: WordEntry; pos: string }>>();
+    for (const w of words) {
+      for (const m of w.meanings || []) {
+        const pos = (m.pos || w.pos || '').toLowerCase();
+        for (const tok of (m.meaning_en || '').toLowerCase().split(/[,;/]+/).map((s) => s.replace(/^to\s+/, '').trim()).filter((s) => /^[a-z]{3,}$/.test(s))) {
+          const arr = byEn.get(tok) || [];
+          arr.push({ word: w, pos });
+          byEn.set(tok, arr);
+        }
+      }
+    }
+    const seenAnt = new Set<string>();
+    for (const [enW, list] of byEn.entries()) {
+      for (const ant of antonyms[enW] || []) {
+        for (const a of list) {
+          for (const b of byEn.get(ant) || []) {
+            if (a.word.id === b.word.id || (a.pos && b.pos && a.pos !== b.pos)) continue;
+            const pk = [a.word.id, b.word.id].sort().join(':');
+            if (seenAnt.has(pk)) continue;
+            seenAnt.add(pk);
+            if ((a.word.cf || []).some((c) => getCfId(c) === b.word.id)) continue;
+            const key = `ant:${pk}`;
+            if (!isDism(key)) {
+              cfGaps.push({
+                key,
+                kind: 'wordnet_antonym',
+                sourceId: a.word.id,
+                sourceLabel: a.word.word,
+                targetId: b.word.id,
+                targetLabel: b.word.word,
+                relation: 'antonym',
+                detail: `Likely antonym: "${enW}" ↔ "${ant}"`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Schema issues
+    const schemaIssues: DetectorSchemaIssue[] = [];
+    for (const w of words) {
+      const isPl = w.number === 'plural' || w.number === 'plurale_tantum';
+      if (w.pos === 'noun' && !isPl && !w.gender && !isDism(`schema:${w.id}:gender`)) {
+        schemaIssues.push({
+          key: `schema:${w.id}:gender`,
+          entryType: 'word',
+          entryId: w.id,
+          label: w.word,
+          field: 'gender',
+          severity: 'warn',
+          message: 'Singular noun missing gender.',
+        });
+      }
+      if (w.root) {
+        const m = /\b(r\d{4})\b/.exec(w.root);
+        if (m && !rootById.has(m[1]) && !isDism(`schema:${w.id}:broken_root`)) {
+          schemaIssues.push({
+            key: `schema:${w.id}:broken_root`,
+            entryType: 'word',
+            entryId: w.id,
+            label: w.word,
+            field: 'root',
+            severity: 'error',
+            message: `Root "${m[1]}" does not exist.`,
+          });
+        }
+      }
+      for (const m of w.meanings || []) {
+        if ((!m.meaning_en || !m.meaning_he) && !isDism(`schema:${w.id}:${m.id}:gloss`)) {
+          schemaIssues.push({
+            key: `schema:${w.id}:${m.id}:gloss`,
+            entryType: 'word',
+            entryId: w.id,
+            label: w.word,
+            field: !m.meaning_he ? 'meaning_he' : 'meaning_en',
+            severity: 'warn',
+            message: `Missing ${!m.meaning_he ? 'Hebrew' : 'English'} gloss.`,
+          });
+        }
+      }
+    }
+
+    // 5. Unindexed tokens (hyphen-aware)
+    const idx = this.buildSurfaceIndex();
+    const tokStats = new Map<string, { display: string; count: number; recs: Set<string>; sample: string }>();
+    for (const rec of transcripts) {
+      for (const seg of rec.segments || []) {
+        const toks = (seg.ld || '')
+          .replace(/\[\?\]/g, ' ')
+          .split(/[\s,.;:!?()\[\]"'״׳—–\-]+/)
+          .filter((t) => t.length >= 2 && /[a-zA-Zčšṣžġəāēīōū]/.test(t));
+        for (const tok of toks) {
+          const f = foldForSearch(tok);
+          if (!f || f.length < 3 || this.matchSurface(idx, tok, false).length > 0) continue;
+          const cur = tokStats.get(f) || { display: tok, count: 0, recs: new Set<string>(), sample: seg.ld.slice(0, 140) };
+          cur.count++;
+          cur.recs.add(rec.title);
+          tokStats.set(f, cur);
+        }
+      }
+    }
+    const unindexedTokens: DetectorUnindexedToken[] = [];
+    for (const [f, st] of tokStats.entries()) {
+      if (st.count < 2 || isDism(`unindexed:${f}`)) continue;
+      unindexedTokens.push({
+        key: `unindexed:${f}`,
+        token: st.display,
+        count: st.count,
+        recordings: [...st.recs],
+        sampleContext: st.sample,
+      });
+    }
+    unindexedTokens.sort((a, b) => b.count - a.count);
+
+    return {
+      duplicates: duplicates.slice(0, 80),
+      rootMatches: rootMatches.slice(0, 100),
+      cfGaps: cfGaps.slice(0, 120),
+      schemaIssues: schemaIssues.slice(0, 150),
+      unindexedTokens: unindexedTokens.slice(0, 100),
+      dismissedCount: dismissed.size,
+    };
+  }
+
+  buildElicitationQueue(): ElicitationItem[] {
+    const { words, roots, transcripts, attestations } = this.state;
+    const dismissed = new Set(this.state.dismissed.map((d) => d.key));
+    const attestedEntries = new Set(attestations.map((a) => a.target.entryId));
+    const attestedSurfaces = new Set(attestations.map((a) => `${a.target.entryId}|${foldForSearch(a.target.surface)}`));
+    const items: ElicitationItem[] = [];
+
+    for (const rec of transcripts) {
+      for (const seg of rec.segments || []) {
+        if (!seg.ld?.includes('[?]')) continue;
+        const id = `elicit:uncertain:${rec.id}:${seg.id}`;
+        if (dismissed.has(id)) continue;
+        items.push({
+          id,
+          category: 'uncertain_span',
+          priority: 'high',
+          title: `Verify uncertain clip in ${rec.title}`,
+          promptHe: `להשמיע לסבתא (${Math.floor(seg.start)}s–${Math.floor(seg.end)}s) ולבדוק מה נאמר במקום [?]`,
+          promptEn: `Play clip (${seg.start.toFixed(0)}s–${seg.end.toFixed(0)}s) to clarify uncertain transcription.`,
+          recordingId: rec.id,
+          segmentId: seg.id,
+          startSec: seg.start,
+          endSec: seg.end,
+          contextLd: seg.ld,
+        });
+        if (items.length >= 20) break;
+      }
+    }
+
+    for (const w of words) {
+      const en = (w.meanings || []).map((m) => m.meaning_en).filter(Boolean).slice(0, 2).join('; ');
+      const he = (w.meanings || []).map((m) => m.meaning_he).filter(Boolean).slice(0, 2).join('; ');
+      if (w.forms) {
+        for (const [fk, val] of Object.entries(w.forms)) {
+          if (!val) continue;
+          for (const v of Array.isArray(val) ? val : [val]) {
+            if (!v || attestedSurfaces.has(`${w.id}|${foldForSearch(v)}`)) continue;
+            const id = `elicit:form_audio:${w.id}:${fk}:${foldForSearch(v)}`;
+            if (dismissed.has(id)) continue;
+            const slot: TargetSlot = { kind: 'word_form', entryId: w.id, formKey: fk, surface: v };
+            items.push({
+              id,
+              category: 'zero_audio',
+              priority: fk === 'plural' ? 'high' : 'medium',
+              title: `Record "${v}" (${fk} of ${w.word})`,
+              promptHe: `איך אומרים "${v}" (${he || en}) במשפט?`,
+              promptEn: `Record exact form "${v}" (${fk} of "${w.word}": ${en}).`,
+              entryId: w.id,
+              targetSlot: slot,
+            });
+            if (items.filter((x) => x.category === 'zero_audio').length >= 18) break;
+          }
+        }
+      }
+      if (!attestedEntries.has(w.id) && items.filter((x) => x.category === 'zero_audio').length < 28) {
+        const id = `elicit:word_audio:${w.id}`;
+        if (!dismissed.has(id)) {
+          items.push({
+            id,
+            category: 'zero_audio',
+            priority: 'medium',
+            title: `Record headword "${w.word}"`,
+            promptHe: `איך אומרים "${he || w.word}" בנגדה?`,
+            promptEn: `Record pronunciation for "${w.word}" (${en}).`,
+            entryId: w.id,
+            targetSlot: { kind: 'word_head', entryId: w.id, surface: w.word },
+          });
+        }
+      }
+    }
+
+    for (const w of words) {
+      if (w.pos === 'noun' && w.number !== 'plural' && w.countability !== 'mass' && !w.forms?.plural) {
+        const id = `elicit:missing_pl:${w.id}`;
+        if (dismissed.has(id)) continue;
+        const en = (w.meanings || []).map((m) => m.meaning_en).filter(Boolean).slice(0, 2).join('; ');
+        const he = (w.meanings || []).map((m) => m.meaning_he).filter(Boolean).slice(0, 2).join('; ');
+        items.push({
+          id,
+          category: 'missing_form',
+          priority: 'medium',
+          title: `Missing plural of "${w.word}"`,
+          promptHe: `מה הרבים של "${w.word}" (${he || en})?`,
+          promptEn: `Ask for the Naghada plural of "${w.word}" (${en}).`,
+          entryId: w.id,
+          targetSlot: { kind: 'word_form', entryId: w.id, formKey: 'plural', surface: `${w.word} (pl.)` },
+        });
+        if (items.filter((x) => x.category === 'missing_form').length >= 15) break;
+      }
+    }
+
+    for (const r of roots) {
+      for (const st of r.stems || []) {
+        const bases = st.bases || {};
+        if (!bases.imperative || !bases.past) {
+          const missing = !bases.imperative ? 'imperative' : 'past';
+          const id = `elicit:missing_base:${r.id}:${st.id}:${missing}`;
+          if (dismissed.has(id)) continue;
+          const en = (st.meanings || []).map((m) => m.meaning_en).filter(Boolean).slice(0, 2).join('; ');
+          items.push({
+            id,
+            category: 'missing_base',
+            priority: 'medium',
+            title: `Missing ${missing} base for ${r.root} (${st.stem})`,
+            promptHe: `איך אומרים ב${missing === 'imperative' ? 'ציווי' : 'עבר'}: ${r.root}?`,
+            promptEn: `Ask for the ${missing} form of root ${r.root} stem ${st.stem} (${en}).`,
+            entryId: r.id,
+            targetSlot: { kind: 'root_base', entryId: r.id, stemId: st.id, baseKey: missing, surface: `${r.root} ${missing}` },
+          });
+        }
+      }
+    }
+
+    return items;
+  }
+
+  async extractWhatsApp(payload: { text: string; minYear?: number; includeHebrewOnly?: boolean; saveToStaging?: boolean }) {
+    await this.ensureLoaded();
+    const minYear = payload.minYear ?? 2025;
+    const MSG_RE = /^[\u200e\u200f]*\[?(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}),?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]?\s*[-–]?\s*([^:]+):\s*(.*)$/i;
+    const HEB_RE = /[\u0590-\u05FF]/;
+    const LAT_RE = /[A-Za-zčšṣžġəāēīōū]/;
+
+    const lines = (payload.text || '').replace(/\r\n/g, '\n').split('\n');
+    const msgs: Array<{ date: string; year: number; sender: string; text: string }> = [];
+    for (const line of lines) {
+      const m = MSG_RE.exec(line);
+      if (m) {
+        const rawY = parseInt((m[1].split(/[./-]/)[2] || '0'), 10);
+        msgs.push({ date: m[1], year: rawY < 100 ? 2000 + rawY : rawY, sender: m[3].trim(), text: m[4].trim() });
+      } else if (msgs.length > 0 && line.trim()) {
+        msgs[msgs.length - 1].text += '\n' + line.trim();
+      }
+    }
+    const filtered = msgs.filter((m) => m.year >= minYear && !m.text.includes('<Media omitted>'));
+    const existing = new Set<string>();
+    for (const w of this.state.words) existing.add(foldForSearch(w.word));
+    for (const r of this.state.roots) existing.add(foldForSearch(r.root));
+    for (const s of this.state.staging) existing.add(foldForSearch(s.word));
+
+    const found = new Map<string, StagingCandidate>();
+    let skippedExisting = 0;
+
+    const push = (rawWord: string, he: string, en: string, idx: number, conf: number) => {
+      const word = normalizeOrthography(rawWord).replace(/^["'״׳\-–—•*\s]+|["'״׳\-–—•*\s.,!?;:]+$/g, '').trim();
+      if (!word || word.length < 2 || word.length > 48 || /^https?:\/\//i.test(word) || /^\d+$/.test(word)) return;
+      const folded = foldForSearch(word);
+      if (!folded || folded.length < 2) return;
+      if (existing.has(folded)) {
+        skippedExisting++;
+        return;
+      }
+      const ctx: string[] = [];
+      for (let k = Math.max(0, idx - 1); k <= Math.min(filtered.length - 1, idx + 1); k++) {
+        ctx.push(`${filtered[k].sender}: ${filtered[k].text.slice(0, 180)}`);
+      }
+      if (!found.has(folded)) {
+        found.set(folded, {
+          id: `stg_wa_${Date.now()}_${found.size}`,
+          word,
+          normalizedWord: folded,
+          entryType: word.includes('-') && word.split('-').length >= 3 && word.length <= 10 ? 'root' : 'word',
+          meaning_he: he.trim() || undefined,
+          meaning_en: en.trim() || undefined,
+          source: 'whatsapp',
+          sourceMeta: `${filtered[idx].date} · ${filtered[idx].sender}`,
+          context: ctx,
+          confidence: conf,
+          status: 'pending',
+          createdAt: new Date().toISOString(),
+        });
+      }
+    };
+
+    for (let i = 0; i < filtered.length; i++) {
+      for (const ln of filtered[i].text.split('\n').map((s) => s.trim()).filter(Boolean)) {
+        const pair = /^([^=\-–—:]{2,42})\s*(?:=|:|\s[-–—]\s)\s*(.{1,80})$/.exec(ln);
+        if (pair) {
+          const [left, right] = [pair[1].trim(), pair[2].trim()];
+          if (LAT_RE.test(left) && HEB_RE.test(right)) { push(left, right, '', i, 0.92); continue; }
+          if (HEB_RE.test(left) && LAT_RE.test(right)) { push(right, left, '', i, 0.92); continue; }
+          if (LAT_RE.test(left) && LAT_RE.test(right) && left.split(/\s+/).length <= 3) { push(left, '', right, i, 0.78); continue; }
+        }
+        const paren = /^([^()]{2,38})\s*\(([^()]{2,60})\)/.exec(ln);
+        if (paren) {
+          if (LAT_RE.test(paren[1]) && HEB_RE.test(paren[2])) { push(paren[1], paren[2], '', i, 0.88); continue; }
+          if (HEB_RE.test(paren[1]) && LAT_RE.test(paren[2])) { push(paren[2], paren[1], '', i, 0.88); continue; }
+        }
+        const ze = /([A-Za-zčšṣžġəāēīōū+∅'-]{2,30})\s+(?:זה|זאת|פירושו|כמו)\s+([\u0590-\u05FF\s"'-]{2,40})/.exec(ln);
+        if (ze) push(ze[1], ze[2], '', i, 0.9);
+      }
+    }
+
+    const candidates = [...found.values()];
+    if (payload.saveToStaging && candidates.length > 0) {
+      this.state.staging = [...candidates, ...this.state.staging];
+      this.state.dirtyCount++;
+      await this.persist();
+    }
+    return {
+      totalMessages: msgs.length,
+      filteredMessages: filtered.length,
+      candidates,
+      skippedExisting,
+      meta: this.getMeta(),
+    };
+  }
+
+  // ---- Pure Client-Side Archival Exports (STRICTLY CURATED CORPUS ONLY — NEVER staging or dismissed!) ----
+  downloadCuratedExport(
+    kind: 'words_yaml' | 'roots_yaml' | 'latex' | 'lift' | 'bibtex' | 'citation_cff' | 'archive_json' | 'elan',
+    options?: { excludePrivate?: boolean; recordingId?: string },
+  ) {
+    const excludePrivate = Boolean(options?.excludePrivate);
+    const { words, roots, transcripts, attestations, speakers, igt, entryMeta } = this.state;
+    let content = '';
+    let mime = 'text/plain; charset=utf-8';
+    let filename = 'export.txt';
+
+    if (kind === 'words_yaml') {
+      content = dumpCanonicalYaml(words, false);
+      mime = 'text/yaml; charset=utf-8';
+      filename = 'words.yaml';
+    } else if (kind === 'roots_yaml') {
+      content = dumpCanonicalYaml(roots, true);
+      mime = 'text/yaml; charset=utf-8';
+      filename = 'roots.yaml';
+    } else if (kind === 'latex') {
+      content = generateLatexSource(words, roots, entryMeta);
+      mime = 'application/x-tex; charset=utf-8';
+      filename = 'naghada-glossary.tex';
+    } else if (kind === 'lift') {
+      content = generateLiftXml(words, roots, entryMeta);
+      mime = 'application/xml; charset=utf-8';
+      filename = 'naghada-dictionary.lift';
+    } else if (kind === 'bibtex') {
+      content = generateBibTex(words.length, roots.length, this.state.githubRepo || 'Private Google Drive Vault');
+      mime = 'application/x-bibtex; charset=utf-8';
+      filename = 'naghada-lishan-didan.bib';
+    } else if (kind === 'citation_cff') {
+      content = generateCitationCff(words.length, roots.length, this.state.githubRepo || 'Private Google Drive Vault');
+      mime = 'text/yaml; charset=utf-8';
+      filename = 'CITATION.cff';
+    } else if (kind === 'archive_json') {
+      content = JSON.stringify(
+        generatePreservationBundle(words, roots, transcripts, attestations, speakers, igt, entryMeta, excludePrivate),
+        null,
+        2,
+      );
+      mime = 'application/json; charset=utf-8';
+      filename = 'naghada-forever-archive.json';
+    } else if (kind === 'elan') {
+      const rec = transcripts.find((t) => t.id === options?.recordingId) || transcripts[0];
+      if (!rec) throw new Error('No recording available to export');
+      const atts = filterByPrivacyTier(attestations, speakers, excludePrivate);
+      content = generateElanEaf(rec, atts, igt.filter((g) => g.recordingId === rec.id));
+      mime = 'application/xml; charset=utf-8';
+      filename = `${rec.id.replace(/[^a-zA-Z0-9._-]/g, '_')}.eaf`;
+    }
+
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  async setGitHubSettings(patch: { repo?: string; branch?: string }): Promise<{ repo: string; branch: string }> {
+    await this.ensureLoaded();
+    if (patch.repo !== undefined) this.state.githubRepo = patch.repo.trim();
+    if (patch.branch !== undefined) this.state.githubBranch = patch.branch.trim() || 'main';
+    await this.persist();
+    return { repo: this.state.githubRepo, branch: this.state.githubBranch };
+  }
+
+  async applyGitHubPullData(data: {
+    roots: RootEntry[];
+    words: WordEntry[];
+    transcripts?: TranscriptRecording[];
+    attestations?: Attestation[];
+    speakers?: SpeakerProfile[];
+    igt?: IgtGloss[];
+    entryMeta?: EntryAcademicMeta[];
+  }): Promise<{ roots: number; words: number; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    this.pushUndo('Pull from Private GitHub Backup');
+    this.state.roots = data.roots;
+    this.state.words = data.words;
+    if (Array.isArray(data.transcripts)) this.state.transcripts = data.transcripts;
+    if (Array.isArray(data.attestations)) this.state.attestations = data.attestations;
+    if (Array.isArray(data.speakers)) this.state.speakers = data.speakers;
+    if (Array.isArray(data.igt)) this.state.igt = data.igt;
+    if (Array.isArray(data.entryMeta)) this.state.entryMeta = data.entryMeta;
+    this.syncSpeakersFromCorpus();
+    await this.persist();
+    return { roots: data.roots.length, words: data.words.length, meta: this.getMeta() };
+  }
+}
+
+export const localStore = new LocalStudioStore();

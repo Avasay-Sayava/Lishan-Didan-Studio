@@ -1,0 +1,6 @@
+{
+  "name": "Naghada Lishan Didan Studio",
+  "description": "Compact full-stack lexicography and endangered-language preservation studio for Naghada Jewish Neo-Aramaic (Lishan Didan), with open-source SQLite persistence, GitHub repo sync, form-exact audio attestations, Ask Grandma elicitation, and multi-provider AI.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
