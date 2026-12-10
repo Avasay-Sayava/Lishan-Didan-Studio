@@ -8,7 +8,6 @@ import type {
   DetectorReport,
   ElicitationItem,
   EntryAcademicMeta,
-  GitHubSyncStatus,
   IgtGloss,
   IgtToken,
   PrivacyStatus,
@@ -127,9 +126,6 @@ export const api = {
         publicBundleClean: boolean;
         unexpectedPublicFiles: string[];
         serverStateless: boolean;
-        githubTokenConfigured: boolean;
-        defaultGithubRepo: string;
-        defaultGithubBranch: string;
       }>('/api/privacy/bundle-check'),
       localStore.getAudioStats(),
     ]);
@@ -572,115 +568,6 @@ export const api = {
     }
     emitJobs();
     return job;
-  },
-
-  // ---- Optional Secondary Private GitHub Backup (Stateless Server Proxy, Strictly Private Repos Only) ----
-  githubStatus: async (): Promise<{
-    status: GitHubSyncStatus & { isPrivate: boolean | null; privacyError?: string };
-    patchedBuildYml: string;
-  }> => {
-    await localStore.ensureLoaded();
-    const st = localStore.getState();
-    const res = await jsonFetch<{
-      repo: string;
-      branch: string;
-      tokenConfigured: boolean;
-      isPrivate: boolean | null;
-      privacyError?: string;
-      patchedBuildYml: string;
-    }>('/api/github/status', {
-      method: 'POST',
-      body: JSON.stringify({ repo: st.githubRepo || undefined, branch: st.githubBranch || undefined }),
-    });
-    return {
-      status: {
-        repo: res.repo,
-        branch: res.branch,
-        tokenConfigured: res.tokenConfigured,
-        autoPushEnabled: false,
-        dirtyCount: st.dirtyCount,
-        isPrivate: res.isPrivate,
-        privacyError: res.privacyError,
-      },
-      patchedBuildYml: res.patchedBuildYml,
-    };
-  },
-
-  updateGitHubSettings: async (patch: { repo?: string; branch?: string }) => {
-    await localStore.setGitHubSettings(patch);
-    return api.githubStatus();
-  },
-
-  githubPullPreview: async () => {
-    await localStore.ensureLoaded();
-    const st = localStore.getState();
-    return jsonFetch<{
-      repo: string;
-      branch: string;
-      remoteCommitSha: string;
-      remoteWordsCount: number;
-      remoteRootsCount: number;
-      localWordsCount: number;
-      localRootsCount: number;
-      addedWords: string[];
-      changedWords: string[];
-      addedRoots: string[];
-      changedRoots: string[];
-      isEmptyRepo?: boolean;
-    }>('/api/github/pull-preview', {
-      method: 'POST',
-      body: JSON.stringify({
-        repo: st.githubRepo || undefined,
-        branch: st.githubBranch || undefined,
-        localWords: st.words,
-        localRoots: st.roots,
-      }),
-    });
-  },
-
-  githubPull: async () => {
-    await localStore.ensureLoaded();
-    const st = localStore.getState();
-    const pulled = await jsonFetch<{
-      sha: string;
-      roots: RootEntry[];
-      words: WordEntry[];
-      transcripts?: TranscriptRecording[];
-      attestations?: Attestation[];
-      speakers?: SpeakerProfile[];
-      igt?: IgtGloss[];
-      entryMeta?: EntryAcademicMeta[];
-    }>('/api/github/pull', {
-      method: 'POST',
-      body: JSON.stringify({ repo: st.githubRepo || undefined, branch: st.githubBranch || undefined }),
-    });
-    const applied = await localStore.applyGitHubPullData(pulled);
-    return { sha: pulled.sha, roots: applied.roots, words: applied.words, meta: applied.meta };
-  },
-
-  githubPush: async (payload?: { message?: string; includeStudioData?: boolean }) => {
-    await localStore.ensureLoaded();
-    const st = localStore.getState();
-    const res = await jsonFetch<{ commitSha: string; commitUrl: string; filesCommitted: string[] }>(
-      '/api/github/push',
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          repo: st.githubRepo || undefined,
-          branch: st.githubBranch || undefined,
-          message: payload?.message,
-          includeStudioData: payload?.includeStudioData,
-          words: st.words,
-          roots: st.roots,
-          transcripts: st.transcripts,
-          attestations: st.attestations,
-          speakers: st.speakers,
-          igt: st.igt,
-          entryMeta: st.entryMeta,
-        }),
-      },
-    );
-    return { ...res, meta: localStore.getMeta() };
   },
 
   importYaml: (payload: { rootsYaml?: string; wordsYaml?: string; apply: boolean }) => localStore.importYaml(payload),

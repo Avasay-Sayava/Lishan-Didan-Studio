@@ -7,7 +7,7 @@ services:
     runtime: node
     plan: free
     autoDeploy: true
-    buildCommand: npm install && npm run build
+    buildCommand: npm install --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
@@ -26,6 +26,4 @@ services:
       - key: MODELSCOPE_API_KEY
         sync: false
       - key: KILO_API_KEY
-        sync: false
-      - key: GITHUB_TOKEN
         sync: false

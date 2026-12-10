@@ -14,7 +14,6 @@ import {
   FolderLock,
   FolderUp,
   GitBranch,
-  GitPullRequest,
   HardDrive,
   KeyRound,
   Laptop,
@@ -33,7 +32,6 @@ import type {
   AccessTier,
   DriveUserInfo,
   DriveVaultInfo,
-  GitHubSyncStatus,
   PrivacyStatus,
   SpeakerProfile,
   StudioMeta,
@@ -98,25 +96,6 @@ export function SyncExportView({
   const [vaultInfo, setVaultInfo] = useState<DriveVaultInfo | null>(null);
   const [vaultChecking, setVaultChecking] = useState(false);
 
-  // Optional Secondary Private GitHub Backup state
-  const [ghStatus, setGhStatus] = useState<(GitHubSyncStatus & { isPrivate: boolean | null; privacyError?: string }) | null>(null);
-  const [patchedBuildYml, setPatchedBuildYml] = useState('');
-  const [repoInput, setRepoInput] = useState(meta?.github.repo || '');
-  const [branchInput, setBranchInput] = useState(meta?.github.branch || 'main');
-  const [commitMsg, setCommitMsg] = useState('');
-  const [pullPreview, setPullPreview] = useState<{
-    remoteCommitSha: string;
-    remoteWordsCount: number;
-    remoteRootsCount: number;
-    addedWords: string[];
-    changedWords: string[];
-    addedRoots: string[];
-    changedRoots: string[];
-    isEmptyRepo?: boolean;
-  } | null>(null);
-  const [ghBusy, setGhBusy] = useState(false);
-  const [copiedYml, setCopiedYml] = useState(false);
-
   // Privacy-filtered export toggle
   const [excludePrivate, setExcludePrivate] = useState(true);
   const [elanRecId, setElanRecId] = useState(transcripts[0]?.id || '');
@@ -175,12 +154,6 @@ export function SyncExportView({
 
   useEffect(() => {
     void refreshPrivacy();
-    void api.githubStatus().then((res) => {
-      setGhStatus(res.status);
-      setRepoInput(res.status.repo);
-      setBranchInput(res.status.branch);
-      setPatchedBuildYml(res.patchedBuildYml);
-    }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -253,53 +226,6 @@ export function SyncExportView({
       onNotify(err instanceof Error ? err.message : 'Data Pack import failed', 'error');
     } finally {
       setPackBusy(false);
-    }
-  };
-
-  const handlePullPreview = async () => {
-    setGhBusy(true);
-    try {
-      const p = await api.githubPullPreview();
-      setPullPreview(p);
-      onNotify(
-        p.isEmptyRepo
-          ? `${p.repo} is currently empty — ready for your initial private backup push.`
-          : `Fetched remote diff from ${p.repo}@${p.remoteCommitSha.slice(0, 7)}`,
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'GitHub pull preview failed', 'error');
-    } finally {
-      setGhBusy(false);
-    }
-  };
-
-  const handleApplyPull = async () => {
-    setGhBusy(true);
-    try {
-      const res = await api.githubPull();
-      setPullPreview(null);
-      onRefreshBootstrap();
-      await refreshPrivacy();
-      onNotify(`Loaded ${res.words} words & ${res.roots} roots from private GitHub (${res.sha.slice(0, 7)})`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'GitHub pull failed', 'error');
-    } finally {
-      setGhBusy(false);
-    }
-  };
-
-  const handlePushGitHub = async () => {
-    setGhBusy(true);
-    try {
-      const res = await api.githubPush({ message: commitMsg || undefined, includeStudioData: true });
-      setCommitMsg('');
-      onRefreshBootstrap();
-      await refreshPrivacy();
-      onNotify(`Committed ${res.filesCommitted.length} curated archival files (${res.commitSha.slice(0, 7)}) to private repo`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'GitHub push failed', 'error');
-    } finally {
-      setGhBusy(false);
     }
   };
 
@@ -1063,138 +989,6 @@ npm run dev`}
                 </ul>
               </div>
             </div>
-          </div>
-        </details>
-
-        {/* Optional Secondary Private GitHub Backup (Collapsed by default — strictly Private Repos Only) */}
-        <details className="p-4 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D]">
-          <summary className="cursor-pointer flex items-center justify-between gap-2 text-sm font-semibold">
-            <span className="inline-flex items-center gap-2">
-              <GitBranch className="w-4 h-4 text-[#6C6960]" />
-              Optional Secondary Backup: Private GitHub Data Repository
-            </span>
-            <span className="font-mono text-[11px] font-normal text-[#6C6960] dark:text-[#8E959E]">
-              {ghStatus?.tokenConfigured
-                ? ghStatus.isPrivate === true
-                  ? `Private verified (${ghStatus.repo})`
-                  : ghStatus.isPrivate === false
-                    ? 'BLOCKED (public repo)'
-                    : 'Token set'
-                : 'Optional (uses Private-Repo Safety Lock)'}
-            </span>
-          </summary>
-
-          <div className="mt-3 pt-3 border-t border-[#ECEAE2] dark:border-[#232830] space-y-3 text-xs">
-            <p className="text-[#57544C] dark:text-[#9CA3AF]">
-              If you also want Git commit history for your curated corpus, point this to a <strong>separate PRIVATE</strong>{' '}
-              GitHub data repository (never the public tool repo). Pushes are strictly blocked if the target repo is public,
-              and <code className="font-mono">workbench/staging</code> is never committed.
-            </p>
-
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-              <input
-                value={repoInput}
-                onChange={(e) => setRepoInput(e.target.value)}
-                placeholder="owner/private-data-repo"
-                className="sm:col-span-5 h-8 px-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
-              />
-              <input
-                value={branchInput}
-                onChange={(e) => setBranchInput(e.target.value)}
-                placeholder="main"
-                className="sm:col-span-2 h-8 px-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
-              />
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await api.updateGitHubSettings({ repo: repoInput, branch: branchInput });
-                  setGhStatus(res.status);
-                  await refreshPrivacy();
-                  onNotify(`Saved backup target ${res.status.repo}@${res.status.branch}`);
-                }}
-                className="sm:col-span-2 h-8 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
-              >
-                Save Target
-              </button>
-              <button
-                type="button"
-                disabled={ghBusy}
-                onClick={handlePullPreview}
-                className="sm:col-span-3 h-8 px-2.5 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${ghBusy ? 'animate-spin' : ''}`} /> Pull Diff
-              </button>
-            </div>
-
-            {pullPreview && (
-              <div className="p-3 rounded border border-[#0F5C6E]/35 bg-[#0F5C6E]/6 dark:bg-[#38BDF8]/10 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono">
-                    {pullPreview.isEmptyRepo
-                      ? 'Private repository is empty — ready for initial push.'
-                      : `Remote ${pullPreview.remoteCommitSha.slice(0, 7)}: ${pullPreview.remoteWordsCount} words, ${pullPreview.remoteRootsCount} roots`}
-                  </span>
-                  {!pullPreview.isEmptyRepo && (
-                    <button
-                      type="button"
-                      onClick={handleApplyPull}
-                      className="h-7 px-3 rounded bg-[#0F5C6E] text-white font-medium cursor-pointer"
-                    >
-                      Apply Pull to Browser
-                    </button>
-                  )}
-                </div>
-                {!pullPreview.isEmptyRepo && (
-                  <div className="text-[11px] text-[#57544C] dark:text-[#9CA3AF]">
-                    Words: +{pullPreview.addedWords.length} new, {pullPreview.changedWords.length} changed · Roots: +
-                    {pullPreview.addedRoots.length} new, {pullPreview.changedRoots.length} changed
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                value={commitMsg}
-                onChange={(e) => setCommitMsg(e.target.value)}
-                placeholder="Optional commit message…"
-                className="h-8 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315] flex-1 min-w-[220px]"
-              />
-              <button
-                type="button"
-                disabled={ghBusy || !ghStatus?.tokenConfigured}
-                onClick={handlePushGitHub}
-                className="h-8 px-3 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] disabled:opacity-45 text-white font-medium inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <GitPullRequest className="w-3.5 h-3.5" />
-                Push Curated Backup to Private GitHub
-              </button>
-            </div>
-
-            {patchedBuildYml && (
-              <details className="pt-1">
-                <summary className="cursor-pointer text-[#0F5C6E] dark:text-[#38BDF8] font-medium">
-                  Recommended .github/workflows/build.yml template
-                </summary>
-                <div className="mt-2 relative">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(patchedBuildYml);
-                      setCopiedYml(true);
-                      setTimeout(() => setCopiedYml(false), 1800);
-                    }}
-                    className="absolute top-2 right-2 h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    {copiedYml ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                    {copiedYml ? 'Copied' : 'Copy YAML'}
-                  </button>
-                  <pre className="p-3 rounded bg-[#FAF9F5] dark:bg-[#111315] border border-[#ECEAE2] dark:border-[#232830] overflow-x-auto font-mono text-[11px] max-h-56">
-                    {patchedBuildYml}
-                  </pre>
-                </div>
-              </details>
-            )}
           </div>
         </details>
       </div>

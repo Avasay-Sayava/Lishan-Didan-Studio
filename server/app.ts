@@ -6,14 +6,7 @@ import multer from 'multer';
 import type {
   AIProviderId,
   AISettings,
-  Attestation,
-  EntryAcademicMeta,
-  IgtGloss,
   IgtToken,
-  RootEntry,
-  SpeakerProfile,
-  TranscriptRecording,
-  WordEntry,
 } from '../shared/types.js';
 import {
   fetchProviderModels,
@@ -22,16 +15,6 @@ import {
   saveAISettings,
   transcribeOrAlignAudio,
 } from './ai.js';
-import {
-  checkGitHubRepoPrivacy,
-  getDefaultGitHubBranch,
-  getDefaultGitHubRepo,
-  isGitHubTokenConfigured,
-  PATCHED_BUILD_YML,
-  previewGitHubPull,
-  pullFromGitHub,
-  pushToGitHub,
-} from './github.js';
 
 // In-memory upload buffer ONLY — never writes private user audio to the shared server disk!
 const upload = multer({
@@ -132,9 +115,6 @@ export function createApiApp(): Express {
       publicBundleClean: scan.clean,
       unexpectedPublicFiles: scan.unexpected,
       serverStateless: true,
-      githubTokenConfigured: isGitHubTokenConfigured(),
-      defaultGithubRepo: getDefaultGitHubRepo(),
-      defaultGithubBranch: getDefaultGitHubBranch(),
     });
   });
 
@@ -396,91 +376,6 @@ Return JSON ONLY:
         provider: req.body?.provider === 'groq' ? 'groq' : 'gemini',
         model: req.body?.model ? String(req.body.model) : undefined,
         fewShotContext: req.body?.fewShotContext ? String(req.body.fewShotContext) : undefined,
-      });
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-    }
-  });
-
-  // ---- Stateless Optional Secondary Private GitHub Backup (Strictly Enforces private === true) ----
-  app.post('/api/github/status', async (req, res) => {
-    const repo = String(req.body?.repo || getDefaultGitHubRepo());
-    const branch = String(req.body?.branch || getDefaultGitHubBranch());
-    const tokenConfigured = isGitHubTokenConfigured();
-    const privacy = tokenConfigured
-      ? await checkGitHubRepoPrivacy(repo)
-      : { repo, isPrivate: null, error: 'GITHUB_TOKEN not configured on server' };
-    res.json({
-      repo,
-      branch,
-      tokenConfigured,
-      isPrivate: privacy.isPrivate,
-      privacyError: privacy.error,
-      patchedBuildYml: PATCHED_BUILD_YML,
-    });
-  });
-
-  app.post('/api/github/pull-preview', async (req, res) => {
-    try {
-      const { repo, branch, localWords, localRoots } = (req.body || {}) as {
-        repo?: string;
-        branch?: string;
-        localWords?: WordEntry[];
-        localRoots?: RootEntry[];
-      };
-      const preview = await previewGitHubPull({
-        repo: repo || getDefaultGitHubRepo(),
-        branch: branch || getDefaultGitHubBranch(),
-        localWords,
-        localRoots,
-      });
-      res.json(preview);
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-    }
-  });
-
-  app.post('/api/github/pull', async (req, res) => {
-    try {
-      const { repo, branch } = (req.body || {}) as { repo?: string; branch?: string };
-      const pulled = await pullFromGitHub({
-        repo: repo || getDefaultGitHubRepo(),
-        branch: branch || getDefaultGitHubBranch(),
-      });
-      res.json(pulled);
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-    }
-  });
-
-  app.post('/api/github/push', async (req, res) => {
-    try {
-      const body = (req.body || {}) as {
-        repo?: string;
-        branch?: string;
-        message?: string;
-        includeStudioData?: boolean;
-        words?: WordEntry[];
-        roots?: RootEntry[];
-        transcripts?: TranscriptRecording[];
-        attestations?: Attestation[];
-        speakers?: SpeakerProfile[];
-        igt?: IgtGloss[];
-        entryMeta?: EntryAcademicMeta[];
-      };
-      const result = await pushToGitHub({
-        repo: body.repo || getDefaultGitHubRepo(),
-        branch: body.branch || getDefaultGitHubBranch(),
-        message: body.message,
-        includeStudioData: body.includeStudioData,
-        words: body.words || [],
-        roots: body.roots || [],
-        transcripts: body.transcripts || [],
-        attestations: body.attestations || [],
-        speakers: body.speakers || [],
-        igt: body.igt || [],
-        entryMeta: body.entryMeta || [],
       });
       res.json(result);
     } catch (err) {
