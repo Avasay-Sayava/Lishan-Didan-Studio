@@ -13,6 +13,8 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: "22"
       - key: GEMINI_API_KEY
         sync: false
       - key: GROQ_API_KEY
