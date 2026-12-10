@@ -15,7 +15,7 @@ A cross-OS lexicography, audio transcription, and field-elicitation studio for J
 ## 1. Run Locally on Fedora Linux (or macOS / Windows)
 
 ```bash
-git clone https://github.com/<your-username>/Lishan-Didan-Studio.git
+git clone https://github.com/Avasay-Sayava/Lishan-Didan-Studio.git
 cd Lishan-Didan-Studio
 cp .env.example .env
 ```
