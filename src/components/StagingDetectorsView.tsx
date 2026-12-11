@@ -349,12 +349,40 @@ export function StagingDetectorsView({
 
   const totalPending = useMemo(() => staging.filter((s) => s.status === 'pending').length, [staging]);
 
-  const waRecordings = useMemo(
-    () => transcripts.filter((t) => t.source === 'whatsapp' || /^(?:wa_|ptt-|aud-)/i.test(t.id)),
-    [transcripts],
+  const waRecordings = useMemo(() => {
+    return transcripts
+      .filter((t) => t.source === 'whatsapp' || Boolean(t.month) || /^(?:wa_|ptt-|aud-)/i.test(t.id))
+      .sort((a, b) => (b.month || b.title).localeCompare(a.month || a.title));
+  }, [transcripts]);
+
+  const legacySingleWaCount = useMemo(
+    () =>
+      waRecordings.filter(
+        (t) => !t.month && /(?:PTT|AUD)-\d{8}-WA\d+/i.test(`${t.id} ${t.local_filename || ''} ${t.title || ''}`),
+      ).length,
+    [waRecordings],
   );
-  const waUntranscribed = useMemo(() => waRecordings.filter((t) => (t.segments || []).length === 0), [waRecordings]);
-  const visibleWaRecs = waVoiceFilter === 'untranscribed' ? waUntranscribed : waRecordings;
+
+  const countUntranscribedInRec = (t: TranscriptRecording): number => {
+    if ((t.segments || []).length === 0) return 1;
+    return t.segments.filter((s) => !s.ld?.trim()).length;
+  };
+
+  const countClipsInRec = (t: TranscriptRecording): number => Math.max(1, (t.segments || []).length);
+
+  const waTotalClips = useMemo(
+    () => waRecordings.reduce((acc, r) => acc + countClipsInRec(r), 0),
+    [waRecordings],
+  );
+  const waUntranscribedClips = useMemo(
+    () => waRecordings.reduce((acc, r) => acc + countUntranscribedInRec(r), 0),
+    [waRecordings],
+  );
+  const waRecsWithUntranscribed = useMemo(
+    () => waRecordings.filter((r) => countUntranscribedInRec(r) > 0),
+    [waRecordings],
+  );
+  const visibleWaRecs = waVoiceFilter === 'untranscribed' ? waRecsWithUntranscribed : waRecordings;
 
   const activeJobs = jobs.filter(
     (j) =>
@@ -840,14 +868,14 @@ export function StagingDetectorsView({
             {waSummary && <div className="font-mono text-[11px] text-[#0F5C6E] dark:text-[#38BDF8]">{waSummary}</div>}
           </div>
 
-          {/* WhatsApp Voice Notes List + Local Batch Transcription */}
+          {/* WhatsApp Monthly Voice Notes + Local Batch Transcription */}
           <div className="rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] overflow-hidden">
             <div className="px-3 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A] flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <AudioLines className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8]" />
-                <span className="font-semibold">WhatsApp Voice Notes</span>
-                <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E]">
-                  {waUntranscribed.length} untranscribed / {waRecordings.length} total
+                <span className="font-semibold">WhatsApp Voice Notes (By Month)</span>
+                <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E] tabular-nums">
+                  {waUntranscribedClips} untranscribed / {waTotalClips} clips ({waRecordings.length} mo)
                 </span>
                 <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden text-[11px]">
                   <button
@@ -864,12 +892,25 @@ export function StagingDetectorsView({
                     onClick={() => setWaVoiceFilter('all')}
                     className={`px-2 py-0.5 cursor-pointer ${waVoiceFilter === 'all' ? 'bg-[#0F5C6E] text-white' : ''}`}
                   >
-                    All
+                    All Months
                   </button>
                 </div>
+                {legacySingleWaCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await api.groupSingleWhatsAppRecordingsByMonth();
+                      onRefreshBootstrap();
+                      onNotify(`Grouped ${res.mergedCount} voice notes into ${res.monthCount} monthly transcript(s)`);
+                    }}
+                    className="h-6 px-2 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[11px] font-medium cursor-pointer"
+                  >
+                    Group {legacySingleWaCount} Single Clips by Month
+                  </button>
+                )}
               </div>
 
-              {aiEnabled && waUntranscribed.length > 0 && (
+              {aiEnabled && waUntranscribedClips > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <select
                     value={waProvider}
@@ -890,14 +931,14 @@ export function StagingDetectorsView({
                   <button
                     type="button"
                     onClick={async () => {
-                      const batchIds = waUntranscribed.slice(0, 25).map((r) => r.id);
-                      await api.startTranscribeWhatsAppJob(batchIds, waProvider, autoStageOnTranscribe);
+                      const monthIds = waRecsWithUntranscribed.map((r) => r.id);
+                      await api.startTranscribeWhatsAppJob(monthIds, waProvider, autoStageOnTranscribe, 25);
                       onRefreshBootstrap();
-                      onNotify(`Started transcribing ${batchIds.length} WhatsApp voice note(s)`);
+                      onNotify(`Started transcribing next ${Math.min(25, waUntranscribedClips)} voice note(s)`);
                     }}
                     className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white font-medium inline-flex items-center gap-1 cursor-pointer"
                   >
-                    <Sparkles className="w-3.5 h-3.5" /> Transcribe Next {Math.min(25, waUntranscribed.length)}
+                    <Sparkles className="w-3.5 h-3.5" /> Transcribe Next {Math.min(25, waUntranscribedClips)}
                   </button>
                 </div>
               )}
@@ -905,42 +946,50 @@ export function StagingDetectorsView({
 
             {visibleWaRecs.length === 0 ? (
               <div className="p-6 text-center text-xs text-[#6C6960]">
-                No WhatsApp voice notes here yet. Select your WhatsApp folder above to import `.opus`/`.mp3` clips paired with chat context.
+                No WhatsApp voice notes here yet. Select your WhatsApp folder above to group `.opus`/`.mp3` clips by month with chat context.
               </div>
             ) : (
               <div className="max-h-[420px] overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#232830]">
-                {visibleWaRecs.slice(0, 150).map((rec) => (
-                  <div
-                    key={rec.id}
-                    className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs hover:bg-[#FAF9F5] dark:hover:bg-[#1C2026]"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium truncate text-[#171614] dark:text-white">{rec.title}</div>
-                      {rec.notes && (
-                        <div className="text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate">
-                          {rec.notes.replace(/\n/g, ' · ')}
+                {visibleWaRecs.map((rec) => {
+                  const total = countClipsInRec(rec);
+                  const pending = countUntranscribedInRec(rec);
+                  const transcribed = total - pending;
+                  return (
+                    <div
+                      key={rec.id}
+                      className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs hover:bg-[#FAF9F5] dark:hover:bg-[#1C2026]"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium truncate text-[#171614] dark:text-white">{rec.title}</div>
+                        <div className="text-[11px] font-mono text-[#6C6960] dark:text-[#8E959E] tabular-nums">
+                          {transcribed}/{total} transcribed{pending > 0 ? ` · ${pending} pending` : ' · done'}
                         </div>
-                      )}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {aiEnabled && pending > 0 && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.startTranscribeWhatsAppJob([rec.id], waProvider, autoStageOnTranscribe, 25);
+                              onRefreshBootstrap();
+                              onNotify(`Transcribing ${Math.min(25, pending)} clip(s) in ${rec.title}`);
+                            }}
+                            className="h-6 px-2 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Sparkles className="w-3 h-3" /> Transcribe {Math.min(25, pending)}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onOpenRecording(rec.id)}
+                          className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer hover:border-[#0F5C6E]"
+                        >
+                          <Play className="w-3 h-3" /> Open
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
-                        {rec.segments.length ? `${rec.segments.length} seg` : 'untranscribed'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onOpenRecording(rec.id)}
-                        className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer hover:border-[#0F5C6E]"
-                      >
-                        <Play className="w-3 h-3" /> Open
-                      </button>
-                    </div>
-                  </div>
-                ))}
-                {visibleWaRecs.length > 150 && (
-                  <div className="px-3 py-2 text-[11px] font-mono text-[#6C6960] text-center">
-                    Showing 150 of {visibleWaRecs.length} — open Audio tab to browse all.
-                  </div>
-                )}
+                  );
+                })}
               </div>
             )}
           </div>

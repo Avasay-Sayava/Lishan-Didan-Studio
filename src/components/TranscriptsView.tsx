@@ -29,7 +29,7 @@ import type {
   WordTiming,
 } from '../../shared/types';
 import { api, resolvePlayableAudio } from '../lib/api';
-import { localStore } from '../lib/localStore';
+import { getSegmentAudioRef, isMultiClipRecording, localStore } from '../lib/localStore';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
 
@@ -49,9 +49,10 @@ interface TranscriptsViewProps {
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
-function fmtSec(s: number): string {
-  const m = Math.floor(s / 60);
-  const rem = (s % 60).toFixed(1).padStart(4, '0');
+function fmtSec(s?: number): string {
+  const n = typeof s === 'number' && Number.isFinite(s) ? Math.max(0, s) : 0;
+  const m = Math.floor(n / 60);
+  const rem = (n % 60).toFixed(1).padStart(4, '0');
   return `${m}:${rem}`;
 }
 
@@ -263,14 +264,65 @@ export function TranscriptsView({
     }
   };
 
+  const handleLinkSegmentAudio = async (recordingId: string, segmentId: string, file: File) => {
+    try {
+      const res = await api.linkAudioFileToSegment(recordingId, segmentId, file);
+      onTranscriptSaved(res.transcript);
+      setAudioRevision((n) => n + 1);
+      onNotify(`Linked ${res.filename} → ${segmentId}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to link segment audio', 'error');
+    }
+  };
+
+  const isMultiClip = useMemo(() => (selectedRec ? isMultiClipRecording(selectedRec) : false), [selectedRec]);
+  const [activeSegId, setActiveSegId] = useState<string | null>(null);
+  const [activeSegFilename, setActiveSegFilename] = useState<string>('');
+  const [transcribingSegId, setTranscribingSegId] = useState<string | null>(null);
+
   // Resolve playable audio src directly from persistent IndexedDB or private Google Drive audio/
+  // Supports both single-file recordings AND monthly WhatsApp recordings (per-segment audio clips).
   const [resolvedAudioSrc, setResolvedAudioSrc] = useState('');
   useEffect(() => {
     let cancelled = false;
     if (!selectedRec) {
       setResolvedAudioSrc('');
+      setActiveSegId(null);
+      setActiveSegFilename('');
       return;
     }
+
+    if (isMultiClip) {
+      const targetSeg =
+        (activeSegId ? selectedRec.segments.find((s) => s.id === activeSegId) : undefined) ||
+        (focusTarget?.recordingId === selectedRec.id && focusTarget.segmentId
+          ? selectedRec.segments.find((s) => s.id === focusTarget.segmentId)
+          : undefined) ||
+        selectedRec.segments.find((s) => localStore.hasSegmentAudioInSet(s, audioKeys)) ||
+        selectedRec.segments[0];
+
+      if (!targetSeg) {
+        setResolvedAudioSrc('');
+        setActiveSegFilename('');
+        return;
+      }
+      const ref = getSegmentAudioRef(targetSeg, selectedRec);
+      if (targetSeg.id !== activeSegId) setActiveSegId(targetSeg.id);
+      setActiveSegFilename(ref.filename || targetSeg.id);
+      void resolvePlayableAudio(ref)
+        .then((url) => {
+          if (!cancelled) setResolvedAudioSrc(url || '');
+        })
+        .catch(() => {
+          if (!cancelled) setResolvedAudioSrc('');
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setActiveSegId(null);
+    setActiveSegFilename(selectedRec.local_filename || '');
     void resolvePlayableAudio({
       audioUrl: selectedRec.audio_url,
       filename: selectedRec.local_filename,
@@ -285,7 +337,7 @@ export function TranscriptsView({
     return () => {
       cancelled = true;
     };
-  }, [selectedRec, audioRevision]);
+  }, [selectedRec, isMultiClip, activeSegId, audioRevision, audioKeys, focusTarget]);
 
   useEffect(() => {
     const a = audioRef.current;
@@ -358,11 +410,40 @@ export function TranscriptsView({
     void a.play();
   };
 
+  const playSegment = async (seg: TranscriptSegment, startOverride?: number) => {
+    if (!selectedRec) return;
+    const targetSec = startOverride ?? seg.start ?? 0;
+    const ref = getSegmentAudioRef(seg, selectedRec);
+    if (ref.isSegmentOwn) {
+      setActiveSegId(seg.id);
+      setActiveSegFilename(ref.filename || seg.id);
+      const url = await resolvePlayableAudio(ref);
+      if (!url) {
+        onNotify(`Audio missing for ${ref.filename || seg.id} — click Link or import folder.`, 'error');
+        return;
+      }
+      setResolvedAudioSrc(url);
+      const a = audioRef.current;
+      if (a) {
+        if (a.src !== url) {
+          a.src = url;
+        }
+        a.currentTime = Math.max(0, targetSec);
+        a.playbackRate = speed;
+        void a.play().catch(() => {});
+      }
+      return;
+    }
+    seekAndPlay(targetSec);
+  };
+
   const handleTokenClick = async (token: string, seg: TranscriptSegment, timed?: WordTiming) => {
     const clean = token.replace(/^[,.;:!?()\[\]"'״׳—–]+|[,.;:!?()\[\]"'״׳—–]+$/g, '');
     if (!clean) return;
-    const startSec = timed ? timed.start : seg.start;
-    const endSec = timed ? timed.end : seg.end;
+    const rawStart = timed ? timed.start : seg.start;
+    const rawEnd = timed ? timed.end : seg.end;
+    const startSec = typeof rawStart === 'number' && Number.isFinite(rawStart) ? rawStart : 0;
+    const endSec = typeof rawEnd === 'number' && Number.isFinite(rawEnd) ? rawEnd : 0;
     setInspected({ token: clean, seg, startSec, endSec, matches: [], loading: true });
     try {
       const res = await api.lookupToken(clean);
@@ -375,15 +456,18 @@ export function TranscriptsView({
   const handlePinAttestation = async (match: SurfaceMatch) => {
     if (!inspected || !selectedRec) return;
     try {
+      const segAudio = getSegmentAudioRef(inspected.seg, selectedRec);
+      const safeStart = Number.isFinite(inspected.startSec) ? inspected.startSec : 0;
+      const safeEnd = Number.isFinite(inspected.endSec) ? inspected.endSec : 0;
       const { attestation } = await api.saveAttestation({
         target: match.slot,
         recordingId: selectedRec.id,
         segmentId: inspected.seg.id,
-        audioUrl: selectedRec.audio_url,
-        audioFilename: selectedRec.local_filename,
-        driveFileId: selectedRec.driveFileId,
-        startSec: inspected.startSec,
-        endSec: inspected.endSec,
+        audioUrl: segAudio.audioUrl,
+        audioFilename: segAudio.filename,
+        driveFileId: segAudio.driveFileId,
+        startSec: safeStart,
+        endSec: safeEnd,
         speaker: inspected.seg.sender || selectedRec.speaker || 'Naghada speaker',
         contextLd: inspected.seg.ld,
         contextHe: inspected.seg.he,
@@ -392,7 +476,7 @@ export function TranscriptsView({
       });
       onAttestationSaved(attestation);
       onNotify(
-        `Pinned audio cut (${inspected.startSec.toFixed(1)}s–${inspected.endSec.toFixed(1)}s) → ${match.slot.surface} (${match.entryId})`,
+        `Pinned audio cut (${safeStart.toFixed(1)}s–${safeEnd.toFixed(1)}s) → ${match.slot.surface} (${match.entryId})`,
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to pin audio cut', 'error');
@@ -565,6 +649,45 @@ export function TranscriptsView({
       onNotify(err instanceof Error ? err.message : 'AI transcription failed', 'error');
     } finally {
       setAiAudioBusy(false);
+    }
+  };
+
+  const handleTranscribeSegment = async (seg: TranscriptSegment) => {
+    if (!selectedRec) return;
+    setTranscribingSegId(seg.id);
+    try {
+      const ref = getSegmentAudioRef(seg, selectedRec);
+      const stored = await api.getAudioBlobByRef(ref);
+      if (!stored) throw new Error(`Audio missing for ${ref.filename || seg.id}`);
+      const res = await api.aiTranscribe({
+        file: stored.blob,
+        filename: stored.filename,
+        referenceText: [seg.ld, seg.notes].filter(Boolean).join('\n').trim() || undefined,
+        provider: aiAudioProvider,
+      });
+      const endSec = res.words.length ? res.words[res.words.length - 1].end : seg.end || 8;
+      const updated: TranscriptRecording = {
+        ...selectedRec,
+        segments: selectedRec.segments.map((s) =>
+          s.id === seg.id
+            ? {
+                ...s,
+                end: s.end > 0 ? s.end : Number(endSec.toFixed(2)),
+                ld: res.ld || s.ld,
+                en: res.en || s.en || '',
+                he: res.he || s.he || '',
+                words: res.words.length ? res.words : s.words,
+              }
+            : s,
+        ),
+      };
+      const { transcript } = await api.saveTranscript(updated);
+      onTranscriptSaved(transcript);
+      onNotify(`Transcribed ${stored.filename} via ${res.provider}/${res.model}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Segment transcription failed', 'error');
+    } finally {
+      setTranscribingSegId(null);
     }
   };
 
@@ -753,6 +876,8 @@ export function TranscriptsView({
           {filteredTranscripts.map((rec) => {
             const active = selectedRec?.id === rec.id;
             const segCount = rec.segments?.length || 0;
+            const multi = isMultiClipRecording(rec);
+            const segAudioStats = multi ? localStore.countReadySegmentsInSet(rec, audioKeys) : null;
             const hasAudio = localStore.hasAudioInSet(rec, audioKeys);
             const hasUncertain = (rec.segments || []).some((s) => s.ld?.includes('[?]'));
             return (
@@ -761,6 +886,7 @@ export function TranscriptsView({
                 type="button"
                 onClick={() => {
                   setSelectedId(rec.id);
+                  setActiveSegId(null);
                   setMobileListOpen(false);
                   setLoopSeg(null);
                   setTimingSegId(null);
@@ -775,12 +901,22 @@ export function TranscriptsView({
                       className={`w-2 h-2 rounded-full shrink-0 ${
                         hasAudio ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-amber-500'
                       }`}
-                      title={hasAudio ? 'Audio ready' : 'Missing audio file'}
+                      title={
+                        segAudioStats && segAudioStats.total > 0
+                          ? `${segAudioStats.ready}/${segAudioStats.total} clips ready`
+                          : hasAudio
+                            ? 'Audio ready'
+                            : 'Missing audio file'
+                      }
                     />
                     <span className="font-medium text-xs text-[#171614] dark:text-white truncate">{rec.title}</span>
                   </div>
-                  <span className="font-mono text-[10px] text-[#6C6960] dark:text-[#8E959E] shrink-0">
-                    {segCount === 0 ? '—' : `${segCount}`}
+                  <span className="font-mono text-[10px] text-[#6C6960] dark:text-[#8E959E] shrink-0 tabular-nums">
+                    {segAudioStats && segAudioStats.total > 0
+                      ? `${segAudioStats.ready}/${segAudioStats.total}`
+                      : segCount === 0
+                        ? '—'
+                        : `${segCount}`}
                   </span>
                 </div>
                 <div className="pl-3.5 text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate flex items-center gap-1.5">
@@ -810,8 +946,22 @@ export function TranscriptsView({
                 <div className="min-w-0">
                   <h2 className="text-sm font-semibold text-[#171614] dark:text-white truncate">{selectedRec.title}</h2>
                   <p className="text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate">
-                    {selectedRec.speaker || 'Speaker'} ·{' '}
-                    <span className="font-mono">{selectedRec.local_filename || selectedRec.id}</span>
+                    {isMultiClip ? (
+                      <>
+                        {selectedRec.segments.length} voice notes
+                        {activeSegFilename ? (
+                          <>
+                            {' '}
+                            · playing <span className="font-mono text-[#0F5C6E] dark:text-[#38BDF8]">{activeSegFilename}</span>
+                          </>
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        {selectedRec.speaker || 'Speaker'} ·{' '}
+                        <span className="font-mono">{selectedRec.local_filename || selectedRec.id}</span>
+                      </>
+                    )}
                   </p>
                 </div>
               </div>
@@ -827,26 +977,28 @@ export function TranscriptsView({
                   </button>
                 )}
 
-                <label
-                  className={`h-7 px-2 rounded border text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                    resolvedAudioSrc
-                      ? 'border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228]'
-                      : 'border-amber-500 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
-                  }`}
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  {resolvedAudioSrc ? 'Replace File' : 'Link Audio File'}
-                  <input
-                    type="file"
-                    accept="audio/*,.opus,.ogg,.mp3,.m4a,.wav,.webm,.wma"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) void handleLinkSingleAudio(selectedRec.id, f);
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
+                {!isMultiClip && (
+                  <label
+                    className={`h-7 px-2 rounded border text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                      resolvedAudioSrc
+                        ? 'border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228]'
+                        : 'border-amber-500 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                    }`}
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    {resolvedAudioSrc ? 'Replace File' : 'Link Audio File'}
+                    <input
+                      type="file"
+                      accept="audio/*,.opus,.ogg,.mp3,.m4a,.wav,.webm,.wma"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void handleLinkSingleAudio(selectedRec.id, f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                )}
 
                 <button
                   type="button"
@@ -883,7 +1035,26 @@ export function TranscriptsView({
                         <option value="gemini">Gemini</option>
                         <option value="groq">Groq</option>
                       </select>
-                      {resolvedAudioSrc ? (
+                      {isMultiClip ? (
+                        <button
+                          type="button"
+                          disabled={aiAudioBusy}
+                          onClick={async () => {
+                            const pendingCount = selectedRec.segments.filter((s) => !s.ld?.trim()).length;
+                            if (pendingCount === 0) {
+                              onNotify('All clips in this month already have transcripts');
+                              return;
+                            }
+                            await api.startTranscribeWhatsAppJob([selectedRec.id], aiAudioProvider, true, 25);
+                            onRefreshBootstrap();
+                            onNotify(`Transcribing up to ${Math.min(25, pendingCount)} clip(s) in ${selectedRec.title}`);
+                          }}
+                          className="h-7 px-2.5 text-xs font-medium bg-[#0F5C6E] text-white inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          Transcribe Month ({selectedRec.segments.filter((s) => !s.ld?.trim()).length})
+                        </button>
+                      ) : resolvedAudioSrc ? (
                         <button
                           type="button"
                           disabled={aiAudioBusy}
@@ -1092,7 +1263,13 @@ export function TranscriptsView({
 
             {selectedRec?.segments.slice(0, visibleSegs).map((seg) => {
               const isEditing = editingSegId === seg.id && editDraft;
-              const isActive = resolvedAudioSrc && curTime >= seg.start && curTime <= seg.end;
+              const segAudioRef = getSegmentAudioRef(seg, selectedRec);
+              const segHasAudio = segAudioRef.isSegmentOwn
+                ? localStore.hasSegmentAudioInSet(seg, audioKeys)
+                : Boolean(resolvedAudioSrc);
+              const isActive = segAudioRef.isSegmentOwn
+                ? activeSegId === seg.id && Boolean(resolvedAudioSrc)
+                : Boolean(resolvedAudioSrc) && curTime >= seg.start && curTime <= seg.end;
               const tokens = seg.words?.length
                 ? seg.words.map((w, i) => ({ text: w.word, timed: w, key: `${seg.id}-w-${i}` }))
                 : (seg.ld || '')
@@ -1103,25 +1280,63 @@ export function TranscriptsView({
               return (
                 <div
                   key={seg.id}
-                  className={`px-4 py-3 space-y-1.5 transition-colors ${
+                  className={`px-4 py-2.5 space-y-1.5 transition-colors ${
                     isActive ? 'bg-[#0F5C6E]/6 dark:bg-[#38BDF8]/8' : ''
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-[#6C6960] dark:text-[#8E959E]">
-                    <div className="flex items-center gap-2 font-mono">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6C6960] dark:text-[#8E959E]">
+                    <div className="flex flex-wrap items-center gap-2 font-mono min-w-0">
+                      {segAudioRef.isSegmentOwn && (
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            segHasAudio ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-amber-500'
+                          }`}
+                          title={segHasAudio ? 'Voice note ready' : 'Missing voice note audio'}
+                        />
+                      )}
                       <button
                         type="button"
-                        onClick={() => seekAndPlay(seg.start)}
+                        onClick={() => void playSegment(seg)}
                         className="inline-flex items-center gap-1 text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer"
                       >
                         <Play className="w-3 h-3 fill-current" />
-                        {fmtSec(seg.start)}–{fmtSec(seg.end)}
+                        {segAudioRef.isSegmentOwn
+                          ? segAudioRef.filename || seg.id
+                          : `${fmtSec(seg.start)}–${fmtSec(seg.end)}`}
                       </button>
+                      {seg.date && <span>{seg.date}</span>}
                       <span>{seg.sender || selectedRec.speaker}</span>
-                      <span>· {seg.id}</span>
+                      {!segAudioRef.isSegmentOwn && <span>· {seg.id}</span>}
                       {seg.words?.length ? <span>· {seg.words.length} timed</span> : null}
                     </div>
                     <div className="flex items-center gap-1.5">
+                      {segAudioRef.isSegmentOwn && !segHasAudio && (
+                        <label className="h-5 px-1.5 rounded border border-amber-500/70 text-amber-800 dark:text-amber-300 text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer">
+                          <Upload className="w-2.5 h-2.5" /> Link
+                          <input
+                            type="file"
+                            accept="audio/*,.opus,.ogg,.mp3,.m4a,.wav,.webm,.wma"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) void handleLinkSegmentAudio(selectedRec.id, seg.id, f);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                      )}
+                      {aiEnabled && segAudioRef.isSegmentOwn && segHasAudio && (
+                        <button
+                          type="button"
+                          disabled={transcribingSegId === seg.id}
+                          onClick={() => void handleTranscribeSegment(seg)}
+                          title="Transcribe this voice note with AI"
+                          className="h-5 px-1.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <Sparkles className="w-2.5 h-2.5" />
+                          {transcribingSegId === seg.id ? '…' : seg.ld ? 'Re-AI' : 'Transcribe'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setLoopSeg(loopSeg?.id === seg.id ? null : seg)}
@@ -1151,7 +1366,7 @@ export function TranscriptsView({
                           setTimingTokens(splitSentenceForTimingOrIgt(seg.ld || ''));
                           setTimingIdx(0);
                           setTimingCaptured([]);
-                          seekAndPlay(seg.start);
+                          void playSegment(seg);
                         }}
                         title="Tap M-key to stamp exact word timings (splits hyphenated clitics like əm-rēši)"
                         className="p-1 rounded hover:bg-[#EFECE3] dark:hover:bg-[#1E2228] cursor-pointer"
@@ -1171,6 +1386,18 @@ export function TranscriptsView({
                       </button>
                     </div>
                   </div>
+
+                  {!isEditing && seg.notes && (
+                    <div className="text-[11px] text-[#6C6960] dark:text-[#8E959E] bg-[#FAF9F5] dark:bg-[#16191D] px-2 py-1 rounded border border-[#ECEAE2] dark:border-[#232830]">
+                      {seg.notes}
+                    </div>
+                  )}
+
+                  {!isEditing && !seg.ld?.trim() && (
+                    <div className="text-xs italic text-[#8A867C]">
+                      Untranscribed voice note{aiEnabled && segHasAudio ? ' — click Transcribe or Edit' : ' — click Edit to transcribe'}
+                    </div>
+                  )}
 
                   {isEditing ? (
                     <div className="space-y-2 pt-1">

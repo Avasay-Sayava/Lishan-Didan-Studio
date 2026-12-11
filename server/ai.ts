@@ -130,22 +130,117 @@ export function saveAISettings(next: Partial<AISettings>): AISettings {
 }
 
 const keyCursor: Record<string, number> = {};
+const keyCooldownUntil = new Map<string, number>();
 const modelCache = new Map<AIProviderId, { fetchedAt: number; models: string[] }>();
 
-function getEnvKeys(envVar: string): string[] {
-  const raw = process.env[envVar] || process.env[`${envVar}S`] || '';
+function splitKeyValues(raw: string): string[] {
   return raw
-    .split(',')
-    .map((s) => s.trim())
+    .split(/[,;\r\n]+/)
+    .map((s) => s.trim().replace(/^["']|["']$/g, '').trim())
     .filter((s) => s.length > 0 && !s.startsWith('MY_'));
 }
 
-function nextKey(provider: AIProviderId): string | null {
+export function getEnvKeys(envVar: string): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  const pushFrom = (raw?: string) => {
+    if (!raw) return;
+    for (const k of splitKeyValues(raw)) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        keys.push(k);
+      }
+    }
+  };
+
+  // 1. Primary and plural vars (e.g. GEMINI_API_KEY, GEMINI_API_KEYS)
+  pushFrom(process.env[envVar]);
+  pushFrom(process.env[`${envVar}S`]);
+
+  // 2. Numbered or suffixed vars from the same source (e.g. GEMINI_API_KEY_1, GEMINI_API_KEY_2, GEMINI_API_KEY2, GEMINI_API_KEY_ALT)
+  const suffixRe = new RegExp(`^${envVar}(?:_?\\d+|_[A-Z0-9]+)$`);
+  const extraNames = Object.keys(process.env)
+    .filter((name) => name !== envVar && name !== `${envVar}S` && suffixRe.test(name))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  for (const name of extraNames) {
+    pushFrom(process.env[name]);
+  }
+
+  return keys;
+}
+
+function getOrderedKeysForAttempt(provider: AIProviderId): string[] {
   const keys = getEnvKeys(PROVIDERS[provider].envVar);
-  if (keys.length === 0) return null;
-  const idx = (keyCursor[provider] ?? 0) % keys.length;
-  keyCursor[provider] = idx + 1;
-  return keys[idx];
+  if (keys.length <= 1) return keys;
+  const start = (keyCursor[provider] ?? 0) % keys.length;
+  keyCursor[provider] = (start + 1) % keys.length;
+  const rotated = [...keys.slice(start), ...keys.slice(0, start)];
+  const now = Date.now();
+  const ready = rotated.filter((k) => (keyCooldownUntil.get(`${provider}:${k}`) ?? 0) <= now);
+  const cooling = rotated.filter((k) => (keyCooldownUntil.get(`${provider}:${k}`) ?? 0) > now);
+  return [...ready, ...cooling];
+}
+
+function isKeyRetryableError(err: unknown): { retry: boolean; cooldownMs: number } {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (
+    msg.includes('429') ||
+    msg.includes('rate limit') ||
+    msg.includes('quota') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('too many requests')
+  ) {
+    return { retry: true, cooldownMs: 65_000 };
+  }
+  if (
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('invalid api key') ||
+    msg.includes('api key not valid') ||
+    msg.includes('permission_denied') ||
+    msg.includes('unauthorized')
+  ) {
+    return { retry: true, cooldownMs: 5 * 60_000 };
+  }
+  if (msg.includes('500') || msg.includes('502') || msg.includes('503') || msg.includes('504') || msg.includes('overloaded')) {
+    return { retry: true, cooldownMs: 15_000 };
+  }
+  return { retry: false, cooldownMs: 0 };
+}
+
+async function runWithKeyPool<T>(
+  provider: AIProviderId,
+  fn: (apiKey: string) => Promise<T>,
+  allowAnonymous = false,
+): Promise<T> {
+  const keys = getOrderedKeysForAttempt(provider);
+  if (keys.length === 0) {
+    if (allowAnonymous) return fn('');
+    throw new Error(`${PROVIDERS[provider].label} (${PROVIDERS[provider].envVar}) is not configured`);
+  }
+
+  let lastErr: unknown;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    try {
+      return await fn(key);
+    } catch (err) {
+      lastErr = err;
+      const { retry, cooldownMs } = isKeyRetryableError(err);
+      if (cooldownMs > 0) {
+        keyCooldownUntil.set(`${provider}:${key}`, Date.now() + cooldownMs);
+      }
+      if (!retry || i === keys.length - 1) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(`${PROVIDERS[provider].label} failed across all keys`);
+}
+
+function nextKey(provider: AIProviderId): string | null {
+  const keys = getOrderedKeysForAttempt(provider);
+  return keys[0] ?? null;
 }
 
 export function getProviderStatuses(override?: AISettings): { providers: AIProviderStatus[]; settings: AISettings } {
@@ -267,29 +362,29 @@ async function callGeminiText(
   expectJson: boolean,
   fewShotContext?: string,
 ): Promise<string> {
-  const apiKey = nextKey('gemini');
-  if (!apiKey) throw new Error('GEMINI_API_KEY is not configured');
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
+  return runWithKeyPool('gemini', async (apiKey) => {
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
 
-  const config: Record<string, unknown> = {
-    systemInstruction: buildNaghadaContextPrompt(fewShotContext),
-  };
-  if (expectJson) {
-    config.responseMimeType = 'application/json';
-  }
-  if (model === 'gemini-4-hydrogen') {
-    config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-  }
+    const config: Record<string, unknown> = {
+      systemInstruction: buildNaghadaContextPrompt(fewShotContext),
+    };
+    if (expectJson) {
+      config.responseMimeType = 'application/json';
+    }
+    if (model === 'gemini-4-hydrogen') {
+      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+    }
 
-  const resp = await ai.models.generateContent({
-    model,
-    contents: prompt,
-    config,
+    const resp = await ai.models.generateContent({
+      model,
+      contents: prompt,
+      config,
+    });
+    return resp.text || '';
   });
-  return resp.text || '';
 }
 
 async function callOpenAICompatible(
@@ -301,48 +396,49 @@ async function callOpenAICompatible(
   fewShotContext?: string,
 ): Promise<string> {
   const meta = PROVIDERS[providerId];
-  const key = nextKey(providerId);
-  const canAnon = meta.anonymousAllowed && settings.providers[providerId]?.anonymousEnabled;
-
-  if (!key && !canAnon) {
-    throw new Error(`${meta.label} (${meta.envVar}) is not configured`);
-  }
+  const canAnon = Boolean(meta.anonymousAllowed && settings.providers[providerId]?.anonymousEnabled);
   if (!meta.endpoint) throw new Error(`${meta.label} has no text endpoint`);
 
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (key) headers.Authorization = `Bearer ${key}`;
+  return runWithKeyPool(
+    providerId,
+    async (key) => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (key) headers.Authorization = `Bearer ${key}`;
 
-  const body: Record<string, unknown> = {
-    model,
-    messages: [
-      { role: 'system', content: buildNaghadaContextPrompt(fewShotContext) },
-      { role: 'user', content: prompt },
-    ],
-  };
-  if (expectJson) {
-    body.response_format = { type: 'json_object' };
-  }
+      const body: Record<string, unknown> = {
+        model,
+        messages: [
+          { role: 'system', content: buildNaghadaContextPrompt(fewShotContext) },
+          { role: 'user', content: prompt },
+        ],
+      };
+      if (expectJson) {
+        body.response_format = { type: 'json_object' };
+      }
 
-  const res = await fetch(meta.endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(45000),
-  });
+      const res = await fetch(meta.endpoint!, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(45000),
+      });
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`${meta.label} HTTP ${res.status}: ${errText.slice(0, 220)}`);
-  }
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`${meta.label} HTTP ${res.status}: ${errText.slice(0, 220)}`);
+      }
 
-  const json = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  const content = json.choices?.[0]?.message?.content || '';
-  if (!content) throw new Error(`${meta.label} returned empty response`);
-  return content;
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = json.choices?.[0]?.message?.content || '';
+      if (!content) throw new Error(`${meta.label} returned empty response`);
+      return content;
+    },
+    canAnon,
+  );
 }
 
 export async function runAITextTask<T = unknown>(options: {
@@ -451,58 +547,51 @@ export async function transcribeOrAlignAudio(options: {
   const provider = options.provider || serverAiSettings.audioProvider || 'gemini';
 
   if (provider === 'groq') {
-    const key = nextKey('groq');
-    if (!key) throw new Error('GROQ_API_KEY is not configured');
     const model = options.model || 'whisper-large-v3';
-    const form = new FormData();
-    const blob = new Blob([new Uint8Array(options.audioBuffer)], { type: options.mimeType || 'audio/mpeg' });
-    form.append('file', blob, options.filename || 'clip.mp3');
-    form.append('model', model);
-    form.append('response_format', 'verbose_json');
-    form.append('timestamp_granularities[]', 'word');
-    if (options.referenceText) {
-      form.append('prompt', options.referenceText.slice(0, 400));
-    }
+    return runWithKeyPool('groq', async (key) => {
+      const form = new FormData();
+      const blob = new Blob([new Uint8Array(options.audioBuffer)], { type: options.mimeType || 'audio/mpeg' });
+      form.append('file', blob, options.filename || 'clip.mp3');
+      form.append('model', model);
+      form.append('response_format', 'verbose_json');
+      form.append('timestamp_granularities[]', 'word');
+      if (options.referenceText) {
+        form.append('prompt', options.referenceText.slice(0, 400));
+      }
 
-    const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}` },
-      body: form,
-      signal: AbortSignal.timeout(90000),
+      const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${key}` },
+        body: form,
+        signal: AbortSignal.timeout(90000),
+      });
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        throw new Error(`Groq Whisper HTTP ${res.status}: ${txt.slice(0, 220)}`);
+      }
+      const json = (await res.json()) as {
+        text?: string;
+        words?: Array<{ word: string; start: number; end: number }>;
+      };
+      const rawWords: WordTiming[] = (json.words || []).map((w) => ({
+        word: w.word,
+        start: Number(w.start || 0),
+        end: Number(w.end || 0),
+      }));
+      const aligned = options.referenceText
+        ? alignWordsToReference(rawWords, options.referenceText)
+        : rawWords;
+
+      return {
+        provider: 'groq',
+        model,
+        ld: options.referenceText || json.text || '',
+        words: aligned,
+      };
     });
-    if (!res.ok) {
-      const txt = await res.text().catch(() => '');
-      throw new Error(`Groq Whisper HTTP ${res.status}: ${txt.slice(0, 220)}`);
-    }
-    const json = (await res.json()) as {
-      text?: string;
-      words?: Array<{ word: string; start: number; end: number }>;
-    };
-    const rawWords: WordTiming[] = (json.words || []).map((w) => ({
-      word: w.word,
-      start: Number(w.start || 0),
-      end: Number(w.end || 0),
-    }));
-    const aligned = options.referenceText
-      ? alignWordsToReference(rawWords, options.referenceText)
-      : rawWords;
-
-    return {
-      provider: 'groq',
-      model,
-      ld: options.referenceText || json.text || '',
-      words: aligned,
-    };
   }
 
-  // Gemini audio transcription / alignment
-  const apiKey = nextKey('gemini');
-  if (!apiKey) throw new Error('GEMINI_API_KEY is not configured');
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-  });
-
+  // Gemini audio transcription / alignment with automatic key-pool failover
   const base64Audio = options.audioBuffer.toString('base64');
   const model = options.referenceText ? 'gemini-4-hydrogen' : options.model || 'gemini-3.5-transcribe';
 
@@ -537,33 +626,40 @@ Return ONLY valid JSON:
     config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
   }
 
-  const resp = await ai.models.generateContent({
-    model,
-    contents: [
-      {
-        inlineData: {
-          mimeType: options.mimeType || 'audio/mpeg',
-          data: base64Audio,
+  return runWithKeyPool('gemini', async (apiKey) => {
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+
+    const resp = await ai.models.generateContent({
+      model,
+      contents: [
+        {
+          inlineData: {
+            mimeType: options.mimeType || 'audio/mpeg',
+            data: base64Audio,
+          },
         },
-      },
-      prompt,
-    ],
-    config,
+        prompt,
+      ],
+      config,
+    });
+
+    const parsed = extractJsonFromText<{
+      ld?: string;
+      en?: string;
+      he?: string;
+      words?: WordTiming[];
+    }>(resp.text || '{}');
+
+    return {
+      provider: 'gemini',
+      model,
+      ld: parsed.ld || options.referenceText || '',
+      en: parsed.en,
+      he: parsed.he,
+      words: Array.isArray(parsed.words) ? parsed.words : [],
+    };
   });
-
-  const parsed = extractJsonFromText<{
-    ld?: string;
-    en?: string;
-    he?: string;
-    words?: WordTiming[];
-  }>(resp.text || '{}');
-
-  return {
-    provider: 'gemini',
-    model,
-    ld: parsed.ld || options.referenceText || '',
-    en: parsed.en,
-    he: parsed.he,
-    words: Array.isArray(parsed.words) ? parsed.words : [],
-  };
 }

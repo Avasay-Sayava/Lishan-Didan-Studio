@@ -19,7 +19,7 @@ import type {
   TranscriptRecording,
   WordEntry,
 } from '../../shared/types';
-import { localStore } from './localStore';
+import { getSegmentAudioRef, localStore } from './localStore';
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const isFormData = init?.body instanceof FormData;
@@ -306,6 +306,9 @@ export const api = {
   ) => localStore.importAudioFiles(files, options),
   linkAudioFileToRecording: (recordingId: string, file: File) =>
     localStore.linkAudioFileToRecording(recordingId, file),
+  linkAudioFileToSegment: (recordingId: string, segmentId: string, file: File) =>
+    localStore.linkAudioFileToSegment(recordingId, segmentId, file),
+  groupSingleWhatsAppRecordingsByMonth: () => localStore.groupSingleWhatsAppRecordingsByMonth(),
   getAudioFilenameSet: () => localStore.getAudioFilenameSet(),
   getAudioBlobByRef: (ref: { audioUrl?: string; filename?: string; driveFileId?: string }) =>
     localStore.getAudioBlobByRef(ref),
@@ -596,21 +599,63 @@ export const api = {
     recordingIds: string[],
     provider: 'gemini' | 'groq' = 'gemini',
     autoStageWords = true,
+    maxClips = 25,
   ): Promise<BatchJobStatus> => {
     await localStore.ensureLoaded();
     const idSet = new Set(recordingIds);
-    const targets = localStore
+    const matchingRecs = localStore
       .getState()
-      .transcripts.filter((t) => (idSet.size ? idSet.has(t.id) : t.source === 'whatsapp') && (t.segments || []).length === 0);
+      .transcripts.filter((t) => (idSet.size ? idSet.has(t.id) : t.source === 'whatsapp' || Boolean(t.month)));
+
+    // Build flat list of untranscribed voice-note targets:
+    // - monthly recordings -> each segment with empty `ld` and its own audio clip
+    // - legacy single-file recordings -> recordings with 0 segments
+    type TargetItem = {
+      recordingId: string;
+      segmentId?: string;
+      label: string;
+      notes?: string;
+      speaker?: string;
+      audioRef: { audioUrl?: string; filename?: string; driveFileId?: string };
+    };
+    const targets: TargetItem[] = [];
+    for (const rec of matchingRecs) {
+      if ((rec.segments || []).length === 0 && (rec.local_filename || rec.audio_url || rec.driveFileId)) {
+        targets.push({
+          recordingId: rec.id,
+          label: rec.title,
+          notes: rec.notes,
+          speaker: rec.speaker,
+          audioRef: { audioUrl: rec.audio_url, filename: rec.local_filename, driveFileId: rec.driveFileId },
+        });
+      } else {
+        for (const seg of rec.segments || []) {
+          if (seg.ld && seg.ld.trim()) continue;
+          const ref = getSegmentAudioRef(seg, rec);
+          if (!ref.filename && !ref.audioUrl && !ref.driveFileId) continue;
+          targets.push({
+            recordingId: rec.id,
+            segmentId: seg.id,
+            label: `${rec.title} · ${ref.filename || seg.id}`,
+            notes: seg.notes || rec.notes,
+            speaker: seg.sender || rec.speaker,
+            audioRef: ref,
+          });
+        }
+      }
+      if (maxClips > 0 && targets.length >= maxClips) break;
+    }
+    const batchTargets = maxClips > 0 ? targets.slice(0, maxClips) : targets;
+
     const now = new Date().toISOString();
     const job: BatchJobStatus = {
       id: `job_wa_tr_${Date.now()}`,
       kind: 'transcribe_whatsapp',
-      status: targets.length === 0 ? 'completed' : 'running',
-      total: targets.length,
+      status: batchTargets.length === 0 ? 'completed' : 'running',
+      total: batchTargets.length,
       completed: 0,
       failed: 0,
-      currentLabel: targets[0]?.title || 'All selected clips already transcribed',
+      currentLabel: batchTargets[0]?.label || 'All selected clips already transcribed',
       startedAt: now,
       updatedAt: now,
     };
@@ -618,51 +663,67 @@ export const api = {
     jobControl.set(job.id, { paused: false, cancelled: false });
     emitJobs();
 
-    if (targets.length > 0) {
+    if (batchTargets.length > 0) {
       void (async () => {
         const seenStaged = new Set(localStore.getState().staging.map((s) => (s.normalizedWord || s.word).toLowerCase()));
-        for (const rec of targets) {
+        for (const item of batchTargets) {
           const ok = await waitWhilePaused(job.id);
           if (!ok) {
             job.status = 'cancelled';
             emitJobs();
             return;
           }
-          job.currentLabel = rec.title;
+          job.currentLabel = item.label;
           job.updatedAt = new Date().toISOString();
           emitJobs();
           try {
-            const audio = await localStore.getAudioBlobByRef({
-              audioUrl: rec.audio_url,
-              filename: rec.local_filename,
-              driveFileId: rec.driveFileId,
-            });
+            const audio = await localStore.getAudioBlobByRef(item.audioRef);
             if (!audio) {
               throw new Error('Audio blob not found locally');
             }
             const res = await api.aiTranscribe({
               file: audio.blob,
               filename: audio.filename,
-              referenceText: rec.notes,
+              referenceText: item.notes,
               provider,
             });
             const endSec = res.words?.length ? res.words[res.words.length - 1].end : 8;
-            const latest = localStore.getState().transcripts.find((t) => t.id === rec.id) || rec;
-            await localStore.saveTranscript({
-              ...latest,
-              segments: [
-                {
-                  id: `seg_${Date.now()}`,
-                  start: 0,
-                  end: Number(endSec.toFixed(2)),
-                  sender: latest.speaker || 'WhatsApp',
-                  ld: res.ld || '',
-                  en: res.en || '',
-                  he: res.he || '',
-                  words: res.words || [],
-                },
-              ],
-            });
+            const latest = localStore.getState().transcripts.find((t) => t.id === item.recordingId);
+            if (latest) {
+              if (item.segmentId) {
+                await localStore.saveTranscript({
+                  ...latest,
+                  segments: latest.segments.map((s) =>
+                    s.id === item.segmentId
+                      ? {
+                          ...s,
+                          end: s.end > 0 ? s.end : Number(endSec.toFixed(2)),
+                          ld: res.ld || '',
+                          en: res.en || s.en || '',
+                          he: res.he || s.he || '',
+                          words: res.words || s.words || [],
+                        }
+                      : s,
+                  ),
+                });
+              } else {
+                await localStore.saveTranscript({
+                  ...latest,
+                  segments: [
+                    {
+                      id: `seg_${Date.now()}`,
+                      start: 0,
+                      end: Number(endSec.toFixed(2)),
+                      sender: item.speaker || 'WhatsApp',
+                      ld: res.ld || '',
+                      en: res.en || '',
+                      he: res.he || '',
+                      words: res.words || [],
+                    },
+                  ],
+                });
+              }
+            }
             if (autoStageWords && res.ld) {
               const tokens = res.ld
                 .split(/[\s,.;:!?()\[\]"'״׳—–\-]+/)
@@ -678,7 +739,7 @@ export const api = {
                   word: tok,
                   entryType: 'word',
                   source: 'whatsapp',
-                  sourceMeta: rec.title,
+                  sourceMeta: item.label,
                   context: [res.ld, res.he ? `HE: ${res.he}` : '', res.en ? `EN: ${res.en}` : ''].filter(Boolean),
                   status: 'pending',
                 });
@@ -687,7 +748,7 @@ export const api = {
             job.completed++;
           } catch (err) {
             job.failed++;
-            job.error = `${rec.title}: ${err instanceof Error ? err.message : String(err)}`;
+            job.error = `${item.label}: ${err instanceof Error ? err.message : String(err)}`;
           }
           job.updatedAt = new Date().toISOString();
           emitJobs();

@@ -1993,7 +1993,8 @@ export function GlossaryView({
                         <span className="font-semibold text-[#171614] dark:text-white">{att.target.surface}</span>
                         <span className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
                           {att.target.formKey ? `${att.target.formKey}` : att.target.kind} · {att.speaker} ·{' '}
-                          {att.startSec.toFixed(1)}s–{att.endSec.toFixed(1)}s
+                          {(Number.isFinite(att.startSec) ? att.startSec : 0).toFixed(1)}s–
+                          {(Number.isFinite(att.endSec) ? att.endSec : 0).toFixed(1)}s
                         </span>
                       </div>
                       {att.contextLd && (

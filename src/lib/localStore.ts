@@ -18,6 +18,7 @@ import type {
   SurfaceMatch,
   TargetSlot,
   TranscriptRecording,
+  TranscriptSegment,
   WordEntry,
 } from '../../shared/types';
 import {
@@ -85,6 +86,97 @@ function normalizeAudioKey(name: string): string {
 function extractWaMediaToken(text: string): string {
   const m = WA_MEDIA_ID_RE.exec(text || '');
   return m ? m[1].toUpperCase() : '';
+}
+
+export function extractMonthKey(filename: string, dateStr?: string): string {
+  // 1. WhatsApp PTT/AUD filename: PTT-YYYYMMDD-WA####
+  const waDate = /(?:PTT|AUD)-(\d{4})(\d{2})\d{2}-WA/i.exec(filename || '');
+  if (waDate) return `${waDate[1]}-${waDate[2]}`;
+
+  // 2. Explicit YYYY-MM in text/date
+  const iso = /(\d{4})[-./](\d{1,2})/.exec(dateStr || filename || '');
+  if (iso) {
+    const y = parseInt(iso[1], 10);
+    const mo = parseInt(iso[2], 10);
+    if (y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12) {
+      return `${y}-${String(mo).padStart(2, '0')}`;
+    }
+  }
+
+  // 3. WhatsApp chat date DD/MM/YYYY or MM/DD/YY
+  const dmy = /(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})/.exec(dateStr || '');
+  if (dmy) {
+    const a = parseInt(dmy[1], 10);
+    const b = parseInt(dmy[2], 10);
+    const rawY = parseInt(dmy[3], 10);
+    const y = rawY < 100 ? 2000 + rawY : rawY;
+    // Prefer DD/MM unless second part > 12
+    const mo = b > 12 && a <= 12 ? a : b;
+    if (y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12) {
+      return `${y}-${String(mo).padStart(2, '0')}`;
+    }
+  }
+
+  return 'undated';
+}
+
+export function formatMonthTitle(monthKey: string): string {
+  return monthKey && monthKey !== 'undated' ? `WhatsApp · ${monthKey}` : 'WhatsApp · Undated';
+}
+
+export function getSegmentAudioCandidates(seg: TranscriptSegment): string[] {
+  const raw = seg as TranscriptSegment & { filename?: string; file?: string; audio?: string };
+  const out: string[] = [];
+  for (const val of [
+    seg.local_filename,
+    seg.audio_file,
+    raw.filename,
+    raw.file,
+    raw.audio,
+    seg.audio_url ? basenameOf(seg.audio_url) : '',
+  ]) {
+    if (val && typeof val === 'string' && val.trim()) out.push(val.trim());
+  }
+  if (seg.id && (extractWaMediaToken(seg.id) || isAudioFilename(seg.id))) {
+    out.push(seg.id);
+  }
+  return out;
+}
+
+export function getSegmentAudioRef(
+  seg: TranscriptSegment,
+  rec?: TranscriptRecording,
+): { audioUrl?: string; filename?: string; driveFileId?: string; isSegmentOwn: boolean } {
+  const raw = seg as TranscriptSegment & { filename?: string; file?: string; audio?: string };
+  const segFn =
+    seg.local_filename ||
+    seg.audio_file ||
+    raw.filename ||
+    raw.file ||
+    raw.audio ||
+    (seg.id && (extractWaMediaToken(seg.id) || isAudioFilename(seg.id)) ? seg.id : undefined);
+  const segUrl = seg.audio_url || (segFn ? `local_audio:${basenameOf(segFn)}` : undefined);
+  if (segFn || seg.audio_url || seg.driveFileId) {
+    return {
+      audioUrl: segUrl,
+      filename: segFn ? basenameOf(segFn) : undefined,
+      driveFileId: seg.driveFileId,
+      isSegmentOwn: true,
+    };
+  }
+  return {
+    audioUrl: rec?.audio_url,
+    filename: rec?.local_filename,
+    driveFileId: rec?.driveFileId,
+    isSegmentOwn: false,
+  };
+}
+
+export function isMultiClipRecording(rec: TranscriptRecording): boolean {
+  if (rec.month) return true;
+  if (rec.segments?.some((s) => getSegmentAudioCandidates(s).length > 0)) return true;
+  if (rec.source === 'whatsapp' && !rec.local_filename && !rec.audio_url) return true;
+  return false;
 }
 
 function normalizeBlobForPlayback(file: File | Blob, filename: string): { blob: Blob; mimeType: string } {
@@ -944,6 +1036,36 @@ class LocalStudioStore {
     return out;
   }
 
+  hasSegmentAudioInSet(seg: TranscriptSegment, audioSet: Set<string>): boolean {
+    if (seg.driveFileId) return true;
+    if (seg.audio_url && (seg.audio_url.startsWith('blob:') || seg.audio_url.startsWith('http'))) return true;
+    const candidates = getSegmentAudioCandidates(seg);
+    for (const c of candidates) {
+      const base = basenameOf(c);
+      if (audioSet.has(c) || audioSet.has(c.toLowerCase()) || audioSet.has(base) || audioSet.has(base.toLowerCase())) {
+        return true;
+      }
+      const norm = normalizeAudioKey(c);
+      if (norm && audioSet.has(`stem:${norm}`)) return true;
+      const wa = extractWaMediaToken(c);
+      if (wa && audioSet.has(`wa:${wa}`)) return true;
+    }
+    return false;
+  }
+
+  countReadySegmentsInSet(rec: TranscriptRecording, audioSet: Set<string>): { ready: number; total: number } {
+    const segs = rec.segments || [];
+    let ready = 0;
+    let total = 0;
+    for (const s of segs) {
+      const hasOwn = getSegmentAudioCandidates(s).length > 0 || Boolean(s.driveFileId);
+      if (!hasOwn) continue;
+      total++;
+      if (this.hasSegmentAudioInSet(s, audioSet)) ready++;
+    }
+    return { ready, total };
+  }
+
   hasAudioInSet(rec: TranscriptRecording, audioSet: Set<string>): boolean {
     if (rec.driveFileId) return true;
     const candidates = [rec.local_filename, rec.audio_url ? basenameOf(rec.audio_url) : '', rec.id, rec.title].filter(Boolean) as string[];
@@ -955,6 +1077,8 @@ class LocalStudioStore {
       if (wa && audioSet.has(`wa:${wa}`)) return true;
     }
     if (rec.audio_url && (rec.audio_url.startsWith('blob:') || rec.audio_url.startsWith('http'))) return true;
+    // Also support monthly / multi-clip recordings where each segment owns an audio clip
+    if (rec.segments?.some((s) => this.hasSegmentAudioInSet(s, audioSet))) return true;
     return false;
   }
 
@@ -997,6 +1121,74 @@ class LocalStudioStore {
     return -1;
   }
 
+  private findMatchingSegment(filename: string): { recIdx: number; segIdx: number } | null {
+    const base = basenameOf(filename);
+    const baseLower = base.toLowerCase();
+    const norm = normalizeAudioKey(base);
+    const waToken = extractWaMediaToken(base);
+
+    for (let r = 0; r < this.state.transcripts.length; r++) {
+      const segs = this.state.transcripts[r].segments || [];
+      for (let s = 0; s < segs.length; s++) {
+        const cands = getSegmentAudioCandidates(segs[s]);
+        if (!cands.length) continue;
+        for (const c of cands) {
+          const cb = basenameOf(c).toLowerCase();
+          if (cb === baseLower) return { recIdx: r, segIdx: s };
+          if (waToken && extractWaMediaToken(c) === waToken) return { recIdx: r, segIdx: s };
+          if (norm && norm.length >= 3 && normalizeAudioKey(c) === norm) return { recIdx: r, segIdx: s };
+        }
+      }
+    }
+    return null;
+  }
+
+  private findMonthlyWhatsAppIndex(monthKey: string): number {
+    const targetId = `wa_${monthKey.replace(/[^0-9a-z]+/gi, '_')}`;
+    const exact = this.state.transcripts.findIndex(
+      (t) => t.id === targetId || (t.month && t.month === monthKey && (t.source === 'whatsapp' || !t.local_filename)),
+    );
+    if (exact >= 0) return exact;
+    if (monthKey !== 'undated') {
+      const byTitle = this.state.transcripts.findIndex((t) => {
+        const isWa = t.source === 'whatsapp' || /whatsapp/i.test(t.title || '') || t.id.startsWith('wa_');
+        if (!isWa) return false;
+        // Avoid matching single-clip PTT/AUD recordings
+        if (extractWaMediaToken(t.id) || extractWaMediaToken(t.local_filename || '')) return false;
+        return (t.title || '').includes(monthKey) || t.id.includes(monthKey) || t.id.includes(monthKey.replace('-', '_'));
+      });
+      if (byTitle >= 0) return byTitle;
+    }
+    return -1;
+  }
+
+  private ensureMonthlyWhatsAppRecording(monthKey: string): TranscriptRecording {
+    const idx = this.findMonthlyWhatsAppIndex(monthKey);
+    if (idx >= 0) {
+      const existing = this.state.transcripts[idx];
+      if (!existing.month && monthKey !== 'undated') existing.month = monthKey;
+      return existing;
+    }
+    const rec: TranscriptRecording = {
+      id: `wa_${monthKey.replace(/[^0-9a-z]+/gi, '_')}`,
+      title: formatMonthTitle(monthKey),
+      source: 'whatsapp',
+      month: monthKey !== 'undated' ? monthKey : undefined,
+      speaker: 'WhatsApp',
+      segments: [],
+    };
+    this.state.transcripts.push(rec);
+    return rec;
+  }
+
+  private sortMonthlySegments(rec: TranscriptRecording) {
+    rec.segments.sort((a, b) => {
+      const ka = a.audio_file || a.local_filename || a.date || a.id;
+      const kb = b.audio_file || b.local_filename || b.date || b.id;
+      return ka.localeCompare(kb);
+    });
+  }
+
   async importAudioFiles(
     files: File[],
     options?: {
@@ -1019,6 +1211,7 @@ class LocalStudioStore {
     let created = 0;
     let done = 0;
     const batch: LocalAudioRecord[] = [];
+    const touchedMonthlyRecs = new Set<TranscriptRecording>();
 
     const flushBatch = async () => {
       if (!batch.length) return;
@@ -1041,50 +1234,93 @@ class LocalStudioStore {
         existingKeys.add(filename);
       }
 
-      const idx = this.findMatchingTranscriptIndex(filename);
-      if (idx >= 0) {
-        const rec = this.state.transcripts[idx];
-        const nextRec: TranscriptRecording = {
-          ...rec,
+      // 1. Check segment-level match inside monthly/multi-clip transcripts first
+      const segHit = this.findMatchingSegment(filename);
+      if (segHit) {
+        const rec = this.state.transcripts[segHit.recIdx];
+        const seg = rec.segments[segHit.segIdx];
+        rec.segments[segHit.segIdx] = {
+          ...seg,
+          audio_file: seg.audio_file || filename,
           local_filename: filename,
           audio_url: `local_audio:${filename}`,
         };
-        this.state.transcripts[idx] = nextRec;
         for (const att of this.state.attestations) {
-          if (att.recordingId === rec.id) {
+          if (att.recordingId === rec.id && att.segmentId === seg.id) {
             att.audioFilename = filename;
             att.audioUrl = `local_audio:${filename}`;
           }
         }
         matched++;
-      } else if (createUnmatched) {
-        const stem = stemOf(filename);
-        const waTok = extractWaMediaToken(filename);
-        const slug = stem
-          .toLowerCase()
-          .replace(/[^a-z0-9\u0590-\u05ff]+/g, '_')
-          .replace(/^_|_$/g, '')
-          .slice(0, 64);
-        const recId = waTok ? `wa_${waTok.toLowerCase()}` : `rec_${slug || Date.now()}_${created}`;
-        const existingIdIdx = this.state.transcripts.findIndex((t) => t.id === recId);
-        if (existingIdIdx >= 0) {
-          this.state.transcripts[existingIdIdx] = {
-            ...this.state.transcripts[existingIdIdx],
+      } else {
+        // 2. Check recording-level match
+        const idx = this.findMatchingTranscriptIndex(filename);
+        if (idx >= 0) {
+          const rec = this.state.transcripts[idx];
+          const nextRec: TranscriptRecording = {
+            ...rec,
             local_filename: filename,
             audio_url: `local_audio:${filename}`,
           };
+          this.state.transcripts[idx] = nextRec;
+          for (const att of this.state.attestations) {
+            if (att.recordingId === rec.id && !att.audioFilename) {
+              att.audioFilename = filename;
+              att.audioUrl = `local_audio:${filename}`;
+            }
+          }
           matched++;
-        } else {
-          this.state.transcripts.push({
-            id: recId,
-            title: stem,
-            source: options?.source || (waTok ? 'whatsapp' : 'local_audio'),
-            speaker: options?.speaker || '',
-            local_filename: filename,
-            audio_url: `local_audio:${filename}`,
-            segments: [],
-          });
-          created++;
+        } else if (createUnmatched) {
+          const stem = stemOf(filename);
+          const waTok = extractWaMediaToken(filename);
+          if (waTok || options?.source === 'whatsapp') {
+            // Group WhatsApp voice notes into monthly recordings!
+            const monthKey = extractMonthKey(filename);
+            const monthRec = this.ensureMonthlyWhatsAppRecording(monthKey);
+            const waDate = /(?:PTT|AUD)-(\d{4})(\d{2})(\d{2})-WA/i.exec(filename);
+            const dateStr = waDate ? `${waDate[1]}-${waDate[2]}-${waDate[3]}` : undefined;
+            const segId = waTok || stem;
+            monthRec.segments.push({
+              id: segId,
+              start: 0,
+              end: 0,
+              sender: options?.speaker || undefined,
+              date: dateStr,
+              audio_file: filename,
+              local_filename: filename,
+              audio_url: `local_audio:${filename}`,
+              ld: '',
+            });
+            touchedMonthlyRecs.add(monthRec);
+            created++;
+          } else {
+            const slug = stem
+              .toLowerCase()
+              .replace(/[^a-z0-9\u0590-\u05ff]+/g, '_')
+              .replace(/^_|_$/g, '')
+              .slice(0, 64);
+            const recId = `rec_${slug || Date.now()}_${created}`;
+            const existingIdIdx = this.state.transcripts.findIndex((t) => t.id === recId);
+            if (existingIdIdx >= 0) {
+              this.state.transcripts[existingIdIdx] = {
+                ...this.state.transcripts[existingIdIdx],
+                local_filename: filename,
+                audio_url: `local_audio:${filename}`,
+              };
+              matched++;
+            } else {
+              this.state.transcripts.push({
+                id: recId,
+                title: stem,
+                source: options?.source || 'local_audio',
+                speaker: options?.speaker || '',
+                local_filename: filename,
+                audio_url: `local_audio:${filename}`,
+                segments: [],
+              });
+              created++;
+            }
+          }
         }
       }
 
@@ -1094,6 +1330,8 @@ class LocalStudioStore {
         options?.onProgress?.(done, audioFiles.length);
       }
     }
+
+    for (const r of touchedMonthlyRecs) this.sortMonthlySegments(r);
 
     await flushBatch();
     options?.onProgress?.(audioFiles.length, audioFiles.length);
@@ -1154,6 +1392,133 @@ class LocalStudioStore {
     this.state.dirtyCount++;
     await this.persist();
     return { transcript: updated, filename, meta: this.getMeta() };
+  }
+
+  async linkAudioFileToSegment(
+    recordingId: string,
+    segmentId: string,
+    file: File,
+  ): Promise<{ transcript: TranscriptRecording; filename: string; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const idx = this.state.transcripts.findIndex((t) => t.id === recordingId);
+    if (idx < 0) throw new Error(`Recording "${recordingId}" not found`);
+
+    const filename = basenameOf(file.name) || `${segmentId}.opus`;
+    const { blob, mimeType } = normalizeBlobForPlayback(file, filename);
+    await idbPut(STORE_AUDIO, {
+      filename,
+      blob,
+      mimeType,
+      bytes: blob.size,
+      dirty: true,
+      updatedAt: new Date().toISOString(),
+    });
+    const prevUrl = this.audioUrlCache.get(filename);
+    if (prevUrl) {
+      try {
+        URL.revokeObjectURL(prevUrl);
+      } catch {
+        // ignore
+      }
+    }
+    this.audioUrlCache.set(filename, URL.createObjectURL(blob));
+
+    const rec = this.state.transcripts[idx];
+    const updated: TranscriptRecording = {
+      ...rec,
+      segments: rec.segments.map((s) =>
+        s.id === segmentId
+          ? { ...s, audio_file: filename, local_filename: filename, audio_url: `local_audio:${filename}` }
+          : s,
+      ),
+    };
+    this.state.transcripts[idx] = updated;
+    for (const att of this.state.attestations) {
+      if (att.recordingId === recordingId && att.segmentId === segmentId) {
+        att.audioFilename = filename;
+        att.audioUrl = `local_audio:${filename}`;
+      }
+    }
+    this.state.dirtyCount++;
+    await this.persist();
+    return { transcript: updated, filename, meta: this.getMeta() };
+  }
+
+  async groupSingleWhatsAppRecordingsByMonth(): Promise<{ mergedCount: number; monthCount: number; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const singles = this.state.transcripts.filter((t) => {
+      const isWa = t.source === 'whatsapp' || /^(?:wa_)?(?:ptt|aud)-/i.test(t.id);
+      if (!isWa) return false;
+      if (t.month) return false;
+      return Boolean(extractWaMediaToken(t.id) || extractWaMediaToken(t.local_filename || '') || extractWaMediaToken(t.title || ''));
+    });
+    if (!singles.length) return { mergedCount: 0, monthCount: 0, meta: this.getMeta() };
+
+    this.pushUndo('Group WhatsApp clips by month');
+    const singleIds = new Set(singles.map((s) => s.id));
+    this.state.transcripts = this.state.transcripts.filter((t) => !singleIds.has(t.id));
+
+    const touchedMonths = new Set<TranscriptRecording>();
+    for (const single of singles) {
+      const fn = single.local_filename || basenameOf(single.audio_url || '') || single.id;
+      const monthKey = extractMonthKey(fn, single.title);
+      const monthRec = this.ensureMonthlyWhatsAppRecording(monthKey);
+      touchedMonths.add(monthRec);
+      const waTok = extractWaMediaToken(fn) || extractWaMediaToken(single.id);
+      const waDate = /(?:PTT|AUD)-(\d{4})(\d{2})(\d{2})-WA/i.exec(fn);
+      const dateStr = waDate ? `${waDate[1]}-${waDate[2]}-${waDate[3]}` : undefined;
+
+      if (single.segments.length > 0) {
+        for (const seg of single.segments) {
+          const newSegId = single.segments.length === 1 && waTok ? waTok : seg.id;
+          monthRec.segments.push({
+            ...seg,
+            id: newSegId,
+            sender: seg.sender || single.speaker || undefined,
+            date: seg.date || dateStr,
+            audio_file: seg.audio_file || fn,
+            local_filename: seg.local_filename || single.local_filename || fn,
+            audio_url: seg.audio_url || single.audio_url || `local_audio:${fn}`,
+            driveFileId: seg.driveFileId || single.driveFileId,
+            notes: seg.notes || single.notes,
+          });
+          for (const att of this.state.attestations) {
+            if (att.recordingId === single.id && (!att.segmentId || att.segmentId === seg.id)) {
+              att.recordingId = monthRec.id;
+              att.segmentId = newSegId;
+              att.audioFilename = att.audioFilename || fn;
+              att.audioUrl = att.audioUrl || `local_audio:${fn}`;
+            }
+          }
+          for (const g of this.state.igt) {
+            if (g.recordingId === single.id && g.segmentId === seg.id) {
+              g.recordingId = monthRec.id;
+              g.segmentId = newSegId;
+            }
+          }
+        }
+      } else {
+        const segId = waTok || stemOf(fn);
+        monthRec.segments.push({
+          id: segId,
+          start: 0,
+          end: 0,
+          sender: single.speaker || undefined,
+          date: dateStr,
+          audio_file: fn,
+          local_filename: single.local_filename || fn,
+          audio_url: single.audio_url || `local_audio:${fn}`,
+          driveFileId: single.driveFileId,
+          ld: '',
+          notes: single.notes,
+        });
+      }
+    }
+
+    for (const r of touchedMonths) this.sortMonthlySegments(r);
+    this.state.dirtyCount++;
+    await this.persist();
+    return { mergedCount: singles.length, monthCount: touchedMonths.size, meta: this.getMeta() };
   }
 
   async getAudioStats(): Promise<{ count: number; bytes: number; pendingCount: number }> {
@@ -1781,6 +2146,7 @@ class LocalStudioStore {
 
     for (const rec of recs) {
       for (const seg of rec.segments || []) {
+        const segAudio = getSegmentAudioRef(seg, rec);
         const timedWords = seg.words || [];
         if (timedWords.length > 0) {
           for (const tw of timedWords) {
@@ -1809,7 +2175,7 @@ class LocalStudioStore {
                 contextLd: seg.ld,
                 contextHe: seg.he,
                 contextEn: seg.en,
-                audioUrl: rec.audio_url,
+                audioUrl: segAudio.audioUrl,
               });
             }
           }
@@ -1833,7 +2199,7 @@ class LocalStudioStore {
               contextLd: seg.ld,
               contextHe: seg.he,
               contextEn: seg.en,
-              audioUrl: rec.audio_url,
+              audioUrl: segAudio.audioUrl,
             });
             if (proposals.length >= 150) return proposals;
           }
@@ -2116,17 +2482,24 @@ class LocalStudioStore {
         if (!seg.ld?.includes('[?]')) continue;
         const id = `elicit:uncertain:${rec.id}:${seg.id}`;
         if (dismissed.has(id)) continue;
+        const startSec = typeof seg.start === 'number' && Number.isFinite(seg.start) ? seg.start : 0;
+        const endSec = typeof seg.end === 'number' && Number.isFinite(seg.end) ? seg.end : 0;
+        const segAudio = getSegmentAudioRef(seg, rec);
+        const spanLabel =
+          endSec > startSec
+            ? `${Math.floor(startSec)}s–${Math.floor(endSec)}s`
+            : segAudio.filename || seg.id;
         items.push({
           id,
           category: 'uncertain_span',
           priority: 'high',
           title: `Verify uncertain clip in ${rec.title}`,
-          promptHe: `להשמיע לסבתא (${Math.floor(seg.start)}s–${Math.floor(seg.end)}s) ולבדוק מה נאמר במקום [?]`,
-          promptEn: `Play clip (${seg.start.toFixed(0)}s–${seg.end.toFixed(0)}s) to clarify uncertain transcription.`,
+          promptHe: `להשמיע לסבתא (${spanLabel}) ולבדוק מה נאמר במקום [?]`,
+          promptEn: `Play clip (${spanLabel}) to clarify uncertain transcription.`,
           recordingId: rec.id,
           segmentId: seg.id,
-          startSec: seg.start,
-          endSec: seg.end,
+          startSec,
+          endSec,
           contextLd: seg.ld,
         });
         if (items.length >= 20) break;
@@ -2414,6 +2787,7 @@ class LocalStudioStore {
       const existingKeys = new Set(await idbGetAllKeys(STORE_AUDIO));
       const now = new Date().toISOString();
       const batch: LocalAudioRecord[] = [];
+      const touchedMonths = new Set<TranscriptRecording>();
       let done = 0;
 
       const flush = async () => {
@@ -2444,37 +2818,43 @@ class LocalStudioStore {
           chatAudioMeta.get(`stem:${normalizeAudioKey(filename)}`);
         if (meta) voiceNotesLinkedToChat++;
 
-        const existingIdx = this.findMatchingTranscriptIndex(filename);
         const stem = stemOf(filename);
         const waDate = /(?:PTT|AUD)-(\d{4})(\d{2})(\d{2})-WA/i.exec(filename);
-        const dateLabel = meta?.date || (waDate ? `${waDate[1]}-${waDate[2]}-${waDate[3]}` : '');
-        const niceTitle = [dateLabel, meta?.sender, stem].filter(Boolean).join(' · ');
+        const dateLabel = meta ? `${meta.date} ${meta.time}`.trim() : waDate ? `${waDate[1]}-${waDate[2]}-${waDate[3]}` : '';
 
-        if (existingIdx >= 0) {
-          const prev = this.state.transcripts[existingIdx];
-          this.state.transcripts[existingIdx] = {
-            ...prev,
-            title: prev.title || niceTitle,
-            speaker: prev.speaker || meta?.sender || '',
-            notes: prev.notes || meta?.context || undefined,
-            source: prev.source || 'whatsapp',
+        // 1. If an existing monthly/multi-clip segment already references this audio file, attach audio + chat context directly to it
+        const segHit = this.findMatchingSegment(filename);
+        if (segHit) {
+          const rec = this.state.transcripts[segHit.recIdx];
+          const prevSeg = rec.segments[segHit.segIdx];
+          rec.segments[segHit.segIdx] = {
+            ...prevSeg,
+            sender: prevSeg.sender || meta?.sender || undefined,
+            date: prevSeg.date || dateLabel || undefined,
+            audio_file: prevSeg.audio_file || filename,
             local_filename: filename,
             audio_url: `local_audio:${filename}`,
+            notes: prevSeg.notes || meta?.context || undefined,
           };
+          touchedMonths.add(rec);
         } else {
-          const recId = waTok
-            ? `wa_${waTok.toLowerCase()}`
-            : `wa_${stem.toLowerCase().replace(/[^a-z0-9\u0590-\u05ff]+/g, '_').slice(0, 56)}`;
-          this.state.transcripts.push({
-            id: recId,
-            title: niceTitle || stem,
-            source: 'whatsapp',
-            speaker: meta?.sender || '',
-            notes: meta?.context || undefined,
+          // 2. Otherwise group into the monthly WhatsApp recording (e.g. "WhatsApp · 2025-03")
+          const monthKey = extractMonthKey(filename, meta?.date);
+          const monthRec = this.ensureMonthlyWhatsAppRecording(monthKey);
+          const segId = waTok || stem;
+          monthRec.segments.push({
+            id: segId,
+            start: 0,
+            end: 0,
+            sender: meta?.sender || undefined,
+            date: dateLabel || undefined,
+            audio_file: filename,
             local_filename: filename,
             audio_url: `local_audio:${filename}`,
-            segments: [],
+            ld: '',
+            notes: meta?.context || undefined,
           });
+          touchedMonths.add(monthRec);
           voiceNotesImported++;
         }
 
@@ -2484,6 +2864,8 @@ class LocalStudioStore {
           payload.onProgress?.(done, selectedFiles.length);
         }
       }
+
+      for (const r of touchedMonths) this.sortMonthlySegments(r);
 
       await flush();
       payload.onProgress?.(selectedFiles.length, selectedFiles.length);

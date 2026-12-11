@@ -183,6 +183,11 @@ export interface TranscriptSegment {
   start: number;
   end: number;
   sender?: string;
+  date?: string;
+  audio_file?: string;
+  audio_url?: string;
+  local_filename?: string;
+  driveFileId?: string;
   language?: string;
   ld: string;
   en?: string;
@@ -195,6 +200,7 @@ export interface TranscriptRecording {
   id: string;
   title: string;
   source?: string; // naghada, whatsapp, grandma_elicitation, etc.
+  month?: string; // YYYY-MM for monthly WhatsApp transcripts
   speaker?: string;
   notes?: string;
   audio_url?: string;

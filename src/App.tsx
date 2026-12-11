@@ -316,10 +316,18 @@ export default function App() {
 
   const handlePlayAttestation = async (att: Attestation) => {
     const rec = transcripts.find((t) => t.id === att.recordingId);
+    const seg = att.segmentId ? rec?.segments?.find((s) => s.id === att.segmentId) : undefined;
+    const segRaw = seg as (typeof seg & { filename?: string; file?: string }) | undefined;
     const playableSrc = await resolvePlayableAudio({
-      audioUrl: att.audioUrl || rec?.audio_url,
-      filename: att.audioFilename || rec?.local_filename,
-      driveFileId: att.driveFileId || rec?.driveFileId,
+      audioUrl: att.audioUrl || seg?.audio_url || rec?.audio_url,
+      filename:
+        att.audioFilename ||
+        seg?.local_filename ||
+        seg?.audio_file ||
+        segRaw?.filename ||
+        segRaw?.file ||
+        rec?.local_filename,
+      driveFileId: att.driveFileId || seg?.driveFileId || rec?.driveFileId,
     });
 
     if (!playableSrc) {

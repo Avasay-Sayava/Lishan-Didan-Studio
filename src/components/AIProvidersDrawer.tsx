@@ -71,9 +71,11 @@ export function AIProvidersDrawer({
       <div className="w-full max-w-lg h-full bg-white dark:bg-[#15181C] border-l border-[#D8D4C8] dark:border-[#2C323B] flex flex-col shadow-xl">
         <div className="px-4 py-3 border-b border-[#E4E1D8] dark:border-[#252A30] flex items-center justify-between">
           <div>
-            <h2 className="text-sm font-semibold">AI Providers & Fallback Chain (All 6 Fixed)</h2>
+            <h2 className="text-sm font-semibold">Local AI Providers &amp; Key Rotation</h2>
             <p className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">
-              Keys stay securely in server Secrets (env vars). Requests fall back in order across enabled providers.
+              Keys live in local <code className="font-mono">.env</code>. Add multiple keys per source via{' '}
+              <code className="font-mono">KEY=k1,k2</code> or <code className="font-mono">KEY_1</code>,{' '}
+              <code className="font-mono">KEY_2</code> for automatic rotation &amp; 429 failover.
             </p>
           </div>
           <button type="button" onClick={onClose} className="p-1 cursor-pointer">
