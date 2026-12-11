@@ -4,6 +4,7 @@ import type {
   AIProviderId,
   AIProviderStatus,
   AISettings,
+  WordBoundaryMatch,
   WordTiming,
 } from '../shared/types.js';
 import { foldForSearch } from './yaml.js';
@@ -773,5 +774,176 @@ Return ONLY valid JSON:
     },
     false,
     { task: 'transcribe', model, label: options.filename || 'clip.mp3' },
+  );
+}
+
+/**
+ * AI-powered exact word utterance boundary locator.
+ * Listens to a recording/voice-note clip and returns exact start/end seconds
+ * for every occurrence of the requested Naghada Lishan Didan word or form.
+ */
+export async function locateWordInAudio(options: {
+  audioBuffer: Buffer;
+  mimeType: string;
+  filename: string;
+  targetWord: string;
+  contextText?: string;
+  meaningHe?: string;
+  meaningEn?: string;
+  durationSec?: number;
+  provider?: 'gemini' | 'groq';
+  fewShotContext?: string;
+}): Promise<{
+  provider: string;
+  model: string;
+  matches: WordBoundaryMatch[];
+  transcript?: string;
+}> {
+  const target = (options.targetWord || '').trim();
+  if (!target) {
+    throw new Error('Provide a target word to locate in the audio.');
+  }
+
+  const maxDur =
+    typeof options.durationSec === 'number' && Number.isFinite(options.durationSec) && options.durationSec > 0
+      ? options.durationSec
+      : undefined;
+
+  const sanitizeMatches = (raw: Array<Partial<WordBoundaryMatch>>): WordBoundaryMatch[] => {
+    const out: WordBoundaryMatch[] = [];
+    for (const m of raw) {
+      let s = Number(m.startSec);
+      let e = Number(m.endSec);
+      if (!Number.isFinite(s) || !Number.isFinite(e)) continue;
+      s = Math.max(0, s);
+      if (maxDur !== undefined) {
+        s = Math.min(s, Math.max(0, maxDur - 0.08));
+        e = Math.min(e, maxDur);
+      }
+      if (e <= s + 0.04) e = s + 0.35;
+      if (maxDur !== undefined) e = Math.min(e, maxDur);
+      out.push({
+        startSec: Number(s.toFixed(2)),
+        endSec: Number(e.toFixed(2)),
+        confidence: Math.max(0, Math.min(1, Number(m.confidence ?? 0.8))),
+        spokenForm: m.spokenForm ? String(m.spokenForm).trim() : undefined,
+        note: m.note ? String(m.note).trim() : undefined,
+      });
+    }
+    return out.sort((a, b) => a.startSec - b.startSec);
+  };
+
+  const preferredProvider = options.provider || serverAiSettings.audioProvider || 'gemini';
+  const hasGemini = getEnvKeys(PROVIDERS.gemini.envVar).length > 0;
+  const hasGroq = getEnvKeys(PROVIDERS.groq.envVar).length > 0;
+  const chosenProvider: 'gemini' | 'groq' =
+    preferredProvider === 'groq' && hasGroq ? 'groq' : hasGemini ? 'gemini' : hasGroq ? 'groq' : 'gemini';
+
+  if (chosenProvider === 'groq') {
+    const aligned = await transcribeOrAlignAudio({
+      audioBuffer: options.audioBuffer,
+      mimeType: options.mimeType,
+      filename: options.filename,
+      referenceText: options.contextText || target,
+      provider: 'groq',
+      fewShotContext: options.fewShotContext,
+    });
+    const foldedTarget = foldForSearch(target);
+    const hits: WordBoundaryMatch[] = [];
+    for (const w of aligned.words || []) {
+      const fw = foldForSearch(w.word);
+      if (!fw || !foldedTarget) continue;
+      if (fw === foldedTarget || fw.includes(foldedTarget) || foldedTarget.includes(fw)) {
+        hits.push({
+          startSec: w.start,
+          endSec: w.end,
+          confidence: fw === foldedTarget ? 0.92 : 0.72,
+          spokenForm: w.word,
+          note: 'Matched via Whisper word timestamps',
+        });
+      }
+    }
+    return {
+      provider: 'groq',
+      model: aligned.model,
+      matches: sanitizeMatches(hits),
+      transcript: aligned.ld,
+    };
+  }
+
+  // Primary: Gemini multimodal audio boundary detection (gemini-4-hydrogen)
+  const base64Audio = options.audioBuffer.toString('base64');
+  const model = 'gemini-4-hydrogen';
+
+  const prompt = `Listen with extreme temporal precision to this Naghada Jewish Neo-Aramaic (Lishan Didan) audio recording${
+    maxDur ? ` (total duration: ${maxDur.toFixed(2)} seconds)` : ''
+  }.
+Your job is to pinpoint the EXACT start time and end time (in seconds, with 0.01s decimal precision) where the speaker utters this target word/expression:
+- Target word / root: "${target}"
+${options.meaningHe ? `- Hebrew meaning: "${options.meaningHe}"` : ''}
+${options.meaningEn ? `- English meaning: "${options.meaningEn}"` : ''}
+${options.contextText ? `- Transcript / WhatsApp context: "${options.contextText}"` : ''}
+
+Instructions:
+1. Note that speakers often discuss the word in Hebrew first and then pronounce the Naghada Lishan Didan word once or twice (sometimes in singular & plural, or inside an example sentence).
+2. Find EVERY distinct spoken occurrence of the target word (or its close inflected form) in the audio.
+3. For each occurrence, give tight, accurate startSec and endSec boundaries covering ONLY the spoken word itself (add ~0.04s natural breath padding so consonants aren't clipped, without including unrelated surrounding Hebrew explanation).
+4. If the target word is a consonantal root (e.g. "x-b-q"), locate the inflected verb form(s) derived from that root.
+5. Also include a concise "transcript" of what is heard in the clip.
+
+Return ONLY valid JSON:
+{
+  "transcript": "brief transcript of what is spoken in the clip",
+  "matches": [
+    {
+      "startSec": 1.24,
+      "endSec": 1.92,
+      "confidence": 0.94,
+      "spokenForm": "exact spoken form heard",
+      "note": "brief note e.g. clear isolated pronunciation / inside example sentence"
+    }
+  ]
+}`;
+
+  return runWithKeyPool(
+    'gemini',
+    async (apiKey) => {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      const resp = await ai.models.generateContent({
+        model,
+        contents: [
+          {
+            inlineData: {
+              mimeType: options.mimeType || 'audio/mpeg',
+              data: base64Audio,
+            },
+          },
+          prompt,
+        ],
+        config: {
+          systemInstruction: buildNaghadaContextPrompt(options.fewShotContext),
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const parsed = extractJsonFromText<{
+        transcript?: string;
+        matches?: Array<Partial<WordBoundaryMatch>>;
+      }>(resp.text || '{}');
+
+      return {
+        provider: 'gemini',
+        model,
+        matches: sanitizeMatches(Array.isArray(parsed.matches) ? parsed.matches : []),
+        transcript: parsed.transcript ? String(parsed.transcript).trim() : undefined,
+      };
+    },
+    false,
+    { task: 'locate_word', model, label: `${target} @ ${options.filename || 'clip'}` },
   );
 }

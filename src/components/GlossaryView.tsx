@@ -4,15 +4,18 @@ import {
   ChevronDown,
   ChevronRight,
   Link2,
+  Pause,
   Play,
   Plus,
   Save,
+  Scissors,
   Sparkles,
   Trash2,
   Volume2,
   X,
 } from 'lucide-react';
 import type {
+  ActiveAttestationPlayback,
   Attestation,
   CfItem,
   EntryAcademicMeta,
@@ -28,6 +31,7 @@ import type { EntityIndex } from '../lib/entityResolver';
 import { foldClientSearch, generateNaghadaParadigm, guessConsonantSkeleton } from '../lib/conjugator';
 import { EntityRefLink } from './EntityRefLink';
 import { EntitySearchPicker } from './EntitySearchPicker';
+import type { WordClipAlignerInitial } from './WordClipAlignerModal';
 
 const POS_OPTIONS = [
   'noun',
@@ -112,7 +116,11 @@ interface GlossaryViewProps {
   onRootSaved: (r: RootEntry) => void;
   onEntryMetaSaved: (em: EntryAcademicMeta) => void;
   onEntryDeleted: (type: 'word' | 'root', id: string) => void;
+  activePlayback?: ActiveAttestationPlayback | null;
   onPlayAttestation: (att: Attestation) => void;
+  onStopAttestation?: () => void;
+  onOpenWordClipAligner?: (init: WordClipAlignerInitial) => void;
+  onDeleteAttestation?: (id: string) => void;
   onJumpToTranscript: (recordingId: string, segmentId?: string, startSec?: number) => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -131,7 +139,11 @@ export function GlossaryView({
   onRootSaved,
   onEntryMetaSaved,
   onEntryDeleted,
+  activePlayback,
   onPlayAttestation,
+  onStopAttestation,
+  onOpenWordClipAligner,
+  onDeleteAttestation,
   onJumpToTranscript,
   onNotify,
 }: GlossaryViewProps) {
@@ -931,27 +943,87 @@ export function GlossaryView({
                     Naghada Headword
                   </label>
                   <div className="flex items-center gap-1.5">
-                    <input
-                      value={draftWord.word}
-                      onChange={(e) => {
-                        setDraftWord({ ...draftWord, word: e.target.value });
-                        setDirty(true);
-                      }}
-                      placeholder="e.g. āna, bēla, +arʾa"
-                      className="w-full h-9 px-2.5 text-base font-semibold rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] focus:outline-none focus:border-[#0F5C6E]"
-                    />
-                    {draftWord.id &&
-                      getSlotAttestations(draftWord.id, 'word_head', draftWord.word).map((att) => (
-                        <button
-                          key={att.id}
-                          type="button"
-                          onClick={() => onPlayAttestation(att)}
-                          title={`Play "${att.target.surface}" (${att.speaker})`}
-                          className="h-9 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 inline-flex items-center gap-1 text-xs font-mono shrink-0 cursor-pointer"
-                        >
-                          <Play className="w-3 h-3 fill-current" />
-                        </button>
-                      ))}
+                    {(() => {
+                      const headAtts = draftWord.id
+                        ? getSlotAttestations(draftWord.id, 'word_head', draftWord.word)
+                        : [];
+                      const activeHead = headAtts.find(
+                        (a) => activePlayback?.playing && activePlayback.attestation.id === a.id,
+                      );
+                      return (
+                        <>
+                          <div className="relative flex-1 overflow-hidden rounded">
+                            {activeHead && activePlayback && (
+                              <div
+                                className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/18 dark:bg-[#38BDF8]/22 transition-[width] duration-75"
+                                style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+                              />
+                            )}
+                            <input
+                              value={draftWord.word}
+                              onChange={(e) => {
+                                setDraftWord({ ...draftWord, word: e.target.value });
+                                setDirty(true);
+                              }}
+                              placeholder="e.g. āna, bēla, +arʾa"
+                              className={`relative w-full h-9 px-2.5 text-base font-semibold rounded border bg-white/90 dark:bg-[#171A1E]/90 focus:outline-none focus:border-[#0F5C6E] transition-all ${
+                                activeHead
+                                  ? 'border-[#0F5C6E] dark:border-[#38BDF8] animate-word-pulse'
+                                  : 'border-[#D8D4C8] dark:border-[#2C323B]'
+                              }`}
+                            />
+                          </div>
+                          {headAtts.map((att) => {
+                            const isThisPlaying =
+                              Boolean(activePlayback?.playing) && activePlayback?.attestation.id === att.id;
+                            return (
+                              <button
+                                key={att.id}
+                                type="button"
+                                onClick={() =>
+                                  isThisPlaying && onStopAttestation ? onStopAttestation() : onPlayAttestation(att)
+                                }
+                                title={`Play "${att.target.surface}" (${att.speaker}, ${att.startSec.toFixed(2)}s–${att.endSec.toFixed(2)}s)`}
+                                className={`h-9 px-2 rounded border inline-flex items-center gap-1 text-xs font-mono shrink-0 cursor-pointer transition-all ${
+                                  isThisPlaying
+                                    ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white animate-word-pulse'
+                                    : 'border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10'
+                                }`}
+                              >
+                                {isThisPlaying ? (
+                                  <span className="flex items-end gap-[2px] h-3.5 w-3.5">
+                                    <span className="w-[2.5px] h-full rounded-full bg-white animate-eq-bar-1" />
+                                    <span className="w-[2.5px] h-full rounded-full bg-white animate-eq-bar-2" />
+                                    <span className="w-[2.5px] h-full rounded-full bg-white animate-eq-bar-3" />
+                                  </span>
+                                ) : (
+                                  <Play className="w-3 h-3 fill-current" />
+                                )}
+                              </button>
+                            );
+                          })}
+                          {draftWord.id && onOpenWordClipAligner && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenWordClipAligner({
+                                  targetWord: draftWord.word,
+                                  entryType: 'word',
+                                  entryId: draftWord.id,
+                                  slotKind: 'word_head',
+                                  contextEn: draftWord.meanings[0]?.meaning_en,
+                                  contextHe: draftWord.meanings[0]?.meaning_he,
+                                })
+                              }
+                              title="Define & link spoken audio boundaries for this word (AI / Waveform)"
+                              className="h-9 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[#6C6960] hover:text-[#0F5C6E] dark:text-[#9CA3AF] dark:hover:text-[#38BDF8] inline-flex items-center shrink-0 cursor-pointer"
+                            >
+                              <Scissors className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -1207,21 +1279,66 @@ export function GlossaryView({
                             const formAtts = draftWord.id
                               ? getSlotAttestations(draftWord.id, 'word_form', surface, fKey)
                               : [];
+                            const isFormPlaying =
+                              Boolean(activePlayback?.playing) &&
+                              formAtts.some((a) => a.id === activePlayback?.attestation.id);
                             return (
                               <div
                                 key={`${fKey}-${idx}`}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#181B20]"
+                                className={`relative overflow-hidden inline-flex items-center gap-1 px-2 py-0.5 rounded border transition-all ${
+                                  isFormPlaying
+                                    ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12 animate-word-pulse'
+                                    : 'border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#181B20]'
+                                }`}
                               >
-                                <span className="font-medium text-[#171614] dark:text-white">{surface}</span>
+                                {isFormPlaying && activePlayback && (
+                                  <div
+                                    className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/18 dark:bg-[#38BDF8]/22 transition-[width] duration-75"
+                                    style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+                                  />
+                                )}
+                                <span className="relative font-medium text-[#171614] dark:text-white">{surface}</span>
                                 {formAtts.length > 0 && (
                                   <button
                                     type="button"
-                                    onClick={() => onPlayAttestation(formAtts[0])}
+                                    onClick={() =>
+                                      isFormPlaying && onStopAttestation
+                                        ? onStopAttestation()
+                                        : onPlayAttestation(formAtts[0])
+                                    }
                                     title={`Play exact form "${surface}" (${formAtts[0].speaker}, ${formAtts.length} cut${formAtts.length > 1 ? 's' : ''})`}
-                                    className="inline-flex items-center gap-0.5 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] hover:underline cursor-pointer"
+                                    className="relative inline-flex items-center gap-0.5 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] hover:underline cursor-pointer"
                                   >
-                                    <Play className="w-2.5 h-2.5 fill-current" />
+                                    {isFormPlaying ? (
+                                      <span className="flex items-end gap-[1.5px] h-3 w-3">
+                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                                      </span>
+                                    ) : (
+                                      <Play className="w-2.5 h-2.5 fill-current" />
+                                    )}
                                     {formAtts.length}
+                                  </button>
+                                )}
+                                {draftWord.id && onOpenWordClipAligner && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenWordClipAligner({
+                                        targetWord: surface,
+                                        entryType: 'word',
+                                        entryId: draftWord.id,
+                                        slotKind: 'word_form',
+                                        formKey: fKey,
+                                        contextEn: draftWord.meanings[0]?.meaning_en,
+                                        contextHe: draftWord.meanings[0]?.meaning_he,
+                                      })
+                                    }
+                                    title={`Clip & link audio for form "${surface}"`}
+                                    className="relative text-[#8A867C] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] cursor-pointer"
+                                  >
+                                    <Scissors className="w-2.5 h-2.5" />
                                   </button>
                                 )}
                                 <button
@@ -1651,31 +1768,81 @@ export function GlossaryView({
                         const val = st.bases?.[bk] || '';
                         const baseAtts =
                           draftRoot.id && val ? getSlotAttestations(draftRoot.id, 'root_base', val) : [];
+                        const isBasePlaying =
+                          Boolean(activePlayback?.playing) &&
+                          baseAtts.some((a) => a.id === activePlayback?.attestation.id);
                         return (
                           <div key={bk}>
                             <div className="flex items-center justify-between mb-0.5">
                               <label className="text-[10.5px] font-mono text-[#6C6960] dark:text-[#8E959E]">{bk}</label>
-                              {baseAtts.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => onPlayAttestation(baseAtts[0])}
-                                  className="text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
-                                >
-                                  <Play className="w-2.5 h-2.5 fill-current" />
-                                  {baseAtts.length}
-                                </button>
-                              )}
+                              <div className="flex items-center gap-1">
+                                {baseAtts.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      isBasePlaying && onStopAttestation
+                                        ? onStopAttestation()
+                                        : onPlayAttestation(baseAtts[0])
+                                    }
+                                    className="text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
+                                  >
+                                    {isBasePlaying ? (
+                                      <span className="flex items-end gap-[1.5px] h-2.5 w-3">
+                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                                      </span>
+                                    ) : (
+                                      <Play className="w-2.5 h-2.5 fill-current" />
+                                    )}
+                                    {baseAtts.length}
+                                  </button>
+                                )}
+                                {draftRoot.id && val && onOpenWordClipAligner && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenWordClipAligner({
+                                        targetWord: val,
+                                        entryType: 'root',
+                                        entryId: draftRoot.id,
+                                        slotKind: 'root_base',
+                                        stemId: st.id,
+                                        baseKey: bk,
+                                        contextEn: st.meanings?.[0]?.meaning_en,
+                                        contextHe: st.meanings?.[0]?.meaning_he,
+                                      })
+                                    }
+                                    title={`Clip & link audio for ${bk} "${val}"`}
+                                    className="text-[#8A867C] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] cursor-pointer"
+                                  >
+                                    <Scissors className="w-2.5 h-2.5" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                            <input
-                              value={val}
-                              onChange={(e) => {
-                                const stems = structuredClone(draftRoot.stems);
-                                stems[sIdx].bases = { ...(stems[sIdx].bases || {}), [bk]: e.target.value };
-                                setDraftRoot({ ...draftRoot, stems });
-                                setDirty(true);
-                              }}
-                              className="w-full h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
-                            />
+                            <div className="relative overflow-hidden rounded">
+                              {isBasePlaying && activePlayback && (
+                                <div
+                                  className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/22 transition-[width] duration-75"
+                                  style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+                                />
+                              )}
+                              <input
+                                value={val}
+                                onChange={(e) => {
+                                  const stems = structuredClone(draftRoot.stems);
+                                  stems[sIdx].bases = { ...(stems[sIdx].bases || {}), [bk]: e.target.value };
+                                  setDraftRoot({ ...draftRoot, stems });
+                                  setDirty(true);
+                                }}
+                                className={`relative w-full h-7 px-2 text-xs rounded border bg-white/90 dark:bg-[#171A1E]/90 ${
+                                  isBasePlaying
+                                    ? 'border-[#0F5C6E] dark:border-[#38BDF8]'
+                                    : 'border-[#D8D4C8] dark:border-[#2C323B]'
+                                }`}
+                              />
+                            </div>
                           </div>
                         );
                       })}
@@ -2005,50 +2172,150 @@ export function GlossaryView({
           )}
 
           {/* Form-Exact Audio Attestations Panel for This Entry */}
-          {entryAttestations.length > 0 && (
+          {activeEntryId && (
             <div className="border-t border-[#ECEAE2] dark:border-[#22272E] pt-3 space-y-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
-                Spoken Audio Attestations ({entryAttestations.length})
-              </h3>
-              <div className="divide-y divide-[#ECEAE2] dark:divide-[#22272E] border border-[#E4E1D8] dark:border-[#252A30] rounded">
-                {entryAttestations.map((att) => (
-                  <div key={att.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-semibold text-[#171614] dark:text-white">{att.target.surface}</span>
-                        <span className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
-                          {att.target.formKey ? `${att.target.formKey}` : att.target.kind} · {att.speaker} ·{' '}
-                          {(Number.isFinite(att.startSec) ? att.startSec : 0).toFixed(1)}s–
-                          {(Number.isFinite(att.endSec) ? att.endSec : 0).toFixed(1)}s
-                        </span>
-                      </div>
-                      {att.contextLd && (
-                        <p className="text-[11.5px] text-[#57544C] dark:text-[#9CA3AF] truncate mt-0.5">
-                          {att.contextLd}
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onPlayAttestation(att)}
-                        className="h-6 px-2 rounded bg-[#0F5C6E] text-white inline-flex items-center gap-1 font-mono text-[11px] cursor-pointer"
-                      >
-                        <Play className="w-2.5 h-2.5 fill-current" /> Play
-                      </button>
-                      {att.recordingId && (
-                        <button
-                          type="button"
-                          onClick={() => onJumpToTranscript(att.recordingId, att.segmentId, att.startSec)}
-                          className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
-                        >
-                          Context
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                  Spoken Audio Attestations ({entryAttestations.length})
+                </h3>
+                {onOpenWordClipAligner && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenWordClipAligner({
+                        targetWord: mode === 'word' ? draftWord?.word || '' : draftRoot?.root || '',
+                        entryType: mode,
+                        entryId: activeEntryId,
+                        slotKind: mode === 'word' ? 'word_head' : 'root_conjugated',
+                        contextEn:
+                          mode === 'word'
+                            ? draftWord?.meanings[0]?.meaning_en
+                            : draftRoot?.stems[0]?.meanings?.[0]?.meaning_en,
+                        contextHe:
+                          mode === 'word'
+                            ? draftWord?.meanings[0]?.meaning_he
+                            : draftRoot?.stems[0]?.meanings?.[0]?.meaning_he,
+                      })
+                    }
+                    className="h-7 px-2.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Scissors className="w-3 h-3" /> Link Word Clip (AI)
+                  </button>
+                )}
               </div>
+
+              {entryAttestations.length === 0 ? (
+                <div className="px-3 py-2.5 rounded border border-dashed border-[#D8D4C8] dark:border-[#2C323B] text-[11.5px] text-[#6C6960] dark:text-[#8E959E]">
+                  No word-level audio cuts linked yet. Click <strong>Link Word Clip (AI)</strong> to detect where this
+                  word starts &amp; ends in any recording or voice note.
+                </div>
+              ) : (
+                <div className="divide-y divide-[#ECEAE2] dark:divide-[#22272E] border border-[#E4E1D8] dark:border-[#252A30] rounded overflow-hidden">
+                  {entryAttestations.map((att) => {
+                    const isThisPlaying =
+                      Boolean(activePlayback?.playing) && activePlayback?.attestation.id === att.id;
+                    const progressPct =
+                      activePlayback?.attestation.id === att.id ? Math.round(activePlayback.progress * 100) : 0;
+                    const sSec = Number.isFinite(att.startSec) ? att.startSec : 0;
+                    const eSec = Number.isFinite(att.endSec) ? att.endSec : 0;
+                    return (
+                      <div
+                        key={att.id}
+                        className={`relative px-3 py-2 flex items-center justify-between gap-2 text-xs transition-colors ${
+                          isThisPlaying ? 'bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/10' : ''
+                        }`}
+                      >
+                        {isThisPlaying && (
+                          <div
+                            className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/12 dark:bg-[#38BDF8]/16 transition-[width] duration-75"
+                            style={{ width: `${progressPct}%` }}
+                          />
+                        )}
+                        <div className="relative min-w-0 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {isThisPlaying && (
+                              <span className="flex items-end gap-[2px] h-3.5 w-4 shrink-0">
+                                <span className="w-[2.5px] h-full rounded-full bg-[#0F5C6E] dark:bg-[#38BDF8] animate-eq-bar-1" />
+                                <span className="w-[2.5px] h-full rounded-full bg-[#0F5C6E] dark:bg-[#38BDF8] animate-eq-bar-2" />
+                                <span className="w-[2.5px] h-full rounded-full bg-[#0F5C6E] dark:bg-[#38BDF8] animate-eq-bar-3" />
+                                <span className="w-[2.5px] h-full rounded-full bg-[#0F5C6E] dark:bg-[#38BDF8] animate-eq-bar-4" />
+                              </span>
+                            )}
+                            <span
+                              className={`font-semibold transition-colors ${
+                                isThisPlaying
+                                  ? 'text-[#0F5C6E] dark:text-[#38BDF8]'
+                                  : 'text-[#171614] dark:text-white'
+                              }`}
+                            >
+                              {att.target.surface}
+                            </span>
+                            <span className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
+                              {att.target.formKey ? `${att.target.formKey}` : att.target.baseKey || att.target.kind} ·{' '}
+                              {att.speaker} · {sSec.toFixed(2)}s–{eSec.toFixed(2)}s
+                            </span>
+                          </div>
+                          {att.contextLd && (
+                            <p className="text-[11.5px] text-[#57544C] dark:text-[#9CA3AF] truncate mt-0.5">
+                              {att.contextLd}
+                            </p>
+                          )}
+                        </div>
+                        <div className="relative flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              isThisPlaying && onStopAttestation ? onStopAttestation() : onPlayAttestation(att)
+                            }
+                            className={`h-6 px-2 rounded inline-flex items-center gap-1 font-mono text-[11px] cursor-pointer ${
+                              isThisPlaying ? 'bg-red-600 text-white' : 'bg-[#0F5C6E] text-white'
+                            }`}
+                          >
+                            {isThisPlaying ? (
+                              <>
+                                <Pause className="w-2.5 h-2.5 fill-current" /> Stop
+                              </>
+                            ) : (
+                              <>
+                                <Play className="w-2.5 h-2.5 fill-current" /> Play
+                              </>
+                            )}
+                          </button>
+                          {onOpenWordClipAligner && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenWordClipAligner({ attestation: att })}
+                              title="Adjust start/end word boundaries (AI / Waveform)"
+                              className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Scissors className="w-2.5 h-2.5" /> Trim / AI
+                            </button>
+                          )}
+                          {att.recordingId && (
+                            <button
+                              type="button"
+                              onClick={() => onJumpToTranscript(att.recordingId, att.segmentId, att.startSec)}
+                              className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
+                            >
+                              Context
+                            </button>
+                          )}
+                          {onDeleteAttestation && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteAttestation(att.id)}
+                              title="Remove linked word cut"
+                              className="h-6 px-1.5 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 cursor-pointer"
+                            >
+                              <Trash2 className="w-2.5 h-2.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>

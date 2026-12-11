@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Scissors,
   SkipForward,
   Sparkles,
   Trash2,
@@ -36,6 +37,7 @@ import { api, resolvePlayableAudio } from '../lib/api';
 import { isAudioFilename } from '../lib/localStore';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
+import type { WordClipAlignerInitial } from './WordClipAlignerModal';
 
 interface StagingDetectorsViewProps {
   words: WordEntry[];
@@ -47,6 +49,7 @@ interface StagingDetectorsViewProps {
   aiEnabled: boolean;
   onOpenEntry: (type: 'word' | 'root', id: string) => void;
   onOpenRecording: (recordingId: string) => void;
+  onOpenWordClipAligner?: (init: WordClipAlignerInitial) => void;
   onOpenChat?: () => void;
   onRefreshBootstrap: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
@@ -77,6 +80,7 @@ export function StagingDetectorsView({
   aiEnabled,
   onOpenEntry,
   onOpenRecording,
+  onOpenWordClipAligner,
   onOpenChat,
   onRefreshBootstrap,
   onNotify,
@@ -1157,14 +1161,36 @@ export function StagingDetectorsView({
                           </span>
                         )}
                         {item.audios && item.audios.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => void handlePlayStagingAudio(item.id, item.audios![0])}
-                            className="px-1.5 rounded bg-[#0F5C6E]/12 dark:bg-[#38BDF8]/15 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer hover:underline"
-                            title={`Play ${item.audios[0]}`}
-                          >
-                            <Volume2 className="w-3 h-3" /> {item.audios.length} audio
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handlePlayStagingAudio(item.id, item.audios![0])}
+                              className="px-1.5 rounded bg-[#0F5C6E]/12 dark:bg-[#38BDF8]/15 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer hover:underline"
+                              title={`Play ${item.audios[0]}`}
+                            >
+                              <Volume2 className="w-3 h-3" /> {item.audios.length} audio
+                            </button>
+                            {onOpenWordClipAligner && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenWordClipAligner({
+                                    targetWord: item.word,
+                                    entryType: item.entryType,
+                                    audioFilename: item.audios![0],
+                                    speaker: item.sender || 'Grandma',
+                                    contextLd: item.rawLine || item.context?.[0],
+                                    contextHe: item.meaning_he,
+                                    contextEn: item.meaning_en,
+                                  })
+                                }
+                                className="px-1.5 rounded border border-[#0F5C6E]/35 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
+                                title="Define where this word starts & ends in the voice note (AI) and link to Glossary"
+                              >
+                                <Scissors className="w-2.5 h-2.5" /> Clip Word (AI)
+                              </button>
+                            )}
+                          </>
                         )}
                         {draftForms.length > 0 && (
                           <span className="font-mono text-[10px] opacity-80">{draftForms.length} forms</span>
@@ -1251,14 +1277,35 @@ export function StagingDetectorsView({
                                 Voice notes:
                               </span>
                               {item.audios.map((af) => (
-                                <button
-                                  key={af}
-                                  type="button"
-                                  onClick={() => void handlePlayStagingAudio(item.id, af)}
-                                  className="px-2 py-0.5 rounded border border-[#0F5C6E]/35 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/12 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer hover:bg-[#0F5C6E]/15"
-                                >
-                                  <Play className="w-3 h-3" /> {af}
-                                </button>
+                                <div key={af} className="inline-flex items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handlePlayStagingAudio(item.id, af)}
+                                    className="px-2 py-0.5 rounded-l border border-[#0F5C6E]/35 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/12 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer hover:bg-[#0F5C6E]/15"
+                                  >
+                                    <Play className="w-3 h-3" /> {af}
+                                  </button>
+                                  {onOpenWordClipAligner && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenWordClipAligner({
+                                          targetWord: item.word,
+                                          entryType: item.entryType,
+                                          audioFilename: af,
+                                          speaker: item.sender || 'Grandma',
+                                          contextLd: item.rawLine || item.context?.[0],
+                                          contextHe: item.meaning_he,
+                                          contextEn: item.meaning_en,
+                                        })
+                                      }
+                                      title={`Define word start/end in ${af} (AI) & link to Glossary`}
+                                      className="px-1.5 py-0.5 rounded-r border border-l-0 border-[#0F5C6E]/35 bg-white dark:bg-[#1A1E24] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-mono text-[10.5px] inline-flex items-center gap-0.5 cursor-pointer"
+                                    >
+                                      <Scissors className="w-3 h-3" /> Clip
+                                    </button>
+                                  )}
+                                </div>
                               ))}
                             </div>
                           )}

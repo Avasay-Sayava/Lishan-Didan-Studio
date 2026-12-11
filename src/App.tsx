@@ -12,8 +12,12 @@ import {
   MessageSquare,
   Mic,
   Moon,
+  Pause,
+  Play,
   Redo2,
   RefreshCw,
+  RotateCcw,
+  Scissors,
   Search,
   Sun,
   Undo2,
@@ -21,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ActiveAttestationPlayback,
   AIProviderStatus,
   AISettings,
   Attestation,
@@ -67,6 +72,7 @@ import { GoogleSignInButton } from './components/GoogleSignInButton';
 import { DriveConfirmModal } from './components/DriveConfirmModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { WordClipAlignerModal, type WordClipAlignerInitial } from './components/WordClipAlignerModal';
 
 type TabId = 'glossary' | 'transcripts' | 'chat' | 'staging' | 'grandma' | 'sync';
 
@@ -117,10 +123,13 @@ export default function App() {
     startSec?: number;
   } | null>(null);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'error' } | null>(null);
+  const [activePlayback, setActivePlayback] = useState<ActiveAttestationPlayback | null>(null);
+  const [alignerInitial, setAlignerInitial] = useState<WordClipAlignerInitial | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const sliceAudioRef = useRef<HTMLAudioElement>(null);
-  const sliceStopTimer = useRef<number | null>(null);
+  const sliceRafRef = useRef<number | null>(null);
+  const playbackHideTimer = useRef<number | null>(null);
 
   const resolver = useMemo(() => buildEntityIndex(words, roots), [words, roots]);
   const entryMetaMap = useMemo(() => new Map(entryMeta.map((m) => [m.entryId, m])), [entryMeta]);
@@ -349,6 +358,19 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [loadBootstrap, notify]);
 
+  const handleStopAttestation = useCallback(() => {
+    if (sliceRafRef.current) {
+      cancelAnimationFrame(sliceRafRef.current);
+      sliceRafRef.current = null;
+    }
+    if (playbackHideTimer.current) {
+      window.clearTimeout(playbackHideTimer.current);
+      playbackHideTimer.current = null;
+    }
+    sliceAudioRef.current?.pause();
+    setActivePlayback(null);
+  }, []);
+
   const handlePlayAttestation = async (att: Attestation) => {
     const rec = transcripts.find((t) => t.id === att.recordingId);
     const seg = att.segmentId ? rec?.segments?.find((s) => s.id === att.segmentId) : undefined;
@@ -373,14 +395,46 @@ export default function App() {
     try {
       const el = sliceAudioRef.current;
       if (!el) return;
-      if (sliceStopTimer.current) window.clearTimeout(sliceStopTimer.current);
-      el.src = playableSrc;
-      el.currentTime = Math.max(0, att.startSec);
-      void el.play();
-      const durMs = Math.max(400, (att.endSec - att.startSec) * 1000);
-      sliceStopTimer.current = window.setTimeout(() => {
-        el.pause();
-      }, durMs);
+      if (sliceRafRef.current) {
+        cancelAnimationFrame(sliceRafRef.current);
+        sliceRafRef.current = null;
+      }
+      if (playbackHideTimer.current) {
+        window.clearTimeout(playbackHideTimer.current);
+        playbackHideTimer.current = null;
+      }
+
+      const startSec = Math.max(0, Number.isFinite(att.startSec) ? att.startSec : 0);
+      const endSec = Math.max(startSec + 0.15, Number.isFinite(att.endSec) ? att.endSec : startSec + 1.0);
+      const span = Math.max(0.15, endSec - startSec);
+
+      if (el.src !== playableSrc) {
+        el.src = playableSrc;
+      }
+      el.currentTime = startSec;
+      setActivePlayback({ attestation: att, progress: 0, currentSec: startSec, playing: true });
+
+      await el.play();
+
+      const tick = () => {
+        if (!sliceAudioRef.current || sliceAudioRef.current.paused) {
+          return;
+        }
+        const t = sliceAudioRef.current.currentTime;
+        const pct = Math.max(0, Math.min(1, (t - startSec) / span));
+        if (t >= endSec || sliceAudioRef.current.ended) {
+          sliceAudioRef.current.pause();
+          setActivePlayback({ attestation: att, progress: 1, currentSec: endSec, playing: false });
+          sliceRafRef.current = null;
+          playbackHideTimer.current = window.setTimeout(() => {
+            setActivePlayback((cur) => (cur?.attestation.id === att.id && !cur.playing ? null : cur));
+          }, 2600);
+          return;
+        }
+        setActivePlayback({ attestation: att, progress: pct, currentSec: t, playing: true });
+        sliceRafRef.current = requestAnimationFrame(tick);
+      };
+      sliceRafRef.current = requestAnimationFrame(tick);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to play audio clip', 'error');
     }
@@ -690,7 +744,16 @@ export default function App() {
               setSelectedEntry(null);
               void loadBootstrap(true);
             }}
+            activePlayback={activePlayback}
             onPlayAttestation={(att) => void handlePlayAttestation(att)}
+            onStopAttestation={handleStopAttestation}
+            onOpenWordClipAligner={(init) => setAlignerInitial(init)}
+            onDeleteAttestation={async (id) => {
+              await api.deleteAttestation(id);
+              setAttestations((prev) => prev.filter((a) => a.id !== id));
+              void loadBootstrap(true);
+              notify('Removed word audio link');
+            }}
             onJumpToTranscript={(recordingId, segmentId, startSec) => {
               setTranscriptFocus({ recordingId, segmentId, startSec });
               setTab('transcripts');
@@ -725,6 +788,7 @@ export default function App() {
               setAttestations((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
               void loadBootstrap(true);
             }}
+            onOpenWordClipAligner={(init) => setAlignerInitial(init)}
             onOpenEntry={(type, id) => {
               setSelectedEntry({ type, id });
               setTab('glossary');
@@ -764,6 +828,7 @@ export default function App() {
               setTranscriptFocus({ recordingId });
               setTab('transcripts');
             }}
+            onOpenWordClipAligner={(init) => setAlignerInitial(init)}
             onOpenChat={() => setTab('chat')}
             onRefreshBootstrap={() => void loadBootstrap(true)}
             onNotify={notify}
@@ -869,6 +934,130 @@ export default function App() {
 
       <PrintDictionary words={words} roots={roots} entryMeta={entryMeta} />
       <OfflineIndicator />
+
+      {/* Interactive AI Word-Utterance Boundary & Linker Modal */}
+      <WordClipAlignerModal
+        open={Boolean(alignerInitial)}
+        onClose={() => setAlignerInitial(null)}
+        words={words}
+        roots={roots}
+        transcripts={transcripts}
+        aiEnabled={aiEnabled}
+        initial={alignerInitial}
+        onSaved={(att) => {
+          setAttestations((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
+          void loadBootstrap(true);
+        }}
+        onNotify={notify}
+      />
+
+      {/* Live Animated Spoken-Word Playback Pill */}
+      {activePlayback && (
+        <div
+          className={`no-print fixed bottom-14 md:bottom-4 left-4 z-40 w-[330px] max-w-[calc(100vw-2rem)] rounded-lg border bg-white/95 dark:bg-[#161A20]/95 backdrop-blur-md shadow-xl overflow-hidden transition-all ${
+            activePlayback.playing
+              ? 'border-[#0F5C6E] dark:border-[#38BDF8] animate-word-pulse'
+              : 'border-[#D8D4C8] dark:border-[#2C323B]'
+          }`}
+        >
+          {/* Sweeping live utterance progress bar */}
+          <div className="h-1 w-full bg-[#ECEAE2] dark:bg-[#232830]">
+            <div
+              className="h-full bg-[#0F5C6E] dark:bg-[#38BDF8] transition-[width] duration-75"
+              style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+            />
+          </div>
+          <div className="relative px-3 py-2 flex items-center justify-between gap-2">
+            {/* Subtle sweeping karaoke highlight fill */}
+            <div
+              className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/10 transition-[width] duration-75"
+              style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+            />
+            <div className="relative flex items-center gap-2.5 min-w-0">
+              <div className="flex items-end gap-[2px] h-4 w-4 shrink-0">
+                <span
+                  className={`w-[2.5px] rounded-full bg-[#0F5C6E] dark:bg-[#38BDF8] ${
+                    activePlayback.playing ? 'h-full animate-eq-bar-1' : 'h-1.5 opacity-45'
+                  }`}
+                />
+                <span
+                  className={`w-[2.5px] rounded-full bg-[#0F5C6E] dark:bg-[#38BDF8] ${
+                    activePlayback.playing ? 'h-full animate-eq-bar-2' : 'h-3 opacity-45'
+                  }`}
+                />
+                <span
+                  className={`w-[2.5px] rounded-full bg-[#0F5C6E] dark:bg-[#38BDF8] ${
+                    activePlayback.playing ? 'h-full animate-eq-bar-3' : 'h-2 opacity-45'
+                  }`}
+                />
+                <span
+                  className={`w-[2.5px] rounded-full bg-[#0F5C6E] dark:bg-[#38BDF8] ${
+                    activePlayback.playing ? 'h-full animate-eq-bar-4' : 'h-2.5 opacity-45'
+                  }`}
+                />
+              </div>
+              <div className="min-w-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = activePlayback.attestation.target.entryId;
+                    if (id) {
+                      setSelectedEntry({ type: id.startsWith('r') ? 'root' : 'word', id });
+                      setTab('glossary');
+                    }
+                  }}
+                  className="text-sm font-bold text-[#171614] dark:text-white hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] truncate block cursor-pointer"
+                  title="Open linked entry in Glossary"
+                >
+                  {activePlayback.attestation.target.surface}
+                </button>
+                <div className="font-mono text-[10px] text-[#6C6960] dark:text-[#8E959E] truncate">
+                  {activePlayback.attestation.speaker} · {activePlayback.attestation.startSec.toFixed(2)}s–
+                  {activePlayback.attestation.endSec.toFixed(2)}s
+                </div>
+              </div>
+            </div>
+
+            <div className="relative flex items-center gap-1 shrink-0">
+              {activePlayback.playing ? (
+                <button
+                  type="button"
+                  onClick={handleStopAttestation}
+                  title="Stop"
+                  className="h-7 w-7 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center justify-center text-[#171614] dark:text-white cursor-pointer"
+                >
+                  <Pause className="w-3.5 h-3.5 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handlePlayAttestation(activePlayback.attestation)}
+                  title="Replay word cut"
+                  className="h-7 w-7 rounded bg-[#0F5C6E] text-white inline-flex items-center justify-center cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setAlignerInitial({ attestation: activePlayback.attestation })}
+                title="Adjust word start/end boundaries (AI / Waveform)"
+                className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[11px] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Scissors className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={handleStopAttestation}
+                title="Close"
+                className="h-7 w-6 rounded text-[#6C6960] hover:text-[#171614] dark:hover:text-white inline-flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div

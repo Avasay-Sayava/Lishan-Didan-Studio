@@ -178,6 +178,21 @@ export interface WordTiming {
   confidence?: number;
 }
 
+export interface WordBoundaryMatch {
+  startSec: number;
+  endSec: number;
+  confidence: number;
+  spokenForm?: string;
+  note?: string;
+}
+
+export interface ActiveAttestationPlayback {
+  attestation: Attestation;
+  progress: number; // 0..1 within [startSec, endSec]
+  currentSec: number;
+  playing: boolean;
+}
+
 export interface TranscriptSegment {
   id: string;
   start: number;

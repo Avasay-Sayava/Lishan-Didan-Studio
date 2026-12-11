@@ -13,6 +13,7 @@ import {
   fetchProviderModels,
   getAILogs,
   getProviderStatuses,
+  locateWordInAudio,
   runAITextTask,
   saveAISettings,
   transcribeOrAlignAudio,
@@ -533,6 +534,37 @@ Return ONLY valid JSON:
         referenceText: req.body?.referenceText ? String(req.body.referenceText) : undefined,
         provider: req.body?.provider === 'groq' ? 'groq' : 'gemini',
         model: req.body?.model ? String(req.body.model) : undefined,
+        fewShotContext: req.body?.fewShotContext ? String(req.body.fewShotContext) : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Stateless RAM-only AI word utterance boundary locator (finds exact startSec/endSec of a word in audio)
+  app.post('/api/ai/locate-word', upload.single('audio'), async (req, res) => {
+    try {
+      if (!req.file) {
+        res.status(400).json({ error: 'Attach an audio clip to locate word boundaries.' });
+        return;
+      }
+      const targetWord = req.body?.targetWord ? String(req.body.targetWord).trim() : '';
+      if (!targetWord) {
+        res.status(400).json({ error: 'Provide targetWord to locate.' });
+        return;
+      }
+      const durationSec = req.body?.durationSec ? Number(req.body.durationSec) : undefined;
+      const result = await locateWordInAudio({
+        audioBuffer: req.file.buffer,
+        mimeType: req.file.mimetype || 'audio/mpeg',
+        filename: req.file.originalname || 'clip.mp3',
+        targetWord,
+        contextText: req.body?.contextText ? String(req.body.contextText) : undefined,
+        meaningHe: req.body?.meaningHe ? String(req.body.meaningHe) : undefined,
+        meaningEn: req.body?.meaningEn ? String(req.body.meaningEn) : undefined,
+        durationSec: Number.isFinite(durationSec) ? durationSec : undefined,
+        provider: req.body?.provider === 'groq' ? 'groq' : 'gemini',
         fewShotContext: req.body?.fewShotContext ? String(req.body.fewShotContext) : undefined,
       });
       res.json(result);

@@ -19,6 +19,7 @@ import type {
   SurfaceMatch,
   TranscriptRecording,
   WhatsAppMessage,
+  WordBoundaryMatch,
   WordEntry,
 } from '../../shared/types';
 import { foldForSearch } from '../../server/yaml';
@@ -477,6 +478,35 @@ export const api = {
       he?: string;
       words: Array<{ word: string; start: number; end: number }>;
     }>('/api/ai/transcribe', { method: 'POST', body: fd });
+  },
+
+  aiLocateWord: (payload: {
+    file: File | Blob;
+    filename?: string;
+    targetWord: string;
+    contextText?: string;
+    meaningHe?: string;
+    meaningEn?: string;
+    durationSec?: number;
+    provider?: 'gemini' | 'groq';
+  }) => {
+    const fd = new FormData();
+    fd.append('audio', payload.file, payload.filename || 'clip.mp3');
+    fd.append('targetWord', payload.targetWord);
+    if (payload.contextText) fd.append('contextText', payload.contextText);
+    if (payload.meaningHe) fd.append('meaningHe', payload.meaningHe);
+    if (payload.meaningEn) fd.append('meaningEn', payload.meaningEn);
+    if (payload.durationSec && Number.isFinite(payload.durationSec)) {
+      fd.append('durationSec', String(payload.durationSec));
+    }
+    if (payload.provider) fd.append('provider', payload.provider);
+    fd.append('fewShotContext', buildFewShotContext());
+    return jsonFetch<{
+      provider: string;
+      model: string;
+      matches: WordBoundaryMatch[];
+      transcript?: string;
+    }>('/api/ai/locate-word', { method: 'POST', body: fd });
   },
 
   // ---- Client-Driven Batch Jobs (Pausable / Cancellable) ----

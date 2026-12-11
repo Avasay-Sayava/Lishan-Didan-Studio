@@ -12,6 +12,7 @@ import {
   Plus,
   Repeat,
   RotateCcw,
+  Scissors,
   Sparkles,
   Timer,
   Trash2,
@@ -34,6 +35,7 @@ import { api, resolvePlayableAudio } from '../lib/api';
 import { getSegmentAudioRef, isMultiClipRecording, localStore } from '../lib/localStore';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
+import type { WordClipAlignerInitial } from './WordClipAlignerModal';
 
 interface TranscriptsViewProps {
   transcripts: TranscriptRecording[];
@@ -47,6 +49,7 @@ interface TranscriptsViewProps {
   onTranscriptDeleted?: (id: string) => void;
   onIgtSaved: (igt: IgtGloss) => void;
   onAttestationSaved: (att: Attestation) => void;
+  onOpenWordClipAligner?: (init: WordClipAlignerInitial) => void;
   onOpenEntry: (type: 'word' | 'root', id: string) => void;
   onRefreshBootstrap: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
@@ -117,6 +120,7 @@ export function TranscriptsView({
   onTranscriptDeleted,
   onIgtSaved,
   onAttestationSaved,
+  onOpenWordClipAligner,
   onOpenEntry,
   onRefreshBootstrap,
   onNotify,
@@ -1998,7 +2002,7 @@ export function TranscriptsView({
                 </button>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => seekAndPlay(inspected.startSec)}
@@ -2006,6 +2010,39 @@ export function TranscriptsView({
                 >
                   <Play className="w-3 h-3 fill-current" /> Play Cut
                 </button>
+                {onOpenWordClipAligner && selectedRec && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ref = getSegmentAudioRef(inspected.seg, selectedRec);
+                      const firstMatch = inspected.matches[0];
+                      onOpenWordClipAligner({
+                        targetWord: inspected.token,
+                        entryType: firstMatch?.entryType,
+                        entryId: firstMatch?.entryId,
+                        slotKind: firstMatch?.slot.kind,
+                        formKey: firstMatch?.slot.formKey,
+                        stemId: firstMatch?.slot.stemId,
+                        baseKey: firstMatch?.slot.baseKey,
+                        recordingId: selectedRec.id,
+                        segmentId: inspected.seg.id,
+                        audioFilename: ref.filename,
+                        audioUrl: ref.audioUrl,
+                        driveFileId: ref.driveFileId,
+                        speaker: inspected.seg.sender || selectedRec.speaker || 'Grandma',
+                        startSec: inspected.startSec,
+                        endSec: inspected.endSec,
+                        contextLd: inspected.seg.ld,
+                        contextHe: inspected.seg.he,
+                        contextEn: inspected.seg.en,
+                      });
+                    }}
+                    className="h-7 px-2.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                    title="Define exact word start/end on waveform or with AI & link to Glossary"
+                  >
+                    <Scissors className="w-3 h-3" /> Define Cut (AI)
+                  </button>
+                )}
                 {aiEnabled && (
                   <button
                     type="button"
