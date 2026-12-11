@@ -211,9 +211,11 @@ export interface StagingCandidate {
   entryType: 'word' | 'root';
   pos?: string;
   gender?: string;
+  plural?: string;
   meaning_en?: string;
   meaning_he?: string;
   rootGuess?: string;
+  notes?: string;
   source: 'whatsapp' | 'transcript' | 'manual' | 'elicitation';
   sourceMeta?: string;
   context?: string[];
@@ -255,7 +257,7 @@ export interface AISettings {
 
 export interface BatchJobStatus {
   id: string;
-  kind: 'translate_segments' | 'enrich_staging' | 'fill_incomplete' | 'transcribe_clip';
+  kind: 'translate_segments' | 'enrich_staging' | 'fill_incomplete' | 'transcribe_clip' | 'transcribe_whatsapp';
   status: 'running' | 'paused' | 'completed' | 'cancelled' | 'error';
   total: number;
   completed: number;

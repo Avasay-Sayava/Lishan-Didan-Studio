@@ -101,9 +101,111 @@ export function filterByPrivacyTier(
   return attestations.filter((a) => !privateNames.has((a.speaker || '').trim().toLowerCase()));
 }
 
+// Naghada initial letter bucket for alphabetical section dividers
+function naghadaLetterBucket(raw: string): string {
+  const s = (raw || '').trim().replace(/^[+*\-–—\s]+/, '');
+  if (!s) return '#';
+  const ch = Array.from(s)[0] || '#';
+  if (ch === '∅' || ch === 'ʔ' || ch === 'ʾ') return '∅';
+  const lower = ch.toLowerCase();
+  if (lower === 'ā' || lower === 'á' || lower === 'à') return 'A';
+  if (lower === 'ē' || lower === 'é' || lower === 'è') return 'E';
+  if (lower === 'ī' || lower === 'í' || lower === 'ì') return 'I';
+  if (lower === 'ō' || lower === 'ó' || lower === 'ò') return 'O';
+  if (lower === 'ū' || lower === 'ú' || lower === 'ù') return 'U';
+  if (lower === 'ə') return 'Ə';
+  if (lower === 'č') return 'Č';
+  if (lower === 'ġ' || lower === 'γ') return 'Ġ';
+  if (lower === 'š') return 'Š';
+  if (lower === 'ṣ') return 'Ṣ';
+  if (lower === 'ṭ') return 'Ṭ';
+  if (lower === 'ž') return 'Ž';
+  return lower.toUpperCase();
+}
+
+function texAnchor(id: string): string {
+  return `entry-${id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+}
+
+function texLink(id: string, label: string): string {
+  return `\\hyperlink{${texAnchor(id)}}{${label}}`;
+}
+
+function resolveClickableRootTex(rootRef: string | undefined, readable: Map<string, string>, validIds: Set<string>): string {
+  if (!rootRef) return '';
+  const parts: string[] = [];
+  let lastIdx = 0;
+  const rx = /\b([wrsm]\d{4})\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = rx.exec(rootRef)) !== null) {
+    if (m.index > lastIdx) parts.push(escTex(rootRef.slice(lastIdx, m.index)));
+    const id = m[1];
+    const lbl = readable.get(id);
+    if (lbl) {
+      parts.push(validIds.has(id) ? texLink(id, `\\textbf{${escTex(lbl)}}`) : `\\textbf{${escTex(lbl)}}`);
+    }
+    lastIdx = m.index + m[0].length;
+  }
+  if (lastIdx < rootRef.length) parts.push(escTex(rootRef.slice(lastIdx)));
+  return parts.join('').trim();
+}
+
+function resolveClickableCfTex(cfs: CfItem[] | undefined, readable: Map<string, string>, validIds: Set<string>): string[] {
+  if (!cfs || cfs.length === 0) return [];
+  const out: string[] = [];
+  for (const c of cfs) {
+    const id = typeof c === 'string' ? c : c.id;
+    const rel = typeof c === 'object' ? c.relation : undefined;
+    const lbl = readable.get(id);
+    if (!lbl) continue;
+    const linked = validIds.has(id) ? texLink(id, `\\textbf{${escTex(lbl)}}`) : `\\textbf{${escTex(lbl)}}`;
+    out.push(rel ? `\\textit{${escTex(rel)}:} ${linked}` : linked);
+  }
+  return out;
+}
+
+function formatExamplesTex(examples?: WordEntry['examples']): string[] {
+  if (!examples || !examples.length) return [];
+  const out: string[] = [];
+  for (const ex of examples) {
+    if (!ex.lishan_didan && !ex.meaning_en && !ex.meaning_he) continue;
+    const pieces: string[] = [];
+    if (ex.lishan_didan) pieces.push(`\\textit{${escTex(ex.lishan_didan)}}`);
+    if (ex.meaning_en) pieces.push(`“${escTex(ex.meaning_en)}”`);
+    if (ex.meaning_he) pieces.push(`\\texthebrew{${ex.meaning_he}}`);
+    if (ex.speaker) pieces.push(`{\\scriptsize\\color{mutedInk}[${escTex(ex.speaker)}]}`);
+    out.push(`\\exampleline{${pieces.join(' — ')}}`);
+  }
+  return out;
+}
+
+function formatIdiomsAndPhrasesTex(idioms?: WordEntry['idioms'], phrases?: WordEntry['phrases']): string[] {
+  const out: string[] = [];
+  for (const idm of idioms || []) {
+    if (!idm.lishan_didan) continue;
+    const gloss = idm.meanings?.length
+      ? idm.meanings
+          .map((m) => [escTex(m.meaning_en), m.meaning_he ? `\\texthebrew{${m.meaning_he}}` : ''].filter(Boolean).join(' '))
+          .join('; ')
+      : [escTex(idm.meaning_en), idm.meaning_he ? `\\texthebrew{${idm.meaning_he}}` : ''].filter(Boolean).join(' ');
+    out.push(`\\idiomline{\\textbf{${escTex(idm.lishan_didan)}} — ${gloss}}`);
+  }
+  for (const ph of phrases || []) {
+    if (!ph.lishan_didan) continue;
+    const gloss = [escTex(ph.meaning_en), ph.meaning_he ? `\\texthebrew{${ph.meaning_he}}` : ''].filter(Boolean).join(' ');
+    out.push(`\\idiomline{\\textbf{${escTex(ph.lishan_didan)}} — ${gloss}}`);
+  }
+  return out;
+}
+
 /**
- * Generates publication-ready 2-column XeLaTeX glossary with READABLE HEADWORDS & ROOTS ONLY
- * (zero internal w#### / r#### / s#### / m#### IDs printed).
+ * Generates a complete, compilable XeLaTeX Dictionary Book:
+ * - Title page, colophon & Naghada orthography table
+ * - fancyhdr running headers + hyperref clickable cross-references
+ * - Part I: General Glossary with Naghada letter banners, IPA, forms, examples, idioms, notes & links
+ * - Part II: Verbal Roots with all stems, bases, transitivity/telicity, examples & links
+ * - Part III: Alphabetical English -> Lishan Didan Reverse Index (3 columns, clickable)
+ * - Part IV: Alphabetical Hebrew -> Lishan Didan Reverse Index (RTL 3 columns, clickable)
  */
 export function generateLatexSource(
   words: WordEntry[],
@@ -111,74 +213,311 @@ export function generateLatexSource(
   entryMeta: EntryAcademicMeta[] = [],
 ): string {
   const readable = buildReadableMap(words, roots);
+  const validIds = new Set<string>([...words.map((w) => w.id), ...roots.map((r) => r.id)]);
   const metaById = new Map(entryMeta.map((m) => [m.entryId, m]));
+  const today = new Date().toISOString().slice(0, 10);
+  const exampleCount =
+    words.reduce((acc, w) => acc + (w.examples?.length || 0), 0) +
+    roots.reduce((acc, r) => acc + (r.stems || []).reduce((sAcc, s) => sAcc + (s.examples?.length || 0), 0), 0);
 
   const lines: string[] = [
-    '% Naghada Jewish Neo-Aramaic (Lishán Didán) Glossary — Exported from Naghada Studio',
-    '% Compile with XeLaTeX (Charis SIL + Ezra SIL / Frank Ruhl Libre)',
-    '% Reader edition: human-readable headwords and roots only (internal IDs omitted)',
-    '\\documentclass[10pt,twocolumn]{article}',
+    '% =============================================================================',
+    '% Naghada Jewish Neo-Aramaic (Lishán Didán) — Complete XeLaTeX Dictionary Book',
+    '% Compile twice with XeLaTeX for clickable cross-references & running headers:',
+    '%   xelatex naghada-glossary.tex && xelatex naghada-glossary.tex',
+    '% Requires fonts: Charis SIL (or Gentium Plus) and Ezra SIL (or Frank Ruhl CLM)',
+    '% =============================================================================',
+    '\\documentclass[10pt,twoside,openany]{book}',
+    '\\usepackage[a4paper,inner=1.8cm,outer=1.6cm,top=2.0cm,bottom=2.0cm]{geometry}',
     '\\usepackage{fontspec}',
     '\\usepackage{polyglossia}',
     '\\setdefaultlanguage{english}',
     '\\setotherlanguage{hebrew}',
     '\\setmainfont{Charis SIL}',
     '\\newfontfamily\\hebrewfont[Script=Hebrew]{Ezra SIL}',
-    '\\usepackage[margin=1.6cm]{geometry}',
+    '\\usepackage{multicol}',
+    '\\usepackage{fancyhdr}',
+    '\\usepackage{xcolor}',
+    '\\usepackage{booktabs}',
+    '\\usepackage{titlesec}',
+    '\\usepackage[colorlinks=true,linkcolor=naghadaTeal,urlcolor=naghadaTeal,bookmarks=true]{hyperref}',
+    '',
+    '\\definecolor{naghadaTeal}{HTML}{0F5C6E}',
+    '\\definecolor{naghadaAccent}{HTML}{A64B2A}',
+    '\\definecolor{mutedInk}{HTML}{52525B}',
+    '\\definecolor{ruleGray}{HTML}{D4D4D8}',
+    '',
     '\\setlength{\\parindent}{0pt}',
     '\\setlength{\\parskip}{3pt}',
+    '\\setlength{\\columnsep}{0.65cm}',
+    '\\setlength{\\columnseprule}{0.3pt}',
+    '\\def\\columnseprulecolor{\\color{ruleGray}}',
+    '',
+    '\\pagestyle{fancy}',
+    '\\fancyhf{}',
+    '\\fancyhead[LE,RO]{\\small\\thepage}',
+    '\\fancyhead[LO,RE]{\\small\\color{mutedInk}\\textit{\\leftmark}}',
+    '\\renewcommand{\\headrulewidth}{0.4pt}',
+    '\\renewcommand{\\headrule}{\\hbox to\\headwidth{\\color{ruleGray}\\leaders\\hrule height \\headrulewidth\\hfill}}',
+    '',
+    '\\newcommand{\\letterbanner}[1]{%',
+    '  \\vspace{7pt}\\noindent{\\large\\bfseries\\color{naghadaTeal}#1}\\vspace{1pt}%',
+    '  \\par\\noindent{\\color{naghadaTeal}\\hrule height 0.7pt}\\vspace{4pt}\\nopagebreak%',
+    '}',
+    '\\newcommand{\\dictentry}[1]{\\par\\noindent\\hangindent=1.0em\\hangafter=1 #1\\par}',
+    '\\newcommand{\\exampleline}[1]{\\par\\noindent\\hspace*{1.2em}{\\small\\color{mutedInk}\\textbullet\\ #1}\\par}',
+    '\\newcommand{\\idiomline}[1]{\\par\\noindent\\hspace*{1.2em}{\\small\\color{naghadaAccent}\\textdiamond\\ #1}\\par}',
+    '\\newcommand{\\noteline}[1]{\\par\\noindent\\hspace*{1.2em}{\\footnotesize\\color{mutedInk}\\textit{Note:} #1}\\par}',
+    '',
     '\\begin{document}',
-    '\\section*{Naghada Lishán Didán — General Glossary}',
+    '',
+    '% ---- Title Page & Colophon ----',
+    '\\begin{titlepage}',
+    '  \\centering',
+    '  \\vspace*{2.5cm}',
+    '  {\\small\\scshape\\color{naghadaTeal} Documentary Lexicon of Jewish Neo-Aramaic\\par}',
+    '  \\vspace{0.8cm}',
+    '  {\\Huge\\bfseries Dictionary of Naghada Lishán Didán\\par}',
+    '  \\vspace{0.4cm}',
+    '  {\\Large\\texthebrew{מילון לשאן דידן — להג נגדה (נקדה / סולדוז)}\\par}',
+    '  \\vspace{0.8cm}',
+    '  {\\large Naqadeh (Solduz) Dialect · Lishán Didán → English & Hebrew\\par}',
+    '  \\vspace{1.5cm}',
+    '  {\\color{naghadaTeal}\\rule{0.45\\textwidth}{0.8pt}\\par}',
+    '  \\vspace{1.2cm}',
+    `  {\\normalsize ${words.length} Lexical Entries · ${roots.length} Verbal Roots · ${exampleCount} Example Sentences\\par}`,
+    '  \\vspace{0.3cm}',
+    '  {\\small\\color{mutedInk} ISO 639-3: \\texttt{trg} · Glottolog: \\texttt{lish1246} · BCP 47: \\texttt{trg-Latn-x-naghada}\\par}',
+    '  \\vfill',
+    `  {\\small\\color{mutedInk} Compiled ${today} · Naghada Lishán Didán Studio\\par}`,
+    '\\end{titlepage}',
+    '',
+    '\\chapter*{Orthography \\& Conventions}',
+    '\\markboth{Orthography \\& Conventions}{Orthography \\& Conventions}',
+    '\\addcontentsline{toc}{chapter}{Orthography \\& Conventions}',
+    'This dictionary documents the Jewish Neo-Aramaic dialect of \\textbf{Naghada} (Naqadeh / Solduz, West Azerbaijan). Entries are ordered by the Naghada alphabet, followed by verbal roots, an English reverse index, and a Hebrew reverse index. All cross-references (\\textit{See also} and $\\surd$ roots) are clickable hyperlinks in PDF viewers.',
+    '\\vspace{6pt}',
+    '\\begin{center}',
+    '\\begin{tabular}{llp{7.5cm}}',
+    '\\toprule',
+    '\\textbf{Symbol} & \\textbf{IPA} & \\textbf{Phonetic Value in Naghada} \\\\',
+    '\\midrule',
+    '\\texttt{\\textsuperscript{+}} & $[\\text{C}^{\\gamma}]$ & Suprasegmental flatting / pharyngealization across the word \\\\',
+    '\\texttt{ə} & $[\\text{ə} \\sim \\text{ɨ}]$ & Central reduced vowel (schwa) \\\\',
+    '\\texttt{ā, ē, ī, ō, ū} & $[\\text{aː, eː, iː, oː, uː}]$ & Long vowels \\\\',
+    '\\texttt{č / j} & $[\\text{tʃ}] / [\\text{dʒ}]$ & Voiceless / voiced postalveolar affricates \\\\',
+    '\\texttt{š / ž} & $[\\text{ʃ}] / [\\text{ʒ}]$ & Voiceless / voiced postalveolar fricatives \\\\',
+    '\\texttt{ṣ / ṭ} & $[\\text{sˤ}] / [\\text{tˤ}]$ & Emphatic (pharyngealized) consonants \\\\',
+    '\\texttt{ġ / x} & $[\\text{ɣ}] / [\\text{x}]$ & Voiced / voiceless velar-uvular fricatives \\\\',
+    '\\texttt{∅} & $\\emptyset$ & Weak / zero radical in verbal roots \\\\',
+    '\\bottomrule',
+    '\\end{tabular}',
+    '\\end{center}',
+    '\\tableofcontents',
+    '',
+    '% ---- Part I: General Glossary ----',
+    '\\chapter*{Part I: General Glossary}',
+    '\\markboth{Part I: General Glossary}{Part I: General Glossary}',
+    '\\addcontentsline{toc}{chapter}{Part I: General Glossary}',
+    '\\begin{multicols}{2}',
   ];
 
+  // Reverse index accumulators
+  const enIndex = new Map<string, Array<{ id: string; label: string; pos?: string }>>();
+  const heIndex = new Map<string, Array<{ id: string; label: string; pos?: string }>>();
+
+  const addEnIndex = (rawGloss: string | undefined, id: string, label: string, pos?: string) => {
+    if (!rawGloss) return;
+    for (const part of rawGloss.split(/[;,/]+/)) {
+      const cleaned = part.replace(/\([^)]*\)/g, '').trim();
+      if (!cleaned || cleaned.length < 2) continue;
+      const key = cleaned.toLowerCase();
+      const arr = enIndex.get(key) || [];
+      if (!arr.some((x) => x.id === id)) arr.push({ id, label, pos });
+      enIndex.set(key, arr);
+    }
+  };
+
+  const addHeIndex = (rawGloss: string | undefined, id: string, label: string, pos?: string) => {
+    if (!rawGloss) return;
+    for (const part of rawGloss.split(/[;,/]+/)) {
+      const cleaned = part.replace(/\([^)]*\)/g, '').trim();
+      if (!cleaned || !/[\u0590-\u05FF]/.test(cleaned)) continue;
+      const arr = heIndex.get(cleaned) || [];
+      if (!arr.some((x) => x.id === id)) arr.push({ id, label, pos });
+      heIndex.set(cleaned, arr);
+    }
+  };
+
+  let curWordLetter = '';
   for (const w of words) {
+    const bucket = naghadaLetterBucket(w.word);
+    if (bucket !== curWordLetter) {
+      curWordLetter = bucket;
+      lines.push(`\\letterbanner{${escTex(bucket)}}`);
+    }
     const em = metaById.get(w.id);
     const ipa = em?.ipaOverride || computeNaghadaIpa(w.word, false);
-    const resolvedRoot = resolveReadableRootRef(w.root, readable).trim();
-    const meta = [w.pos, w.gender, w.number, resolvedRoot ? `root ${resolvedRoot}` : '', w.from]
-      .filter(Boolean)
-      .join(', ');
-    const glosses = (w.meanings || [])
-      .map((m, i) => {
-        const prefix = (w.meanings || []).length > 1 ? `${i + 1}. ` : '';
-        const en = escTex(m.meaning_en);
-        const he = m.meaning_he ? ` \\texthebrew{${m.meaning_he}}` : '';
-        return `${prefix}${en}${he}`;
-      })
-      .join('; ');
+    const linkedRoot = resolveClickableRootTex(w.root, readable, validIds);
+    const metaBits = [w.pos, w.gender, w.number, w.pattern ? `pat. ${w.pattern}` : '', w.from].filter(Boolean);
+    const metaStr = metaBits.length ? ` (\\textit{${escTex(metaBits.join(', '))}})` : '';
+    const rootStr = linkedRoot ? ` [$\\surd$ ${linkedRoot}]` : '';
+
     const forms: string[] = [];
     if (w.forms) {
       for (const [k, v] of Object.entries(w.forms)) {
         if (!v) continue;
         const txt = Array.isArray(v) ? v.join(', ') : v;
-        forms.push(`\\textit{${escTex(k)}:} ${escTex(txt)}`);
+        if (!txt.trim()) continue;
+        forms.push(`\\textit{${escTex(k.replace(/_/g, ' '))}:} ${escTex(txt)}`);
       }
     }
-    const cfs = resolveReadableCfList(w.cf, readable);
-    const cfStr = cfs.length ? ` \\textit{See also:} ${cfs.map((c) => `\\textbf{${escTex(c)}}`).join(', ')}.` : '';
+    const formsStr = forms.length ? ` [${forms.join('; ')}]` : '';
+
+    const glosses = (w.meanings || [])
+      .map((m, i) => {
+        addEnIndex(m.meaning_en, w.id, w.word, m.pos || w.pos);
+        addHeIndex(m.meaning_he, w.id, w.word, m.pos || w.pos);
+        const prefix = (w.meanings || []).length > 1 ? `\\textbf{${i + 1}.} ` : '';
+        const usageArr = Array.isArray(m.usage) ? m.usage : m.usage ? [m.usage] : [];
+        const usageTag = usageArr.length ? `{\\scriptsize\\textit{(${escTex(usageArr.join(', '))})}} ` : '';
+        const en = escTex(m.meaning_en);
+        const he = m.meaning_he ? ` \\texthebrew{${m.meaning_he}}` : '';
+        return `${prefix}${usageTag}${en}${he}`;
+      })
+      .join('; ');
+
+    const cfs = resolveClickableCfTex(w.cf, readable, validIds);
+    const cfStr = cfs.length ? ` {\\small\\textit{See also:} ${cfs.join(', ')}.}` : '';
+
     lines.push(
-      `\\textbf{${escTex(w.word)}}${ipa ? ` {\\footnotesize ${escTex(ipa)}}` : ''}${meta ? ` (\\textit{${escTex(meta)}})` : ''}${forms.length ? ` [${forms.join('; ')}]` : ''} — ${glosses}.${cfStr}`,
+      `\\dictentry{\\hypertarget{${texAnchor(w.id)}}{\\textbf{\\color{naghadaTeal}${escTex(w.word)}}}${ipa ? ` {\\footnotesize\\color{mutedInk}/${escTex(ipa)}/}` : ''}${metaStr}${rootStr}${formsStr} — ${glosses}.${cfStr}}`,
     );
+
+    lines.push(...formatExamplesTex(w.examples));
+    lines.push(...formatIdiomsAndPhrasesTex(w.idioms, w.phrases));
+
+    const noteParts: string[] = [];
+    const wordUsage = Array.isArray(w.usage) ? w.usage : w.usage ? [w.usage] : [];
+    if (wordUsage.length) noteParts.push(`Usage: ${wordUsage.join(', ')}`);
+    if (em?.comparativeUrmia) noteParts.push(`cf. Urmia: ${em.comparativeUrmia}`);
+    if (em?.academicNote) noteParts.push(em.academicNote);
+    if (noteParts.length) {
+      lines.push(`\\noteline{${escTex(noteParts.join(' · '))}}`);
+    }
   }
 
-  lines.push('', '\\clearpage', '\\section*{Naghada Lishán Didán — Verbal Roots}');
+  lines.push(
+    '\\end{multicols}',
+    '',
+    '% ---- Part II: Verbal Roots ----',
+    '\\clearpage',
+    '\\chapter*{Part II: Verbal Roots}',
+    '\\markboth{Part II: Verbal Roots}{Part II: Verbal Roots}',
+    '\\addcontentsline{toc}{chapter}{Part II: Verbal Roots}',
+    '\\begin{multicols}{2}',
+  );
+
+  let curRootLetter = '';
   for (const r of roots) {
-    const cfs = resolveReadableCfList(r.cf, readable);
-    const cfStr = cfs.length ? ` \\textit{cf.} ${cfs.map((c) => `\\textbf{${escTex(c)}}`).join(', ')}` : '';
-    lines.push(`\\textbf{${escTex(r.root)}}${r.from ? ` (\\textit{${escTex(r.from)}})` : ''}${cfStr}`);
+    const bucket = naghadaLetterBucket(r.root);
+    if (bucket !== curRootLetter) {
+      curRootLetter = bucket;
+      lines.push(`\\letterbanner{${escTex(bucket)}}`);
+    }
+    const em = metaById.get(r.id);
+    const ipa = em?.ipaOverride || computeNaghadaIpa(r.root, true);
+    const cfs = resolveClickableCfTex(r.cf, readable, validIds);
+    const cfStr = cfs.length ? ` {\\small\\textit{See also:} ${cfs.join(', ')}.}` : '';
+    lines.push(
+      `\\dictentry{\\hypertarget{${texAnchor(r.id)}}{\\textbf{\\color{naghadaTeal}${escTex(r.root)}}}${ipa ? ` {\\footnotesize\\color{mutedInk}/${escTex(ipa)}/}` : ''}${r.from ? ` (\\textit{${escTex(r.from)}})` : ''}${cfStr}}`,
+    );
+
     for (const st of r.stems || []) {
       const bases = Object.entries(st.bases || {})
         .filter(([, v]) => Boolean(v))
-        .map(([k, v]) => `${k}: ${escTex(v)}`)
+        .map(([k, v]) => `\\textit{${escTex(k)}:} ${escTex(v)}`)
         .join(', ');
+      const stemTraits = [st.class ? `class ${st.class}` : '', st.transitivity, st.telicity].filter(Boolean).join(', ');
       const meanings = (st.meanings || [])
-        .map((m) => `${escTex(m.meaning_en)}${m.meaning_he ? ` \\texthebrew{${m.meaning_he}}` : ''}`)
+        .map((m, idx) => {
+          addEnIndex(m.meaning_en, r.id, `${r.root} (${st.stem})`, 'v.');
+          addHeIndex(m.meaning_he, r.id, `${r.root} (${st.stem})`, 'v.');
+          const num = (st.meanings || []).length > 1 ? `\\textbf{${idx + 1}.} ` : '';
+          const tr = [m.transitivity, m.telicity].filter(Boolean).join(', ');
+          const trTag = tr ? `{\\scriptsize\\textit{(${escTex(tr)})}} ` : '';
+          return `${num}${trTag}${escTex(m.meaning_en)}${m.meaning_he ? ` \\texthebrew{${m.meaning_he}}` : ''}`;
+        })
         .join('; ');
-      lines.push(`\\quad \\textbf{${escTex(st.stem)}}${bases ? ` (${bases})` : ''} — ${meanings}.`);
+
+      lines.push(
+        `\\par\\noindent\\hspace*{0.9em}\\textbf{Stem ${escTex(st.stem)}}${stemTraits ? ` {\\footnotesize\\textit{(${escTex(stemTraits)})}}` : ''}${bases ? ` [${bases}]` : ''} — ${meanings}.\\par`,
+      );
+      lines.push(...formatExamplesTex(st.examples));
+      lines.push(...formatIdiomsAndPhrasesTex(st.idioms, st.phrases));
+    }
+
+    if (em?.academicNote || em?.comparativeUrmia) {
+      const n = [em.comparativeUrmia ? `cf. Urmia: ${em.comparativeUrmia}` : '', em.academicNote].filter(Boolean).join(' · ');
+      lines.push(`\\noteline{${escTex(n)}}`);
     }
   }
 
-  lines.push('\\end{document}', '');
+  lines.push(
+    '\\end{multicols}',
+    '',
+    '% ---- Part III: English -> Lishan Didan Reverse Index ----',
+    '\\clearpage',
+    '\\chapter*{Part III: English — Lishán Didán Index}',
+    '\\markboth{English — Lishán Didán Index}{English — Lishán Didán Index}',
+    '\\addcontentsline{toc}{chapter}{Part III: English — Lishán Didán Index}',
+    '\\begin{multicols}{3}',
+    '\\small',
+  );
+
+  const sortedEnKeys = [...enIndex.keys()].sort((a, b) => a.localeCompare(b, 'en'));
+  let curEnLetter = '';
+  for (const key of sortedEnKeys) {
+    const ch = (key[0] || '#').toUpperCase();
+    const bucket = /[A-Z]/.test(ch) ? ch : '#';
+    if (bucket !== curEnLetter) {
+      curEnLetter = bucket;
+      lines.push(`\\letterbanner{${bucket}}`);
+    }
+    const refs = (enIndex.get(key) || [])
+      .map((r) => texLink(r.id, `\\textbf{${escTex(r.label)}}`))
+      .join(', ');
+    lines.push(`\\dictentry{${escTex(key)} — ${refs}}`);
+  }
+
+  lines.push(
+    '\\end{multicols}',
+    '',
+    '% ---- Part IV: Hebrew -> Lishan Didan Reverse Index ----',
+    '\\clearpage',
+    '\\chapter*{Part IV: Hebrew — Lishán Didán Index}',
+    '\\markboth{Hebrew — Lishán Didán Index}{Hebrew — Lishán Didán Index}',
+    '\\addcontentsline{toc}{chapter}{Part IV: Hebrew — Lishán Didán Index}',
+    '\\begin{hebrew}',
+    '\\begin{multicols}{3}',
+    '\\small',
+  );
+
+  const sortedHeKeys = [...heIndex.keys()].sort((a, b) => a.localeCompare(b, 'he'));
+  let curHeLetter = '';
+  for (const key of sortedHeKeys) {
+    const ch = Array.from(key.replace(/^[^\u05D0-\u05EA]+/, ''))[0] || '#';
+    if (ch !== curHeLetter) {
+      curHeLetter = ch;
+      lines.push(`\\letterbanner{\\texthebrew{${ch}}}`);
+    }
+    const refs = (heIndex.get(key) || [])
+      .map((r) => `\\textenglish{${texLink(r.id, `\\textbf{${escTex(r.label)}}`)}}`)
+      .join(', ');
+    lines.push(`\\dictentry{${key} — ${refs}}`);
+  }
+
+  lines.push('\\end{multicols}', '\\end{hebrew}', '', '\\end{document}', '');
   return lines.join('\n');
 }
 

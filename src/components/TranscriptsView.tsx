@@ -29,6 +29,7 @@ import type {
   WordTiming,
 } from '../../shared/types';
 import { api, resolvePlayableAudio } from '../lib/api';
+import { localStore } from '../lib/localStore';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
 
@@ -37,8 +38,7 @@ interface TranscriptsViewProps {
   speakers: SpeakerProfile[];
   igtList: IgtGloss[];
   resolver: EntityIndex;
-  localAudioMap: Map<string, string>;
-  onAttachLocalFiles: (files: FileList) => void;
+  aiEnabled: boolean;
   focusTarget: { recordingId: string; segmentId?: string; startSec?: number } | null;
   jobs: BatchJobStatus[];
   onTranscriptSaved: (rec: TranscriptRecording) => void;
@@ -106,8 +106,7 @@ export function TranscriptsView({
   speakers,
   igtList,
   resolver,
-  localAudioMap,
-  onAttachLocalFiles,
+  aiEnabled,
   focusTarget,
   jobs,
   onTranscriptSaved,
@@ -122,6 +121,11 @@ export function TranscriptsView({
   const [editingSegId, setEditingSegId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<TranscriptSegment | null>(null);
   const [clipUndoStack, setClipUndoStack] = useState<TranscriptRecording[]>([]);
+  const [clipQuery, setClipQuery] = useState('');
+  const [clipFilter, setClipFilter] = useState<'all' | 'ready' | 'missing' | 'whatsapp'>('all');
+  const [audioKeys, setAudioKeys] = useState<Set<string>>(() => new Set());
+  const [audioImportProg, setAudioImportProg] = useState<string>('');
+  const [audioRevision, setAudioRevision] = useState(0);
 
   // Audio deck state
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -207,33 +211,64 @@ export function TranscriptsView({
     }
   }, [focusTarget]);
 
-  // Resolve playable audio src (matched session-local file OR IndexedDB blob OR private Google Drive audio/)
-  const sessionAudioSrc = useMemo(() => {
-    if (!selectedRec) return '';
-    const candidates = [
-      selectedRec.id,
-      selectedRec.local_filename,
-      selectedRec.audio_url ? decodeURIComponent(selectedRec.audio_url.split('/').pop() || '') : '',
-    ].filter(Boolean) as string[];
-    for (const c of candidates) {
-      const key = c.toLowerCase();
-      if (localAudioMap.has(key)) return localAudioMap.get(key)!;
-      for (const [k, url] of localAudioMap.entries()) {
-        if (k.includes(key) || key.includes(k.replace(/\.[^.]+$/, ''))) return url;
-      }
-    }
-    return '';
-  }, [selectedRec, localAudioMap]);
+  // Track which recordings have local IndexedDB or Drive audio available
+  useEffect(() => {
+    void api.getAudioFilenameSet().then(setAudioKeys).catch(() => {});
+  }, [transcripts.length, audioRevision]);
 
+  const filteredTranscripts = useMemo(() => {
+    const q = clipQuery.trim().toLowerCase();
+    return transcripts.filter((rec) => {
+      const ready = localStore.hasAudioInSet(rec, audioKeys);
+      if (clipFilter === 'ready' && !ready) return false;
+      if (clipFilter === 'missing' && ready) return false;
+      if (clipFilter === 'whatsapp' && rec.source !== 'whatsapp' && !/^(?:wa_|ptt-|aud-)/i.test(rec.id)) return false;
+      if (!q) return true;
+      return (
+        rec.title.toLowerCase().includes(q) ||
+        (rec.speaker || '').toLowerCase().includes(q) ||
+        (rec.local_filename || '').toLowerCase().includes(q) ||
+        rec.id.toLowerCase().includes(q)
+      );
+    });
+  }, [transcripts, clipQuery, clipFilter, audioKeys]);
+
+  const handleImportAudioBatch = async (fileList: FileList) => {
+    const files = Array.from(fileList);
+    if (!files.length) return;
+    setAudioImportProg(`0/${files.length}`);
+    try {
+      const res = await api.importAudioFiles(files, {
+        createUnmatched: true,
+        onProgress: (done, total) => setAudioImportProg(`${done}/${total}`),
+      });
+      setAudioRevision((n) => n + 1);
+      onRefreshBootstrap();
+      onNotify(`Saved ${res.total} audio file(s) (${res.matched} matched, ${res.created} new)`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Audio import failed', 'error');
+    } finally {
+      setAudioImportProg('');
+    }
+  };
+
+  const handleLinkSingleAudio = async (recordingId: string, file: File) => {
+    try {
+      const res = await api.linkAudioFileToRecording(recordingId, file);
+      onTranscriptSaved(res.transcript);
+      setAudioRevision((n) => n + 1);
+      onNotify(`Linked ${res.filename}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to link audio', 'error');
+    }
+  };
+
+  // Resolve playable audio src directly from persistent IndexedDB or private Google Drive audio/
   const [resolvedAudioSrc, setResolvedAudioSrc] = useState('');
   useEffect(() => {
     let cancelled = false;
     if (!selectedRec) {
       setResolvedAudioSrc('');
-      return;
-    }
-    if (sessionAudioSrc) {
-      setResolvedAudioSrc(sessionAudioSrc);
       return;
     }
     void resolvePlayableAudio({
@@ -250,7 +285,7 @@ export function TranscriptsView({
     return () => {
       cancelled = true;
     };
-  }, [selectedRec, sessionAudioSrc]);
+  }, [selectedRec, audioRevision]);
 
   useEffect(() => {
     const a = audioRef.current;
@@ -461,29 +496,55 @@ export function TranscriptsView({
     }
   };
 
-  const handleUploadAndTranscribe = async (file: File) => {
+  const handleTranscribeCurrentClip = async (fileOverride?: File) => {
     if (!selectedRec) return;
     setAiAudioBusy(true);
     try {
-      const uploaded = await api.uploadAudio(file, file.name);
-      const refText = selectedRec.segments.map((s) => s.ld).filter(Boolean).join(' ').trim();
+      let audioBlob: Blob;
+      let filename: string;
+      let nextRec: TranscriptRecording = structuredClone(selectedRec);
+
+      if (fileOverride) {
+        const linked = await api.linkAudioFileToRecording(selectedRec.id, fileOverride);
+        nextRec = structuredClone(linked.transcript);
+        audioBlob = fileOverride;
+        filename = linked.filename;
+        setAudioRevision((n) => n + 1);
+      } else {
+        const stored = await api.getAudioBlobByRef({
+          audioUrl: selectedRec.audio_url,
+          filename: selectedRec.local_filename,
+          driveFileId: selectedRec.driveFileId,
+        });
+        if (!stored) {
+          throw new Error('Link an audio file first.');
+        }
+        audioBlob = stored.blob;
+        filename = stored.filename;
+      }
+
+      const refText = [
+        nextRec.segments.map((s) => s.ld).filter(Boolean).join(' ').trim(),
+        nextRec.notes || '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+
       const res = await api.aiTranscribe({
-        file,
-        filename: file.name,
+        file: audioBlob,
+        filename,
         referenceText: refText || undefined,
         provider: aiAudioProvider,
       });
 
-      const nextRec: TranscriptRecording = structuredClone(selectedRec);
-      nextRec.audio_url = uploaded.audioUrl;
-      nextRec.local_filename = uploaded.filename;
       if (nextRec.segments.length === 0) {
         nextRec.segments = [
           {
             id: `${nextRec.id}_00`,
             start: 0,
             end: res.words.length ? res.words[res.words.length - 1].end : 30,
-            sender: nextRec.speaker || 'Grandma',
+            sender: nextRec.speaker || 'Speaker',
             language: 'Naghada LD',
             ld: res.ld,
             en: res.en,
@@ -491,18 +552,15 @@ export function TranscriptsView({
             words: res.words,
           },
         ];
-      } else {
-        // Attach aligned words to first segment if single-segment or preserve existing segments
-        if (nextRec.segments.length === 1) {
-          nextRec.segments[0].ld = res.ld || nextRec.segments[0].ld;
-          if (res.en && !nextRec.segments[0].en) nextRec.segments[0].en = res.en;
-          if (res.he && !nextRec.segments[0].he) nextRec.segments[0].he = res.he;
-          if (res.words.length) nextRec.segments[0].words = res.words;
-        }
+      } else if (nextRec.segments.length === 1) {
+        nextRec.segments[0].ld = res.ld || nextRec.segments[0].ld;
+        if (res.en && !nextRec.segments[0].en) nextRec.segments[0].en = res.en;
+        if (res.he && !nextRec.segments[0].he) nextRec.segments[0].he = res.he;
+        if (res.words.length) nextRec.segments[0].words = res.words;
       }
       const { transcript } = await api.saveTranscript(nextRec);
       onTranscriptSaved(transcript);
-      onNotify(`Transcribed & aligned via ${res.provider}/${res.model} (${res.words.length} timed words)`);
+      onNotify(`Transcribed via ${res.provider}/${res.model} (${res.words.length} timed words)`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'AI transcription failed', 'error');
     } finally {
@@ -620,31 +678,82 @@ export function TranscriptsView({
       <aside
         className={`${
           mobileListOpen ? 'flex' : 'hidden md:flex'
-        } w-full md:w-[290px] shrink-0 flex-col border-r border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A]`}
+        } w-full md:w-[300px] shrink-0 flex-col border-r border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A]`}
       >
-        <div className="px-3 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-[#171614] dark:text-white">
-            Recordings <span className="font-mono font-normal opacity-70">{transcripts.length}</span>
-          </span>
-          <label className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap">
-            <FolderOpen className="w-3 h-3" />
-            Attach Audio
-            <input
-              type="file"
-              accept="audio/*"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files?.length) onAttachLocalFiles(e.target.files);
-              }}
-            />
-          </label>
+        <div className="px-2.5 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] space-y-1.5">
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-xs font-semibold text-[#171614] dark:text-white">
+              Audio <span className="font-mono font-normal opacity-70">{transcripts.length}</span>
+            </span>
+            <div className="flex items-center gap-1">
+              <label className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap">
+                <Upload className="w-3 h-3" />
+                Files
+                <input
+                  type="file"
+                  accept="audio/*,.opus,.ogg,.mp3,.m4a,.wav,.webm,.wma"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) void handleImportAudioBatch(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              <label className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap">
+                <FolderOpen className="w-3 h-3" />
+                {audioImportProg || 'Folder'}
+                <input
+                  type="file"
+                  multiple
+                  {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) void handleImportAudioBatch(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
+          </div>
+
+          <input
+            value={clipQuery}
+            onChange={(e) => setClipQuery(e.target.value)}
+            placeholder="Filter clips, speaker, file…"
+            className="w-full h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+          />
+
+          <div className="grid grid-cols-4 gap-1 text-[10.5px]">
+            {(
+              [
+                ['all', 'All'],
+                ['ready', 'Ready'],
+                ['missing', 'Missing'],
+                ['whatsapp', 'WA'],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setClipFilter(k)}
+                className={`h-6 rounded border cursor-pointer ${
+                  clipFilter === k
+                    ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white font-medium'
+                    : 'border-[#D8D4C8] dark:border-[#2C323B] text-[#57544C] dark:text-[#9CA3AF]'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#1F242B]">
-          {transcripts.map((rec) => {
+          {filteredTranscripts.map((rec) => {
             const active = selectedRec?.id === rec.id;
             const segCount = rec.segments?.length || 0;
+            const hasAudio = localStore.hasAudioInSet(rec, audioKeys);
             const hasUncertain = (rec.segments || []).some((s) => s.ld?.includes('[?]'));
             return (
               <button
@@ -656,19 +765,27 @@ export function TranscriptsView({
                   setLoopSeg(null);
                   setTimingSegId(null);
                 }}
-                className={`w-full text-left px-3 py-2 transition-colors cursor-pointer ${
+                className={`w-full text-left px-2.5 py-1.5 transition-colors cursor-pointer ${
                   active ? 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12' : 'hover:bg-[#EFECE3]/60 dark:hover:bg-[#1C2026]'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-xs text-[#171614] dark:text-white truncate">{rec.title}</span>
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        hasAudio ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-amber-500'
+                      }`}
+                      title={hasAudio ? 'Audio ready' : 'Missing audio file'}
+                    />
+                    <span className="font-medium text-xs text-[#171614] dark:text-white truncate">{rec.title}</span>
+                  </div>
                   <span className="font-mono text-[10px] text-[#6C6960] dark:text-[#8E959E] shrink-0">
-                    {segCount === 0 ? 'untranscribed' : `${segCount} seg`}
+                    {segCount === 0 ? '—' : `${segCount}`}
                   </span>
                 </div>
-                <div className="text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate mt-0.5 flex items-center gap-1.5">
-                  <span>{rec.speaker || rec.source || rec.id}</span>
-                  {hasUncertain && <span className="font-mono text-[#B45309] dark:text-[#FBBF24]">· [?]</span>}
+                <div className="pl-3.5 text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate flex items-center gap-1.5">
+                  <span className="truncate">{rec.speaker || rec.local_filename || rec.id}</span>
+                  {hasUncertain && <span className="font-mono text-[#B45309] dark:text-[#FBBF24]">[?]</span>}
                 </div>
               </button>
             );
@@ -680,7 +797,7 @@ export function TranscriptsView({
       <section className="flex-1 min-w-0 flex flex-col bg-white dark:bg-[#111315] overflow-hidden">
         {/* Compact Audio Deck + Clip Actions */}
         {selectedRec && (
-          <div className="px-3 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] space-y-2 shrink-0">
+          <div className="px-3 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] space-y-1.5 shrink-0">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <button
@@ -693,7 +810,8 @@ export function TranscriptsView({
                 <div className="min-w-0">
                   <h2 className="text-sm font-semibold text-[#171614] dark:text-white truncate">{selectedRec.title}</h2>
                   <p className="text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate">
-                    {selectedRec.speaker || 'Naghada speaker'} · <span className="font-mono">{selectedRec.id}</span>
+                    {selectedRec.speaker || 'Speaker'} ·{' '}
+                    <span className="font-mono">{selectedRec.local_filename || selectedRec.id}</span>
                   </p>
                 </div>
               </div>
@@ -709,56 +827,100 @@ export function TranscriptsView({
                   </button>
                 )}
 
+                <label
+                  className={`h-7 px-2 rounded border text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                    resolvedAudioSrc
+                      ? 'border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228]'
+                      : 'border-amber-500 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                  }`}
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  {resolvedAudioSrc ? 'Replace File' : 'Link Audio File'}
+                  <input
+                    type="file"
+                    accept="audio/*,.opus,.ogg,.mp3,.m4a,.wav,.webm,.wma"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleLinkSingleAudio(selectedRec.id, f);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+
                 <button
                   type="button"
                   onClick={handleOpenAutoAttest}
-                  className="h-7 px-2.5 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  className="h-7 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
                 >
-                  <Wand2 className="w-3.5 h-3.5" /> Auto-Attest Forms
+                  <Wand2 className="w-3.5 h-3.5" /> Auto-Attest
                 </button>
 
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await api.startTranslateJob(selectedRec.id);
-                      onRefreshBootstrap();
-                      onNotify('Started background segment translation job');
-                    } catch (err) {
-                      onNotify(err instanceof Error ? err.message : 'Batch translate failed', 'error');
-                    }
-                  }}
-                  className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                >
-                  <Languages className="w-3.5 h-3.5" /> Batch Translate
-                </button>
-
-                <div className="inline-flex items-center rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden bg-white dark:bg-[#1E2228]">
-                  <select
-                    value={aiAudioProvider}
-                    onChange={(e) => setAiAudioProvider(e.target.value as 'gemini' | 'groq')}
-                    className="h-7 px-1.5 text-[11px] bg-transparent border-r border-[#D8D4C8] dark:border-[#2C323B]"
-                  >
-                    <option value="gemini">Gemini</option>
-                    <option value="groq">Groq Whisper</option>
-                  </select>
-                  <label className="h-7 px-2.5 text-xs font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-[#EFECE3]/60 dark:hover:bg-[#262B33] whitespace-nowrap">
-                    <Upload className="w-3.5 h-3.5" />
-                    {aiAudioBusy ? 'Processing…' : 'AI Transcribe / Align'}
-                    <input
-                      type="file"
-                      accept="audio/*"
-                      disabled={aiAudioBusy}
-                      className="hidden"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) void handleUploadAndTranscribe(f);
+                {aiEnabled && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await api.startTranslateJob(selectedRec.id);
+                          onRefreshBootstrap();
+                          onNotify('Started segment translation');
+                        } catch (err) {
+                          onNotify(err instanceof Error ? err.message : 'Batch translate failed', 'error');
+                        }
                       }}
-                    />
-                  </label>
-                </div>
+                      className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                    >
+                      <Languages className="w-3.5 h-3.5" /> Translate
+                    </button>
+
+                    <div className="inline-flex items-center rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden bg-white dark:bg-[#1E2228]">
+                      <select
+                        value={aiAudioProvider}
+                        onChange={(e) => setAiAudioProvider(e.target.value as 'gemini' | 'groq')}
+                        className="h-7 px-1.5 text-[11px] bg-transparent border-r border-[#D8D4C8] dark:border-[#2C323B]"
+                      >
+                        <option value="gemini">Gemini</option>
+                        <option value="groq">Groq</option>
+                      </select>
+                      {resolvedAudioSrc ? (
+                        <button
+                          type="button"
+                          disabled={aiAudioBusy}
+                          onClick={() => void handleTranscribeCurrentClip()}
+                          className="h-7 px-2.5 text-xs font-medium bg-[#0F5C6E] text-white inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          {aiAudioBusy ? 'Transcribing…' : 'AI Transcribe'}
+                        </button>
+                      ) : (
+                        <label className="h-7 px-2.5 text-xs font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-[#EFECE3]/60 dark:hover:bg-[#262B33] whitespace-nowrap">
+                          <Upload className="w-3.5 h-3.5" />
+                          {aiAudioBusy ? 'Processing…' : 'Upload & Transcribe'}
+                          <input
+                            type="file"
+                            accept="audio/*,.opus,.ogg,.mp3,.m4a,.wav,.webm"
+                            disabled={aiAudioBusy}
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              if (f) void handleTranscribeCurrentClip(f);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             </div>
+
+            {selectedRec.notes && (
+              <div className="px-2 py-1 rounded bg-white dark:bg-[#111315] border border-[#ECEAE2] dark:border-[#232830] text-[11px] text-[#57544C] dark:text-[#9CA3AF] truncate">
+                {selectedRec.notes.replace(/\n/g, ' · ')}
+              </div>
+            )}
 
             {/* Active Batch Job Progress Strip */}
             {activeTranslateJobs.map((job) => (
@@ -854,8 +1016,13 @@ export function TranscriptsView({
                 </button>
               )}
               {!resolvedAudioSrc && (
-                <span className="text-[11px] text-[#8A867C] hidden sm:inline">
-                  No local audio attached — click Attach Audio or AI Transcribe
+                <span className="text-[11px] text-amber-700 dark:text-amber-400 hidden sm:inline">
+                  Missing audio — use Folder or Link Audio File
+                </span>
+              )}
+              {resolvedAudioSrc && /\.wma$/i.test(selectedRec.local_filename || '') && (
+                <span className="text-[11px] text-amber-700 dark:text-amber-400 hidden sm:inline">
+                  .wma needs mp3/opus conversion for browser audio
                 </span>
               )}
             </div>
@@ -1151,14 +1318,16 @@ export function TranscriptsView({
                               Leipzig 4-Tier Interlinear Gloss (IGT)
                             </span>
                             <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                disabled={igtBusy}
-                                onClick={() => void handleAiGlossIgt(seg)}
-                                className="h-6 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                              >
-                                <Sparkles className="w-3 h-3" /> {igtBusy ? 'Drafting…' : 'AI Auto-Gloss'}
-                              </button>
+                              {aiEnabled && (
+                                <button
+                                  type="button"
+                                  disabled={igtBusy}
+                                  onClick={() => void handleAiGlossIgt(seg)}
+                                  className="h-6 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                  <Sparkles className="w-3 h-3" /> {igtBusy ? 'Drafting…' : 'AI Auto-Gloss'}
+                                </button>
+                              )}
                               <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
                                 <input
                                   type="checkbox"
@@ -1275,14 +1444,16 @@ export function TranscriptsView({
                 >
                   <Play className="w-3 h-3 fill-current" /> Play Cut
                 </button>
-                <button
-                  type="button"
-                  onClick={handleAiGlossInspected}
-                  disabled={inspected.loading}
-                  className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                >
-                  <Sparkles className="w-3 h-3" /> {inspected.loading ? 'Glossing…' : 'AI Gloss'}
-                </button>
+                {aiEnabled && (
+                  <button
+                    type="button"
+                    onClick={handleAiGlossInspected}
+                    disabled={inspected.loading}
+                    className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3 h-3" /> {inspected.loading ? 'Glossing…' : 'AI Gloss'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleStageInspected}

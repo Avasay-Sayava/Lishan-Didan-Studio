@@ -9,6 +9,7 @@ interface AskGrandmaViewProps {
   speakers: SpeakerProfile[];
   coverage: CoverageReport | null;
   resolver: EntityIndex;
+  aiEnabled?: boolean;
   onAttestationSaved: (att: Attestation) => void;
   onJumpToTranscript: (recordingId: string, segmentId?: string, startSec?: number) => void;
   onOpenEntry: (type: 'word' | 'root', id: string) => void;
@@ -20,6 +21,7 @@ export function AskGrandmaView({
   speakers,
   coverage,
   resolver,
+  aiEnabled = true,
   onAttestationSaved,
   onJumpToTranscript,
   onOpenEntry,
@@ -124,17 +126,19 @@ export function AskGrandmaView({
           let ldText = quickWordById[item.id] || item.targetSlot?.surface || '';
           let enText = '';
           let heText = '';
-          try {
-            const tr = await api.aiTranscribe({
-              file: blob,
-              filename: `${safeSlug}.webm`,
-              provider: 'gemini',
-            });
-            if (tr.ld) ldText = tr.ld;
-            if (tr.en) enText = tr.en;
-            if (tr.he) heText = tr.he;
-          } catch {
-            // Keep raw recording even if AI transcription is unavailable
+          if (aiEnabled) {
+            try {
+              const tr = await api.aiTranscribe({
+                file: blob,
+                filename: `${safeSlug}.webm`,
+                provider: 'gemini',
+              });
+              if (tr.ld) ldText = tr.ld;
+              if (tr.en) enText = tr.en;
+              if (tr.he) heText = tr.he;
+            } catch {
+              // Keep raw recording even if AI transcription is unavailable
+            }
           }
 
           await api.createTranscript({

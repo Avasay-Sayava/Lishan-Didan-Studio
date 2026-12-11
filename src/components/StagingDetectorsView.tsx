@@ -1,8 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  AudioLines,
   Check,
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
   GitMerge,
   Link2,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -16,9 +21,11 @@ import type {
   DetectorReport,
   RootEntry,
   StagingCandidate,
+  TranscriptRecording,
   WordEntry,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { isAudioFilename } from '../lib/localStore';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
 
@@ -26,35 +33,81 @@ interface StagingDetectorsViewProps {
   words: WordEntry[];
   roots: RootEntry[];
   staging: StagingCandidate[];
+  transcripts: TranscriptRecording[];
   resolver: EntityIndex;
   jobs: BatchJobStatus[];
+  aiEnabled: boolean;
   onOpenEntry: (type: 'word' | 'root', id: string) => void;
+  onOpenRecording: (recordingId: string) => void;
   onRefreshBootstrap: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
+
+const POS_OPTIONS = [
+  '',
+  'noun',
+  'verb',
+  'adjective',
+  'adverb',
+  'preposition',
+  'pronoun',
+  'particle',
+  'conjunction',
+  'numeral',
+  'interjection',
+  'expression',
+];
 
 export function StagingDetectorsView({
   words,
   roots,
   staging,
+  transcripts,
   resolver,
   jobs,
+  aiEnabled,
   onOpenEntry,
+  onOpenRecording,
   onRefreshBootstrap,
   onNotify,
 }: StagingDetectorsViewProps) {
-  const [subTab, setSubTab] = useState<'detectors' | 'staging'>('detectors');
+  const [subTab, setSubTab] = useState<'queue' | 'whatsapp' | 'detectors'>('queue');
   const [detectorTab, setDetectorTab] = useState<'duplicates' | 'roots' | 'cf' | 'schema' | 'unindexed' | 'dismissed'>('duplicates');
   const [report, setReport] = useState<DetectorReport | null>(null);
   const [dismissedList, setDismissedList] = useState<Array<{ key: string; category: string; created_at: string }>>([]);
   const [loadingDetectors, setLoadingDetectors] = useState(false);
 
-  // WhatsApp extractor state
-  const [waText, setWaText] = useState('');
+  // Staging Queue state
+  const [queueFilter, setQueueFilter] = useState('');
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [showAddRow, setShowAddRow] = useState(false);
+  const [newDraft, setNewDraft] = useState({
+    word: '',
+    entryType: 'word' as 'word' | 'root',
+    pos: 'noun',
+    gender: '',
+    plural: '',
+    rootGuess: '',
+    meaning_en: '',
+    meaning_he: '',
+    notes: '',
+  });
+
+  // WhatsApp Folder state
+  const [waChatFile, setWaChatFile] = useState<{ name: string; text: string } | null>(null);
+  const [waPasteText, setWaPasteText] = useState('');
+  const [showPasteBox, setShowPasteBox] = useState(false);
+  const [waAudioFiles, setWaAudioFiles] = useState<File[]>([]);
+  const [waIgnoredCount, setWaIgnoredCount] = useState(0);
   const [minYear, setMinYear] = useState(2025);
   const [includeHebOnly, setIncludeHebOnly] = useState(false);
+  const [importVoiceNotes, setImportVoiceNotes] = useState(true);
   const [waBusy, setWaBusy] = useState(false);
-  const [waSummary, setWaSummary] = useState<string>('');
+  const [waProgress, setWaProgress] = useState<{ done: number; total: number } | null>(null);
+  const [waSummary, setWaSummary] = useState('');
+  const [waVoiceFilter, setWaVoiceFilter] = useState<'untranscribed' | 'all'>('untranscribed');
+  const [waProvider, setWaProvider] = useState<'gemini' | 'groq'>('gemini');
+  const [autoStageOnTranscribe, setAutoStageOnTranscribe] = useState(true);
 
   const loadDetectors = async () => {
     setLoadingDetectors(true);
@@ -70,7 +123,13 @@ export function StagingDetectorsView({
   };
 
   useEffect(() => {
-    void loadDetectors();
+    if (subTab === 'detectors' && !report) {
+      void loadDetectors();
+    }
+  }, [subTab]);
+
+  useEffect(() => {
+    if (report) void loadDetectors();
   }, [words.length, roots.length]);
 
   const handleMerge = async (entryType: 'word' | 'root', keepId: string, dropId: string) => {
@@ -78,7 +137,7 @@ export function StagingDetectorsView({
       await api.mergeEntries(entryType, keepId, dropId);
       onRefreshBootstrap();
       await loadDetectors();
-      onNotify(`Merged ${dropId} into ${keepId} (⌘Z to undo)`);
+      onNotify(`Merged ${dropId} into ${keepId}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Merge failed', 'error');
     }
@@ -104,11 +163,9 @@ export function StagingDetectorsView({
     const item = relation ? { id: targetId, relation } : targetId;
     try {
       if (sw) {
-        const list = sw.cf || [];
-        await api.saveWord({ ...sw, cf: [...list, item] });
+        await api.saveWord({ ...sw, cf: [...(sw.cf || []), item] });
       } else if (sr) {
-        const list = sr.cf || [];
-        await api.saveRoot({ ...sr, cf: [...list, item] });
+        await api.saveRoot({ ...sr, cf: [...(sr.cf || []), item] });
       }
       onRefreshBootstrap();
       await loadDetectors();
@@ -129,13 +186,20 @@ export function StagingDetectorsView({
               id: '',
               stem: 'I',
               bases: {},
-              meanings: [{ id: '', transitivity: 'transitive', meaning_en: item.meaning_en || '', meaning_he: item.meaning_he || '' }],
+              meanings: [
+                {
+                  id: '',
+                  transitivity: 'transitive',
+                  meaning_en: item.meaning_en || '',
+                  meaning_he: item.meaning_he || '',
+                },
+              ],
             },
           ],
         });
         await api.saveStaging({ ...item, status: 'approved' });
         onRefreshBootstrap();
-        onNotify(`Promoted root ${root.root} (${root.id})`);
+        onNotify(`Promoted root ${root.root}`);
       } else {
         const { word } = await api.saveWord({
           id: '',
@@ -143,122 +207,757 @@ export function StagingDetectorsView({
           pos: item.pos || 'noun',
           gender: item.gender || undefined,
           root: item.rootGuess || undefined,
+          forms: item.plural ? { plural: item.plural } : undefined,
           meanings: [{ id: '', meaning_en: item.meaning_en || '', meaning_he: item.meaning_he || '' }],
         });
+        if (item.notes) {
+          await api.saveEntryMeta(word.id, {
+            dialectTags: [],
+            semanticDomains: [],
+            academicNote: item.notes,
+          });
+        }
         await api.saveStaging({ ...item, status: 'approved' });
         onRefreshBootstrap();
-        onNotify(`Promoted word ${word.word} (${word.id})`);
+        onNotify(`Promoted ${word.word}`);
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Promote failed', 'error');
     }
   };
 
-  const handleRunWhatsApp = async () => {
-    if (!waText.trim()) return;
-    setWaBusy(true);
+  const handleAddManualStaging = async () => {
+    if (!newDraft.word.trim()) return;
     try {
-      const res = await api.extractWhatsApp({
-        text: waText,
-        minYear,
-        includeHebrewOnly: includeHebOnly,
-        saveToStaging: true,
+      await api.saveStaging({
+        ...newDraft,
+        source: 'manual',
+        status: 'pending',
       });
-      setWaSummary(
-        `Parsed ${res.totalMessages} msgs (${res.filteredMessages} since ${minYear}) → added ${res.candidates.length} new candidates (${res.skippedExisting} already in glossary).`,
-      );
-      setWaText('');
+      setNewDraft({
+        word: '',
+        entryType: 'word',
+        pos: 'noun',
+        gender: '',
+        plural: '',
+        rootGuess: '',
+        meaning_en: '',
+        meaning_he: '',
+        notes: '',
+      });
+      setShowAddRow(false);
       onRefreshBootstrap();
-      onNotify(`Extracted ${res.candidates.length} Naghada candidates into Staging`);
+      onNotify('Added to Staging');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'WhatsApp extraction failed', 'error');
-    } finally {
-      setWaBusy(false);
+      onNotify(err instanceof Error ? err.message : 'Add failed', 'error');
     }
   };
 
-  const pendingStaging = staging.filter((s) => s.status === 'pending');
-  const activeEnrichJobs = jobs.filter((j) => j.kind === 'enrich_staging' && (j.status === 'running' || j.status === 'paused'));
+  const handleImportStagingFile = async (files: FileList) => {
+    try {
+      let totalAdded = 0;
+      for (const f of Array.from(files)) {
+        const text = await f.text();
+        const res = await api.importStagingFile(text, f.name);
+        totalAdded += res.added;
+      }
+      onRefreshBootstrap();
+      onNotify(`Imported ${totalAdded} staging item(s)`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Staging import failed', 'error');
+    }
+  };
+
+  const handleSelectWhatsAppFiles = async (fileList: FileList) => {
+    const files = Array.from(fileList);
+    const audios: File[] = [];
+    let chatCandidate: File | null = null;
+    let ignored = 0;
+
+    for (const f of files) {
+      const lower = f.name.toLowerCase();
+      if (isAudioFilename(f.name)) {
+        audios.push(f);
+      } else if (lower.endsWith('.txt') && lower !== 'tree.txt') {
+        // Prefer WhatsApp Chat*.txt or _chat.txt over random .txt files
+        if (!chatCandidate || /whatsapp|_chat/i.test(f.name)) {
+          chatCandidate = f;
+        }
+      } else {
+        ignored++;
+      }
+    }
+
+    if (chatCandidate) {
+      const text = await chatCandidate.text();
+      setWaChatFile({ name: chatCandidate.name, text });
+    }
+    setWaAudioFiles(audios);
+    setWaIgnoredCount(ignored);
+    setWaSummary('');
+  };
+
+  const handleRunWhatsAppImport = async () => {
+    const text = waChatFile?.text || waPasteText;
+    if (!text.trim() && waAudioFiles.length === 0) return;
+    setWaBusy(true);
+    setWaProgress(waAudioFiles.length ? { done: 0, total: waAudioFiles.length } : null);
+    try {
+      const res = await api.importWhatsAppFolder({
+        text,
+        audioFiles: waAudioFiles,
+        minYear,
+        includeHebrewOnly: includeHebOnly,
+        saveToStaging: true,
+        importVoiceNotes,
+        onProgress: (done, total) => setWaProgress({ done, total }),
+      });
+      const parts: string[] = [];
+      if (res.totalMessages > 0) {
+        parts.push(`${res.candidatesAdded} staged from ${res.filteredMessages} msgs (${res.skippedExisting} already in glossary)`);
+      }
+      if (res.voiceNotesImported > 0 || res.voiceNotesLinkedToChat > 0) {
+        parts.push(`${res.voiceNotesImported} new voice notes (${res.voiceNotesLinkedToChat} matched to chat sender/context)`);
+      }
+      setWaSummary(parts.join(' · ') || 'Import finished.');
+      setWaPasteText('');
+      setWaAudioFiles([]);
+      setWaChatFile(null);
+      onRefreshBootstrap();
+      onNotify(parts.join(' · ') || 'WhatsApp import complete');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'WhatsApp import failed', 'error');
+    } finally {
+      setWaBusy(false);
+      setWaProgress(null);
+    }
+  };
+
+  const pendingStaging = useMemo(() => {
+    const q = queueFilter.trim().toLowerCase();
+    return staging.filter((s) => {
+      if (s.status !== 'pending') return false;
+      if (!q) return true;
+      return (
+        s.word.toLowerCase().includes(q) ||
+        (s.meaning_en || '').toLowerCase().includes(q) ||
+        (s.meaning_he || '').includes(q) ||
+        (s.sourceMeta || '').toLowerCase().includes(q)
+      );
+    });
+  }, [staging, queueFilter]);
+
+  const totalPending = useMemo(() => staging.filter((s) => s.status === 'pending').length, [staging]);
+
+  const waRecordings = useMemo(
+    () => transcripts.filter((t) => t.source === 'whatsapp' || /^(?:wa_|ptt-|aud-)/i.test(t.id)),
+    [transcripts],
+  );
+  const waUntranscribed = useMemo(() => waRecordings.filter((t) => (t.segments || []).length === 0), [waRecordings]);
+  const visibleWaRecs = waVoiceFilter === 'untranscribed' ? waUntranscribed : waRecordings;
+
+  const activeJobs = jobs.filter(
+    (j) =>
+      (j.kind === 'enrich_staging' || j.kind === 'transcribe_whatsapp') &&
+      (j.status === 'running' || j.status === 'paused'),
+  );
+
+  const detectorTotal = report
+    ? report.duplicates.length +
+      report.rootMatches.length +
+      report.cfGaps.length +
+      report.schemaIssues.length +
+      report.unindexedTokens.length
+    : 0;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-[#F6F5F0] dark:bg-[#111315] overflow-hidden">
-      {/* Header Switcher */}
-      <div className="px-4 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] flex flex-wrap items-center justify-between gap-2 shrink-0">
+      {/* Top Bar */}
+      <div className="px-3 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#EFECE3] dark:bg-[#1C2026] p-0.5 text-xs">
-          <button
-            type="button"
-            onClick={() => setSubTab('detectors')}
-            className={`px-3 py-1 rounded-sm font-medium cursor-pointer ${
-              subTab === 'detectors' ? 'bg-white dark:bg-[#272D35] text-[#171614] dark:text-white shadow-xs' : 'text-[#6C6960] dark:text-[#8E959E]'
-            }`}
-          >
-            Upgraded Detectors
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('staging')}
-            className={`px-3 py-1 rounded-sm font-medium cursor-pointer ${
-              subTab === 'staging' ? 'bg-white dark:bg-[#272D35] text-[#171614] dark:text-white shadow-xs' : 'text-[#6C6960] dark:text-[#8E959E]'
-            }`}
-          >
-            Staging & WhatsApp <span className="font-mono text-[11px] opacity-75">{pendingStaging.length}</span>
-          </button>
+          {(
+            [
+              ['queue', 'Queue', totalPending],
+              ['whatsapp', 'WhatsApp Folder', waRecordings.length],
+              ['detectors', 'Detectors', detectorTotal],
+            ] as const
+          ).map(([k, lbl, cnt]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setSubTab(k)}
+              className={`px-2.5 py-1 rounded-sm font-medium cursor-pointer ${
+                subTab === k
+                  ? 'bg-white dark:bg-[#272D35] text-[#171614] dark:text-white shadow-xs'
+                  : 'text-[#6C6960] dark:text-[#8E959E]'
+              }`}
+            >
+              {lbl} <span className="font-mono text-[11px] opacity-75">{cnt}</span>
+            </button>
+          ))}
         </div>
 
-        <div className="flex items-center gap-2">
-          {subTab === 'detectors' ? (
-            <button
-              type="button"
-              onClick={() => void loadDetectors()}
-              disabled={loadingDetectors}
-              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-xs inline-flex items-center gap-1 cursor-pointer"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingDetectors ? 'animate-spin' : ''}`} />
-              Rescan
-            </button>
-          ) : (
-            <div className="flex items-center gap-1.5">
+        {/* Contextual Actions */}
+        <div className="flex items-center gap-1.5 text-xs">
+          {subTab === 'queue' && (
+            <>
+              <input
+                value={queueFilter}
+                onChange={(e) => setQueueFilter(e.target.value)}
+                placeholder="Filter queue…"
+                className="h-7 w-36 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => setShowAddRow((v) => !v)}
+                className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add
+              </button>
+              <label className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] inline-flex items-center gap-1 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" /> Import JSON/YAML
+                <input
+                  type="file"
+                  accept=".json,.yaml,.yml"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) void handleImportStagingFile(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              {aiEnabled && (
+                <button
+                  type="button"
+                  disabled={totalPending === 0}
+                  onClick={async () => {
+                    await api.startEnrichStagingJob();
+                    onRefreshBootstrap();
+                    onNotify('Started AI staging enrichment');
+                  }}
+                  className="h-7 px-2.5 rounded bg-[#0F5C6E] disabled:opacity-45 text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" /> AI Enrich
+                </button>
+              )}
               {staging.length > 0 && (
                 <button
                   type="button"
                   onClick={async () => {
                     const res = await api.clearStaging();
                     onRefreshBootstrap();
-                    onNotify(`Cleared ${res.cleared} staged item(s) from local workbench`);
+                    onNotify(`Cleared ${res.cleared} staged item(s)`);
                   }}
-                  className="h-7 px-2.5 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs inline-flex items-center gap-1 cursor-pointer"
+                  className="h-7 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 inline-flex items-center gap-1 cursor-pointer"
                 >
-                  <Trash2 className="w-3.5 h-3.5" /> Clear Staging
+                  <Trash2 className="w-3.5 h-3.5" /> Clear
                 </button>
               )}
-              <button
-                type="button"
-                disabled={pendingStaging.length === 0}
-                onClick={async () => {
-                  await api.startEnrichStagingJob();
-                  onRefreshBootstrap();
-                  onNotify('Started background AI enrichment for pending staging candidates');
-                }}
-                className="h-7 px-2.5 rounded bg-[#0F5C6E] disabled:opacity-45 text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-              >
-                <Sparkles className="w-3.5 h-3.5" /> AI Batch Enrich ({pendingStaging.length})
-              </button>
-            </div>
+            </>
+          )}
+          {subTab === 'detectors' && (
+            <button
+              type="button"
+              onClick={() => void loadDetectors()}
+              disabled={loadingDetectors}
+              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingDetectors ? 'animate-spin' : ''}`} /> Rescan
+            </button>
           )}
         </div>
       </div>
 
-      {subTab === 'detectors' ? (
+      {/* Live Batch Job Bar (AI Enrich / WhatsApp Transcribe) */}
+      {activeJobs.length > 0 && (
+        <div className="px-3 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12 space-y-1 shrink-0">
+          {activeJobs.map((job) => (
+            <div key={job.id} className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-mono truncate">
+                {job.kind === 'transcribe_whatsapp' ? 'Transcribe WA' : 'AI Enrich'} ({job.status}):{' '}
+                {job.completed}/{job.total}
+                {job.failed > 0 ? ` · ${job.failed} err` : ''} · {job.currentLabel}
+              </span>
+              <div className="flex gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => api.controlJob(job.id, job.status === 'running' ? 'pause' : 'resume').then(onRefreshBootstrap)}
+                  className="px-2 py-0.5 rounded border border-current cursor-pointer"
+                >
+                  {job.status === 'running' ? 'Pause' : 'Resume'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => api.controlJob(job.id, 'cancel').then(onRefreshBootstrap)}
+                  className="px-2 py-0.5 rounded border border-current cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Sub-tab 1: Staging Queue */}
+      {subTab === 'queue' && (
+        <div className="flex-1 overflow-y-auto p-3 max-w-6xl w-full mx-auto space-y-1.5">
+          {showAddRow && (
+            <div className="p-2.5 rounded border border-[#0F5C6E] bg-white dark:bg-[#16191D] space-y-1.5 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-12 gap-1.5">
+                <input
+                  value={newDraft.word}
+                  onChange={(e) => setNewDraft({ ...newDraft, word: e.target.value })}
+                  placeholder="Word or root (e.g. bēsa / k-t-b)"
+                  className="col-span-2 sm:col-span-3 h-7 px-2 font-semibold rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                />
+                <select
+                  value={newDraft.entryType}
+                  onChange={(e) => setNewDraft({ ...newDraft, entryType: e.target.value as 'word' | 'root' })}
+                  className="sm:col-span-1 h-7 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                >
+                  <option value="word">word</option>
+                  <option value="root">root</option>
+                </select>
+                <select
+                  value={newDraft.pos}
+                  onChange={(e) => setNewDraft({ ...newDraft, pos: e.target.value })}
+                  className="sm:col-span-2 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                >
+                  {POS_OPTIONS.map((p) => (
+                    <option key={p} value={p}>
+                      {p || 'pos'}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  value={newDraft.meaning_en}
+                  onChange={(e) => setNewDraft({ ...newDraft, meaning_en: e.target.value })}
+                  placeholder="English gloss"
+                  className="col-span-2 sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                />
+                <input
+                  dir="rtl"
+                  value={newDraft.meaning_he}
+                  onChange={(e) => setNewDraft({ ...newDraft, meaning_he: e.target.value })}
+                  placeholder="פירוש"
+                  className="col-span-2 sm:col-span-2 h-7 px-2 font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddManualStaging}
+                  className="sm:col-span-1 h-7 px-2 rounded bg-[#0F5C6E] text-white font-medium cursor-pointer"
+                >
+                  Add
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-12 gap-1.5">
+                <select
+                  value={newDraft.gender}
+                  onChange={(e) => setNewDraft({ ...newDraft, gender: e.target.value })}
+                  className="sm:col-span-2 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                >
+                  <option value="">gender</option>
+                  <option value="masculine">masculine</option>
+                  <option value="feminine">feminine</option>
+                  <option value="common">common</option>
+                </select>
+                <input
+                  value={newDraft.plural}
+                  onChange={(e) => setNewDraft({ ...newDraft, plural: e.target.value })}
+                  placeholder="Plural form"
+                  className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                />
+                <input
+                  value={newDraft.rootGuess}
+                  onChange={(e) => setNewDraft({ ...newDraft, rootGuess: e.target.value })}
+                  placeholder="Root ref (e.g. r0012)"
+                  className="sm:col-span-2 h-7 px-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                />
+                <input
+                  value={newDraft.notes}
+                  onChange={(e) => setNewDraft({ ...newDraft, notes: e.target.value })}
+                  placeholder="Notes"
+                  className="col-span-2 sm:col-span-5 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                />
+              </div>
+            </div>
+          )}
+
+          {pendingStaging.length === 0 ? (
+            <div className="py-10 text-center text-xs text-[#6C6960] border border-dashed border-[#D8D4C8] dark:border-[#2C323B] rounded">
+              Staging queue is empty. Import <code className="font-mono">staging.json</code> / YAML, extract a WhatsApp folder, or stage tokens from Audio.
+            </div>
+          ) : (
+            <div className="border border-[#E4E1D8] dark:border-[#252A30] rounded bg-white dark:bg-[#16191D] divide-y divide-[#ECEAE2] dark:divide-[#232830]">
+              {pendingStaging.map((item) => {
+                const isExpanded = expandedId === item.id;
+                return (
+                  <div key={item.id} className="px-2.5 py-2 space-y-1.5 text-xs">
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
+                      <div className="sm:col-span-3 flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedId(isExpanded ? null : item.id)}
+                          className="p-0.5 text-[#6C6960] hover:text-[#171614] dark:hover:text-white cursor-pointer shrink-0"
+                          title="Edit plural, root, gender, notes"
+                        >
+                          {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                        </button>
+                        <input
+                          value={item.word}
+                          onChange={(e) => void api.saveStaging({ ...item, word: e.target.value }).then(onRefreshBootstrap)}
+                          className="w-full h-7 px-2 font-semibold rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                        />
+                      </div>
+                      <select
+                        value={item.entryType}
+                        onChange={(e) =>
+                          void api
+                            .saveStaging({ ...item, entryType: e.target.value as 'word' | 'root' })
+                            .then(onRefreshBootstrap)
+                        }
+                        className="sm:col-span-1 h-7 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                      >
+                        <option value="word">word</option>
+                        <option value="root">root</option>
+                      </select>
+                      <select
+                        value={item.pos || ''}
+                        onChange={(e) => void api.saveStaging({ ...item, pos: e.target.value }).then(onRefreshBootstrap)}
+                        className="sm:col-span-1 h-7 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                      >
+                        {POS_OPTIONS.map((p) => (
+                          <option key={p} value={p}>
+                            {p || 'pos'}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        value={item.meaning_en || ''}
+                        onChange={(e) =>
+                          void api.saveStaging({ ...item, meaning_en: e.target.value }).then(onRefreshBootstrap)
+                        }
+                        placeholder="English"
+                        className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                      />
+                      <input
+                        dir="rtl"
+                        value={item.meaning_he || ''}
+                        onChange={(e) =>
+                          void api.saveStaging({ ...item, meaning_he: e.target.value }).then(onRefreshBootstrap)
+                        }
+                        placeholder="עברית"
+                        className="sm:col-span-2 h-7 px-2 font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                      />
+                      <div className="sm:col-span-2 flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handlePromoteStaging(item)}
+                          className="h-7 px-2 rounded bg-[#0F5C6E] text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" /> Promote
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void api.deleteStaging(item.id).then(onRefreshBootstrap)}
+                          className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[#8A867C] hover:text-red-600 cursor-pointer"
+                          title="Delete"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="pl-5 grid grid-cols-2 sm:grid-cols-12 gap-1.5 pt-1">
+                        <select
+                          value={item.gender || ''}
+                          onChange={(e) => void api.saveStaging({ ...item, gender: e.target.value }).then(onRefreshBootstrap)}
+                          className="sm:col-span-2 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                        >
+                          <option value="">gender</option>
+                          <option value="masculine">masculine</option>
+                          <option value="feminine">feminine</option>
+                          <option value="common">common</option>
+                        </select>
+                        <input
+                          value={item.plural || ''}
+                          onChange={(e) => void api.saveStaging({ ...item, plural: e.target.value }).then(onRefreshBootstrap)}
+                          placeholder="Plural form"
+                          className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                        />
+                        <input
+                          value={item.rootGuess || ''}
+                          onChange={(e) => void api.saveStaging({ ...item, rootGuess: e.target.value }).then(onRefreshBootstrap)}
+                          placeholder="Root (e.g. k-t-b or r0012)"
+                          className="sm:col-span-2 h-7 px-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                        />
+                        <input
+                          value={item.notes || ''}
+                          onChange={(e) => void api.saveStaging({ ...item, notes: e.target.value }).then(onRefreshBootstrap)}
+                          placeholder="Notes / etymology"
+                          className="col-span-2 sm:col-span-5 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                        />
+                      </div>
+                    )}
+
+                    {(item.sourceMeta || item.context?.length) && (
+                      <div className="pl-5 text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate">
+                        <span className="font-mono">{item.source}</span>
+                        {item.sourceMeta ? ` · ${item.sourceMeta}` : ''}
+                        {item.context?.[0] ? ` — ${item.context[0]}` : ''}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sub-tab 2: WhatsApp Folder Importer + Voice Notes Batch Queue */}
+      {subTab === 'whatsapp' && (
+        <div className="flex-1 overflow-y-auto p-3 max-w-6xl w-full mx-auto space-y-3">
+          {/* Folder Import Strip */}
+          <div className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-semibold text-[#171614] dark:text-white">
+                WhatsApp Export Folder (.txt + PTT/AUD Voice Notes)
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <label className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white font-medium inline-flex items-center gap-1 cursor-pointer">
+                  <FolderOpen className="w-3.5 h-3.5" /> Select Folder
+                  <input
+                    type="file"
+                    multiple
+                    {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files?.length) void handleSelectWhatsAppFiles(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+                <label className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] inline-flex items-center gap-1 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" /> Select Files
+                  <input
+                    type="file"
+                    accept=".txt,.opus,.ogg,.mp3,.m4a,.wav,.webm,.aac,.wma"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files?.length) void handleSelectWhatsAppFiles(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowPasteBox((v) => !v)}
+                  className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
+                >
+                  {showPasteBox ? 'Hide Paste' : 'Paste .txt'}
+                </button>
+              </div>
+            </div>
+
+            {(waChatFile || waAudioFiles.length > 0) && (
+              <div className="px-2.5 py-1.5 rounded bg-[#FAF9F5] dark:bg-[#111315] border border-[#E4E1D8] dark:border-[#252A30] flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                <span>
+                  {waChatFile ? `Chat: ${waChatFile.name}` : 'No .txt selected'} · {waAudioFiles.length} audio file(s)
+                  {waIgnoredCount > 0 ? ` (${waIgnoredCount} images/stickers skipped)` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWaChatFile(null);
+                    setWaAudioFiles([]);
+                    setWaIgnoredCount(0);
+                  }}
+                  className="text-[#8A867C] hover:text-red-600 cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
+
+            {showPasteBox && (
+              <textarea
+                rows={4}
+                value={waPasteText}
+                onChange={(e) => setWaPasteText(e.target.value)}
+                placeholder="Paste WhatsApp chat lines…"
+                className="w-full p-2 font-mono text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+              />
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-1">
+                  From year:
+                  <input
+                    type="number"
+                    value={minYear}
+                    onChange={(e) => setMinYear(Number(e.target.value))}
+                    className="w-16 h-7 px-1.5 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                  />
+                </label>
+                <label className="inline-flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={importVoiceNotes}
+                    onChange={(e) => setImportVoiceNotes(e.target.checked)}
+                  />
+                  Import voice notes to Audio
+                </label>
+                <label className="inline-flex items-center gap-1 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeHebOnly}
+                    onChange={(e) => setIncludeHebOnly(e.target.checked)}
+                  />
+                  Hebrew-only Q&amp;A
+                </label>
+              </div>
+
+              <button
+                type="button"
+                disabled={waBusy || (!waChatFile && !waPasteText.trim() && waAudioFiles.length === 0)}
+                onClick={handleRunWhatsAppImport}
+                className="h-7 px-3 rounded bg-[#0F5C6E] disabled:opacity-45 text-white font-medium cursor-pointer"
+              >
+                {waBusy
+                  ? waProgress
+                    ? `Saving ${waProgress.done}/${waProgress.total}…`
+                    : 'Importing…'
+                  : 'Run Import'}
+              </button>
+            </div>
+
+            {waSummary && <div className="font-mono text-[11px] text-[#0F5C6E] dark:text-[#38BDF8]">{waSummary}</div>}
+          </div>
+
+          {/* WhatsApp Voice Notes List + Local Batch Transcription */}
+          <div className="rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] overflow-hidden">
+            <div className="px-3 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A] flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <AudioLines className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8]" />
+                <span className="font-semibold">WhatsApp Voice Notes</span>
+                <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E]">
+                  {waUntranscribed.length} untranscribed / {waRecordings.length} total
+                </span>
+                <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setWaVoiceFilter('untranscribed')}
+                    className={`px-2 py-0.5 cursor-pointer ${
+                      waVoiceFilter === 'untranscribed' ? 'bg-[#0F5C6E] text-white' : ''
+                    }`}
+                  >
+                    Untranscribed
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWaVoiceFilter('all')}
+                    className={`px-2 py-0.5 cursor-pointer ${waVoiceFilter === 'all' ? 'bg-[#0F5C6E] text-white' : ''}`}
+                  >
+                    All
+                  </button>
+                </div>
+              </div>
+
+              {aiEnabled && waUntranscribed.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <select
+                    value={waProvider}
+                    onChange={(e) => setWaProvider(e.target.value as 'gemini' | 'groq')}
+                    className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] text-[11px]"
+                  >
+                    <option value="gemini">Gemini</option>
+                    <option value="groq">Groq Whisper</option>
+                  </select>
+                  <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={autoStageOnTranscribe}
+                      onChange={(e) => setAutoStageOnTranscribe(e.target.checked)}
+                    />
+                    Auto-stage words
+                  </label>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const batchIds = waUntranscribed.slice(0, 25).map((r) => r.id);
+                      await api.startTranscribeWhatsAppJob(batchIds, waProvider, autoStageOnTranscribe);
+                      onRefreshBootstrap();
+                      onNotify(`Started transcribing ${batchIds.length} WhatsApp voice note(s)`);
+                    }}
+                    className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" /> Transcribe Next {Math.min(25, waUntranscribed.length)}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {visibleWaRecs.length === 0 ? (
+              <div className="p-6 text-center text-xs text-[#6C6960]">
+                No WhatsApp voice notes here yet. Select your WhatsApp folder above to import `.opus`/`.mp3` clips paired with chat context.
+              </div>
+            ) : (
+              <div className="max-h-[420px] overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#232830]">
+                {visibleWaRecs.slice(0, 150).map((rec) => (
+                  <div
+                    key={rec.id}
+                    className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs hover:bg-[#FAF9F5] dark:hover:bg-[#1C2026]"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium truncate text-[#171614] dark:text-white">{rec.title}</div>
+                      {rec.notes && (
+                        <div className="text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate">
+                          {rec.notes.replace(/\n/g, ' · ')}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
+                        {rec.segments.length ? `${rec.segments.length} seg` : 'untranscribed'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onOpenRecording(rec.id)}
+                        className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer hover:border-[#0F5C6E]"
+                      >
+                        <Play className="w-3 h-3" /> Open
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {visibleWaRecs.length > 150 && (
+                  <div className="px-3 py-2 text-[11px] font-mono text-[#6C6960] text-center">
+                    Showing 150 of {visibleWaRecs.length} — open Audio tab to browse all.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Sub-tab 3: Detectors */}
+      {subTab === 'detectors' && (
         <>
-          {/* Detector Category Strip */}
-          <div className="px-4 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#13161A] flex items-center gap-1.5 overflow-x-auto shrink-0 text-xs">
+          <div className="px-3 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#13161A] flex items-center gap-1.5 overflow-x-auto shrink-0 text-xs">
             {(
               [
-                ['duplicates', 'Duplicates & Merge', report?.duplicates.length ?? 0],
-                ['roots', 'Multi-Root Matches', report?.rootMatches.length ?? 0],
+                ['duplicates', 'Duplicates', report?.duplicates.length ?? 0],
+                ['roots', 'Multi-Root', report?.rootMatches.length ?? 0],
                 ['cf', 'cf & Antonyms', report?.cfGaps.length ?? 0],
-                ['schema', 'Schema Audit', report?.schemaIssues.length ?? 0],
-                ['unindexed', 'Unindexed Transcript Words', report?.unindexedTokens.length ?? 0],
+                ['schema', 'Schema', report?.schemaIssues.length ?? 0],
+                ['unindexed', 'Unindexed', report?.unindexedTokens.length ?? 0],
                 ['dismissed', 'Dismissed', dismissedList.length],
               ] as const
             ).map(([k, lbl, cnt]) => (
@@ -277,17 +976,17 @@ export function StagingDetectorsView({
             ))}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-4 max-w-5xl w-full mx-auto space-y-2">
+          <div className="flex-1 overflow-y-auto p-3 max-w-6xl w-full mx-auto space-y-1.5">
             {!report ? (
-              <div className="text-xs text-[#6C6960] py-8 text-center">Running Naghada detectors…</div>
+              <div className="text-xs text-[#6C6960] py-8 text-center">Scanning lexicon…</div>
             ) : detectorTab === 'duplicates' ? (
               report.duplicates.length === 0 ? (
-                <div className="text-xs text-[#6C6960] py-8 text-center">No duplicate candidates found.</div>
+                <div className="text-xs text-[#6C6960] py-8 text-center">No duplicates found.</div>
               ) : (
                 report.duplicates.map((d) => (
                   <div
                     key={d.key}
-                    className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2 text-xs"
+                    className="p-2.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-1.5 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[#57544C] dark:text-[#9CA3AF]">
@@ -304,35 +1003,23 @@ export function StagingDetectorsView({
                         Dismiss
                       </button>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <div className="p-2 rounded border border-[#ECEAE2] dark:border-[#232830] flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <EntityRefLink
-                            id={d.entryA.id}
-                            resolver={resolver}
-                            onJump={(t, id) => onOpenEntry(t, id)}
-                          />
-                        </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      <div className="p-1.5 rounded border border-[#ECEAE2] dark:border-[#232830] flex items-center justify-between gap-2">
+                        <EntityRefLink id={d.entryA.id} resolver={resolver} onJump={(t, id) => onOpenEntry(t, id)} />
                         <button
                           type="button"
                           onClick={() => void handleMerge(d.entryType, d.entryA.id, d.entryB.id)}
-                          className="h-7 px-2 rounded bg-[#0F5C6E] text-white text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                          className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer"
                         >
                           <GitMerge className="w-3 h-3" /> Keep {d.entryA.label}
                         </button>
                       </div>
-                      <div className="p-2 rounded border border-[#ECEAE2] dark:border-[#232830] flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <EntityRefLink
-                            id={d.entryB.id}
-                            resolver={resolver}
-                            onJump={(t, id) => onOpenEntry(t, id)}
-                          />
-                        </div>
+                      <div className="p-1.5 rounded border border-[#ECEAE2] dark:border-[#232830] flex items-center justify-between gap-2">
+                        <EntityRefLink id={d.entryB.id} resolver={resolver} onJump={(t, id) => onOpenEntry(t, id)} />
                         <button
                           type="button"
                           onClick={() => void handleMerge(d.entryType, d.entryB.id, d.entryA.id)}
-                          className="h-7 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                          className="h-6 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] text-[11px] inline-flex items-center gap-1 shrink-0 cursor-pointer"
                         >
                           <GitMerge className="w-3 h-3" /> Keep {d.entryB.label}
                         </button>
@@ -345,16 +1032,12 @@ export function StagingDetectorsView({
               report.rootMatches.map((rm) => (
                 <div
                   key={rm.key}
-                  className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2 text-xs"
+                  className="p-2.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-1.5 text-xs"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <EntityRefLink
-                        id={rm.wordId}
-                        resolver={resolver}
-                        onJump={(t, id) => onOpenEntry(t, id)}
-                      />
-                      <span className="font-mono text-[11px] text-[#6C6960]">skel: {rm.skeleton}</span>
+                      <EntityRefLink id={rm.wordId} resolver={resolver} onJump={(t, id) => onOpenEntry(t, id)} />
+                      <span className="font-mono text-[11px] text-[#6C6960]">{rm.skeleton}</span>
                     </div>
                     <button
                       type="button"
@@ -370,19 +1053,13 @@ export function StagingDetectorsView({
                   <div className="flex flex-wrap gap-1.5">
                     {rm.candidates.map((c) => (
                       <div key={c.rootId} className="inline-flex items-center gap-1">
-                        <EntityRefLink
-                          id={c.rootId}
-                          resolver={resolver}
-                          compact
-                          onJump={(t, id) => onOpenEntry(t, id)}
-                        />
+                        <EntityRefLink id={c.rootId} resolver={resolver} compact onJump={(t, id) => onOpenEntry(t, id)} />
                         <button
                           type="button"
                           onClick={() => void handleLinkRoot(rm.wordId, c.rootId, c.stems[0])}
                           className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[10.5px] inline-flex items-center gap-1 cursor-pointer"
-                          title={`Link ${rm.word} to ${c.root} (${Math.round(c.score * 100)}%)`}
                         >
-                          <Link2 className="w-3 h-3" /> Link ({Math.round(c.score * 100)}%)
+                          <Link2 className="w-3 h-3" /> {Math.round(c.score * 100)}%
                         </button>
                       </div>
                     ))}
@@ -393,18 +1070,13 @@ export function StagingDetectorsView({
               report.cfGaps.map((g) => (
                 <div
                   key={g.key}
-                  className="px-3 py-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex flex-wrap items-center justify-between gap-2 text-xs"
+                  className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <div className="min-w-0 flex flex-wrap items-center gap-1.5">
                     <span className="font-mono text-[10px] uppercase text-[#0F5C6E] dark:text-[#38BDF8] font-semibold">
                       {g.kind.replace('_', ' ')}
                     </span>
-                    <EntityRefLink
-                      id={g.sourceId}
-                      resolver={resolver}
-                      compact
-                      onJump={(t, id) => onOpenEntry(t, id)}
-                    />
+                    <EntityRefLink id={g.sourceId} resolver={resolver} compact onJump={(t, id) => onOpenEntry(t, id)} />
                     <span className="text-[#6C6960]">↔</span>
                     <EntityRefLink
                       id={g.targetId}
@@ -441,15 +1113,10 @@ export function StagingDetectorsView({
               report.schemaIssues.map((iss) => (
                 <div
                   key={iss.key}
-                  className="px-3 py-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex flex-wrap items-center justify-between gap-2 text-xs"
+                  className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
                   <div className="flex flex-wrap items-center gap-2">
-                    <EntityRefLink
-                      id={iss.entryId}
-                      resolver={resolver}
-                      compact
-                      onJump={(t, id) => onOpenEntry(t, id)}
-                    />
+                    <EntityRefLink id={iss.entryId} resolver={resolver} compact onJump={(t, id) => onOpenEntry(t, id)} />
                     <span className="text-[#57544C] dark:text-[#9CA3AF]">{iss.message}</span>
                   </div>
                   <button
@@ -468,7 +1135,7 @@ export function StagingDetectorsView({
               report.unindexedTokens.map((tok) => (
                 <div
                   key={tok.key}
-                  className="px-3 py-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex items-center justify-between gap-2 text-xs"
+                  className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex items-center justify-between gap-2 text-xs"
                 >
                   <div className="min-w-0">
                     <span className="font-semibold mr-2">{tok.token}</span>
@@ -490,7 +1157,7 @@ export function StagingDetectorsView({
                         await api.dismissFlag(tok.key, 'unindexed');
                         onRefreshBootstrap();
                         await loadDetectors();
-                        onNotify(`Sent "${tok.token}" to Staging`);
+                        onNotify(`Staged "${tok.token}"`);
                       }}
                       className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] inline-flex items-center gap-1 cursor-pointer"
                     >
@@ -515,7 +1182,7 @@ export function StagingDetectorsView({
                 return (
                   <div
                     key={d.key}
-                    className="px-3 py-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex flex-wrap items-center justify-between gap-2 text-xs"
+                    className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex flex-wrap items-center justify-between gap-2 text-xs"
                   >
                     <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                       <span className="font-mono text-[10.5px] opacity-65">({d.category})</span>
@@ -549,165 +1216,6 @@ export function StagingDetectorsView({
             )}
           </div>
         </>
-      ) : (
-        /* Staging Queue + Built-In WhatsApp Chat Extractor */
-        <div className="flex-1 overflow-y-auto p-4 max-w-5xl w-full mx-auto space-y-4">
-          {activeEnrichJobs.map((job) => (
-            <div
-              key={job.id}
-              className="px-3 py-2 rounded bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12 flex items-center justify-between text-xs"
-            >
-              <span className="font-mono">
-                AI Enrich ({job.status}): {job.completed}/{job.total} · {job.currentLabel}
-              </span>
-              <div className="flex gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => api.controlJob(job.id, job.status === 'running' ? 'pause' : 'resume').then(onRefreshBootstrap)}
-                  className="px-2 py-0.5 rounded border border-current cursor-pointer"
-                >
-                  {job.status === 'running' ? 'Pause' : 'Resume'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => api.controlJob(job.id, 'cancel').then(onRefreshBootstrap)}
-                  className="px-2 py-0.5 rounded border border-current cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          ))}
-
-          {/* Built-in WhatsApp Chat Extractor (extract.py port) */}
-          <div className="p-3.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
-                  WhatsApp Chat Extractor (extract.py port)
-                </h3>
-                <p className="text-xs text-[#6C6960] dark:text-[#8E959E]">
-                  Drop a WhatsApp <code className="font-mono">.txt</code> export or paste messages — normalizes Naghada orthography and deduplicates against your local lexicon.
-                </p>
-              </div>
-              <label className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs inline-flex items-center gap-1 cursor-pointer">
-                <Upload className="w-3.5 h-3.5" /> Load .txt
-                <input
-                  type="file"
-                  accept=".txt"
-                  className="hidden"
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    if (f) setWaText(await f.text());
-                  }}
-                />
-              </label>
-            </div>
-            <textarea
-              rows={3}
-              value={waText}
-              onChange={(e) => setWaText(e.target.value)}
-              placeholder="Paste WhatsApp chat lines or load a .txt export above…"
-              className="w-full p-2 text-xs font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
-            />
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-3">
-                <label className="inline-flex items-center gap-1">
-                  From year:
-                  <input
-                    type="number"
-                    value={minYear}
-                    onChange={(e) => setMinYear(Number(e.target.value))}
-                    className="w-16 h-7 px-1.5 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
-                  />
-                </label>
-                <label className="inline-flex items-center gap-1 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={includeHebOnly}
-                    onChange={(e) => setIncludeHebOnly(e.target.checked)}
-                  />
-                  Include Hebrew-only Q&A
-                </label>
-              </div>
-              <button
-                type="button"
-                disabled={waBusy || !waText.trim()}
-                onClick={handleRunWhatsApp}
-                className="h-7 px-3 rounded bg-[#0F5C6E] disabled:opacity-45 text-white text-xs font-medium cursor-pointer"
-              >
-                {waBusy ? 'Extracting…' : 'Extract to Staging'}
-              </button>
-            </div>
-            {waSummary && <p className="text-xs text-[#0F5C6E] dark:text-[#38BDF8]">{waSummary}</p>}
-          </div>
-
-          {/* Pending Staging Queue */}
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
-                Pending Staging Queue ({pendingStaging.length})
-              </h3>
-              <span className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">
-                Syncs privately across phone &amp; computer via Google Drive (<code className="font-mono">workbench/staging.json</code>) — strictly excluded from exports, archives &amp; GitHub until promoted
-              </span>
-            </div>
-            {pendingStaging.length === 0 ? (
-              <div className="text-xs text-[#6C6960] py-6 text-center border border-dashed border-[#D8D4C8] dark:border-[#2C323B] rounded">
-                Staging queue is clear. Extract from WhatsApp, stage tokens from Transcripts, or capture answers in Ask Grandma.
-              </div>
-            ) : (
-              pendingStaging.map((item) => (
-                <div
-                  key={item.id}
-                  className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2 text-xs"
-                >
-                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
-                    <input
-                      value={item.word}
-                      onChange={(e) => void api.saveStaging({ ...item, word: e.target.value }).then(onRefreshBootstrap)}
-                      className="sm:col-span-3 h-7 px-2 font-semibold rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
-                    />
-                    <input
-                      value={item.meaning_en || ''}
-                      onChange={(e) => void api.saveStaging({ ...item, meaning_en: e.target.value }).then(onRefreshBootstrap)}
-                      placeholder="English gloss"
-                      className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
-                    />
-                    <input
-                      dir="rtl"
-                      value={item.meaning_he || ''}
-                      onChange={(e) => void api.saveStaging({ ...item, meaning_he: e.target.value }).then(onRefreshBootstrap)}
-                      placeholder="פירוש בעברית"
-                      className="sm:col-span-3 h-7 px-2 font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
-                    />
-                    <div className="sm:col-span-3 flex items-center justify-end gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => void handlePromoteStaging(item)}
-                        className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Check className="w-3.5 h-3.5" /> Promote
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void api.deleteStaging(item.id).then(onRefreshBootstrap)}
-                        className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[#8A867C] hover:text-red-600 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                  {item.context?.length ? (
-                    <div className="text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate">
-                      {item.source} · {item.sourceMeta} — {item.context[0]}
-                    </div>
-                  ) : null}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
       )}
     </div>
   );

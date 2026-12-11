@@ -1,32 +1,25 @@
 import { useEffect, useState } from 'react';
 import {
-  AlertTriangle,
   Archive,
   BookMarked,
   Check,
   CloudDownload,
   CloudUpload,
-  Copy,
-  Database,
   Download,
   ExternalLink,
   FileCode2,
-  FolderLock,
   FolderUp,
-  GitBranch,
   HardDrive,
-  KeyRound,
-  Laptop,
-  Layers,
   LogOut,
+  Pencil,
   Plus,
   Printer,
   RefreshCw,
-  ShieldCheck,
-  Terminal,
+  Sparkles,
   Trash2,
   Upload,
   Users,
+  X,
 } from 'lucide-react';
 import type {
   AccessTier,
@@ -39,9 +32,7 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { DRIVE_VAULT_FOLDER_NAME, inspectDriveVault } from '../lib/googleDrive';
-import { localStore } from '../lib/localStore';
-import { useOnlineStatus } from '../hooks/useOnlineStatus';
-import { usePWAInstall } from '../hooks/usePWAInstall';
+import { isAudioFilename, localStore } from '../lib/localStore';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface SyncExportViewProps {
@@ -88,27 +79,24 @@ export function SyncExportView({
   const [privacy, setPrivacy] = useState<PrivacyStatus | null>(null);
   const [confirmWipe, setConfirmWipe] = useState(false);
   const [wiping, setWiping] = useState(false);
-  const [copiedFedoraCmd, setCopiedFedoraCmd] = useState(false);
-  const isOnline = useOnlineStatus();
-  const pwa = usePWAInstall();
 
-  // Google Drive Vault inspection state
   const [vaultInfo, setVaultInfo] = useState<DriveVaultInfo | null>(null);
   const [vaultChecking, setVaultChecking] = useState(false);
 
-  // Privacy-filtered export toggle
   const [excludePrivate, setExcludePrivate] = useState(true);
   const [elanRecId, setElanRecId] = useState(transcripts[0]?.id || '');
 
-  // Local Data Pack import
+  // One-step migration / folder import
   const [packBusy, setPackBusy] = useState(false);
+  const [packProgress, setPackProgress] = useState('');
+  const [packSummary, setPackSummary] = useState('');
 
-  // Manual YAML import
+  // Collapsible manual YAML paste
   const [wordsYaml, setWordsYaml] = useState('');
   const [rootsYaml, setRootsYaml] = useState('');
   const [importPreview, setImportPreview] = useState<{ wordsCount: number; rootsCount: number } | null>(null);
 
-  // Speakers Registry form
+  // Speakers Registry form + inline edit state
   const [newSpeaker, setNewSpeaker] = useState<{
     name: string;
     initials: string;
@@ -117,6 +105,7 @@ export function SyncExportView({
     originPlace: string;
     consentStatus: SpeakerProfile['consentStatus'];
     accessTier: AccessTier;
+    notes: string;
   }>({
     name: '',
     initials: '',
@@ -125,12 +114,37 @@ export function SyncExportView({
     originPlace: 'Naghada (Naqadeh / Solduz)',
     consentStatus: 'family_archive_only',
     accessTier: 'family_private',
+    notes: '',
   });
+  const [editingSpeakerId, setEditingSpeakerId] = useState<string | null>(null);
+  const [editSpeaker, setEditSpeaker] = useState<{
+    id: string;
+    name: string;
+    initials: string;
+    role: string;
+    birthYear: string;
+    originPlace: string;
+    consentStatus: SpeakerProfile['consentStatus'];
+    accessTier: AccessTier;
+    notes: string;
+  } | null>(null);
+  const [cleaningSpeakers, setCleaningSpeakers] = useState(false);
+
+  const speakersNeedCleanup = (() => {
+    const seen = new Set<string>();
+    for (const sp of speakers) {
+      if (/[()[\]{}&/\\,.:;]/.test(sp.initials || '')) return true;
+      if (/[(&+]/.test(sp.name)) return true;
+      const base = sp.name.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (seen.has(base)) return true;
+      seen.add(base);
+    }
+    return false;
+  })();
 
   const refreshPrivacy = async () => {
     try {
-      const p = await api.privacyStatus();
-      setPrivacy(p);
+      setPrivacy(await api.privacyStatus());
     } catch {
       // ignore
     }
@@ -143,10 +157,9 @@ export function SyncExportView({
     }
     setVaultChecking(true);
     try {
-      const info = await inspectDriveVault();
-      setVaultInfo(info);
+      setVaultInfo(await inspectDriveVault());
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not inspect Google Drive Vault', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not inspect Google Drive', 'error');
     } finally {
       setVaultChecking(false);
     }
@@ -172,60 +185,109 @@ export function SyncExportView({
       setConfirmWipe(false);
       onRefreshBootstrap();
       await refreshPrivacy();
-      onNotify(`Cleared local browser workspace and ${res.clearedAudioFiles} cached audio clip(s). Your Google Drive Vault is untouched.`);
+      onNotify(`Cleared local cache (${res.clearedAudioFiles} audio clips)`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Cache clear failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Clear cache failed', 'error');
     } finally {
       setWiping(false);
     }
   };
 
-  const handleDataPackFiles = async (files: FileList) => {
+  const handleMigrateFiles = async (fileList: FileList) => {
     setPackBusy(true);
+    setPackProgress('Scanning files…');
+    setPackSummary('');
     try {
       const payload: Parameters<typeof api.importDataPack>[0] = {};
-      for (const f of Array.from(files)) {
+      const audioFiles: File[] = [];
+      let whatsappTextParts: string[] = [];
+
+      for (const f of Array.from(fileList)) {
         const lower = f.name.toLowerCase();
-        const text = await f.text();
+        if (isAudioFilename(f.name)) {
+          audioFiles.push(f);
+          continue;
+        }
+        if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png') || lower.endsWith('.webp') || lower.endsWith('.mp4') || lower.endsWith('.mov') || lower.endsWith('.vcf') || lower.endsWith('.pdf')) {
+          continue;
+        }
         if (lower.includes('words') && (lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
-          payload.wordsYaml = text;
+          payload.wordsYaml = await f.text();
         } else if (lower.includes('roots') && (lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
-          payload.rootsYaml = text;
-        } else if (lower.includes('transcript')) {
-          payload.transcriptsJson = text;
-        } else if (lower.includes('dismiss')) {
-          payload.dismissedJson = text;
-        } else if (lower.includes('attest')) {
-          payload.attestationsJson = text;
-        } else if (lower.includes('speaker')) {
-          payload.speakersJson = text;
-        } else if (lower.includes('igt')) {
-          payload.igtJson = text;
-        } else if (lower.includes('academic_meta') || lower.includes('entry_meta')) {
-          payload.entryMetaJson = text;
+          payload.rootsYaml = await f.text();
+        } else if ((lower.includes('stag') || lower.includes('queue')) && lower.endsWith('.json')) {
+          payload.stagingJson = await f.text();
+        } else if ((lower.includes('stag') || lower.includes('queue')) && (lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
+          payload.stagedYaml = await f.text();
+        } else if (lower.includes('transcript') && lower.endsWith('.json')) {
+          payload.transcriptsJson = await f.text();
+        } else if (lower.includes('dismiss') && lower.endsWith('.json')) {
+          payload.dismissedJson = await f.text();
+        } else if (lower.includes('attest') && lower.endsWith('.json')) {
+          payload.attestationsJson = await f.text();
+        } else if (lower.includes('speaker') && lower.endsWith('.json')) {
+          payload.speakersJson = await f.text();
+        } else if (lower.includes('igt') && lower.endsWith('.json')) {
+          payload.igtJson = await f.text();
+        } else if ((lower.includes('academic_meta') || lower.includes('entry_meta')) && lower.endsWith('.json')) {
+          payload.entryMetaJson = await f.text();
         } else if (lower.includes('archive') && lower.endsWith('.json')) {
-          payload.archiveJson = text;
+          payload.archiveJson = await f.text();
+        } else if (lower.endsWith('.txt') && !lower.includes('tree')) {
+          const text = await f.text();
+          if (/\d{1,2}\/\d{1,2}\/\d{2,4},\s*\d{1,2}:\d{2}/.test(text.slice(0, 4000)) || lower.includes('whatsapp') || lower.includes('chat')) {
+            whatsappTextParts.push(text);
+          }
         }
       }
 
-      if (Object.keys(payload).length === 0) {
-        onNotify(
-          'Select words.yaml, roots.yaml, transcripts.json, dismissed.json, or naghada-forever-archive.json.',
-          'error',
-        );
+      if (whatsappTextParts.length > 0) {
+        payload.whatsappText = whatsappTextParts.join('\n');
+      }
+      if (audioFiles.length > 0) {
+        payload.audioFiles = audioFiles;
+        payload.onProgress = (done, total) => setPackProgress(`Saving audio ${done}/${total}…`);
+      }
+
+      const hasAny =
+        payload.wordsYaml ||
+        payload.rootsYaml ||
+        payload.transcriptsJson ||
+        payload.stagingJson ||
+        payload.stagedYaml ||
+        payload.dismissedJson ||
+        payload.attestationsJson ||
+        payload.speakersJson ||
+        payload.igtJson ||
+        payload.entryMetaJson ||
+        payload.archiveJson ||
+        payload.whatsappText ||
+        (payload.audioFiles && payload.audioFiles.length > 0);
+
+      if (!hasAny) {
+        onNotify('No recognized lexicon, staging, transcript, WhatsApp .txt, or audio files found.', 'error');
         return;
       }
 
       const res = await api.importDataPack(payload);
       onRefreshBootstrap();
       await refreshPrivacy();
-      onNotify(
-        `Loaded into your private browser workspace (${res.importedWords} words, ${res.importedRoots} roots, ${res.importedTranscripts} recordings)`,
-      );
+
+      const parts: string[] = [];
+      if (res.importedWords) parts.push(`${res.importedWords} words`);
+      if (res.importedRoots) parts.push(`${res.importedRoots} roots`);
+      if (res.importedTranscripts) parts.push(`${res.importedTranscripts} transcripts`);
+      if (res.importedStaging) parts.push(`${res.importedStaging} staged`);
+      if (res.matchedAudio) parts.push(`${res.matchedAudio} audio matched`);
+      if (res.createdAudio) parts.push(`${res.createdAudio} new audio clips`);
+      const summary = parts.length > 0 ? `Imported: ${parts.join(' · ')}` : 'Import complete';
+      setPackSummary(summary);
+      onNotify(summary);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Data Pack import failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Migration import failed', 'error');
     } finally {
       setPackBusy(false);
+      setPackProgress('');
     }
   };
 
@@ -235,7 +297,10 @@ export function SyncExportView({
       await api.saveSpeaker({
         ...newSpeaker,
         name: newSpeaker.name.trim(),
+        initials: newSpeaker.initials.trim() || undefined,
         birthYear: newSpeaker.birthYear.trim() || undefined,
+        originPlace: newSpeaker.originPlace.trim() || 'Naghada (Naqadeh / Solduz)',
+        notes: newSpeaker.notes.trim() || undefined,
       });
       setNewSpeaker({
         name: '',
@@ -245,11 +310,65 @@ export function SyncExportView({
         originPlace: 'Naghada (Naqadeh / Solduz)',
         consentStatus: 'family_archive_only',
         accessTier: 'family_private',
+        notes: '',
       });
       onRefreshBootstrap();
-      onNotify('Saved speaker profile to ELDP/CARE registry');
+      onNotify('Speaker saved');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not save speaker', 'error');
+    }
+  };
+
+  const handleStartEditSpeaker = (sp: SpeakerProfile) => {
+    setEditingSpeakerId(sp.id);
+    setEditSpeaker({
+      id: sp.id,
+      name: sp.name,
+      initials: sp.initials || '',
+      role: sp.role || 'Community Speaker',
+      birthYear: sp.birthYear || '',
+      originPlace: sp.originPlace || 'Naghada (Naqadeh / Solduz)',
+      consentStatus: sp.consentStatus || 'family_archive_only',
+      accessTier: sp.accessTier || 'family_private',
+      notes: sp.notes || '',
+    });
+  };
+
+  const handleSaveEditSpeaker = async () => {
+    if (!editSpeaker || !editSpeaker.name.trim()) return;
+    try {
+      await api.saveSpeaker({
+        id: editSpeaker.id,
+        name: editSpeaker.name.trim(),
+        initials: editSpeaker.initials.trim() || undefined,
+        role: editSpeaker.role.trim() || 'Community Speaker',
+        birthYear: editSpeaker.birthYear.trim() || undefined,
+        originPlace: editSpeaker.originPlace.trim() || 'Naghada (Naqadeh / Solduz)',
+        consentStatus: editSpeaker.consentStatus,
+        accessTier: editSpeaker.accessTier,
+        notes: editSpeaker.notes.trim() || undefined,
+      });
+      setEditingSpeakerId(null);
+      setEditSpeaker(null);
+      onRefreshBootstrap();
+      onNotify('Speaker updated');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update speaker', 'error');
+    }
+  };
+
+  const handleCleanSpeakers = async () => {
+    setCleaningSpeakers(true);
+    try {
+      const res = await api.cleanSpeakers();
+      setEditingSpeakerId(null);
+      setEditSpeaker(null);
+      onRefreshBootstrap();
+      onNotify(`Speakers cleaned (${res.beforeCount} → ${res.afterCount})`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not clean speakers', 'error');
+    } finally {
+      setCleaningSpeakers(false);
     }
   };
 
@@ -264,479 +383,355 @@ export function SyncExportView({
   };
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-4 md:p-5 bg-[#F6F5F0] dark:bg-[#111315]">
-      <div className="max-w-5xl mx-auto space-y-4">
-        {/* Privacy Shield — Two-Stage Isolation (Public Tool / Private Google Drive Vault) */}
-        <div className="p-4 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              <h2 className="text-sm font-semibold">Privacy Shield — Two-Stage Tool / Data Separation</h2>
-            </div>
-            <button
-              type="button"
-              onClick={() => void refreshPrivacy()}
-              className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs inline-flex items-center gap-1 cursor-pointer"
-            >
-              <RefreshCw className="w-3 h-3" /> Recheck
-            </button>
-          </div>
-
-          {privacy && (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-              <div
-                className={`p-2.5 rounded border ${
-                  privacy.publicBundleClean
-                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20'
-                    : 'border-red-300 bg-red-50 dark:bg-red-950/30'
-                }`}
-              >
-                <div className="font-semibold flex items-center gap-1.5">
-                  {privacy.publicBundleClean ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-600" />
-                  ) : (
-                    <AlertTriangle className="w-3.5 h-3.5 text-red-600" />
-                  )}
-                  Stage 1: Public Tool Bundle
-                </div>
-                <p className="text-[11px] text-[#57544C] dark:text-[#9CA3AF] mt-1">
-                  {privacy.publicBundleClean
-                    ? 'Clean — 0 private files in public/, seed/, or data/. Safe to publish openly.'
-                    : `Warning: ${privacy.unexpectedPublicFiles.join(', ')}`}
-                </p>
-              </div>
-
-              <div className="p-2.5 rounded border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20">
-                <div className="font-semibold flex items-center gap-1.5">
-                  <Database className="w-3.5 h-3.5 text-emerald-600" />
-                  100% Stateless Server
-                </div>
-                <p className="text-[11px] text-[#57544C] dark:text-[#9CA3AF] mt-1">
-                  0 user records or audio stored on the shared server. Every visitor gets an isolated browser IndexedDB.
-                </p>
-              </div>
-
-              <div
-                className={`p-2.5 rounded border ${
-                  driveConnected
-                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20'
-                    : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20'
-                }`}
-              >
-                <div className="font-semibold flex items-center gap-1.5">
-                  <FolderLock className="w-3.5 h-3.5" />
-                  Stage 2: Private Google Drive Vault
-                </div>
-                <p className="text-[11px] text-[#57544C] dark:text-[#9CA3AF] mt-1">
-                  {driveConnected
-                    ? `Connected (${driveUser?.email || 'signed in'}) · drive.file least-privilege · in-memory token.`
-                    : 'Not signed in — connect Google Drive below to sync across your phone & computer.'}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* Local Browser IndexedDB Stats + Load Data Pack / Clear Local Cache */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#ECEAE2] dark:border-[#232830] text-xs">
-            <div className="text-[#57544C] dark:text-[#9CA3AF] font-mono text-[11px]">
-              This device (IndexedDB): {privacy?.localCache.wordCount ?? meta?.wordCount ?? 0}w ·{' '}
-              {privacy?.localCache.rootCount ?? meta?.rootCount ?? 0}r ·{' '}
-              {privacy?.localCache.transcriptCount ?? meta?.transcriptCount ?? 0} clips ·{' '}
-              {privacy?.localCache.stagingCount ?? meta?.stagingPendingCount ?? 0} staged ·{' '}
-              {privacy?.localCache.audioFileCount ?? 0} audio ({fmtBytes(privacy?.localCache.audioBytes ?? 0)})
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="h-7 px-2.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-medium inline-flex items-center gap-1.5 cursor-pointer">
-                <FolderUp className="w-3.5 h-3.5" />
-                {packBusy ? 'Importing…' : 'Load Local Private Data Pack'}
-                <input
-                  type="file"
-                  multiple
-                  accept=".yaml,.yml,.json"
-                  className="hidden"
-                  onChange={(e) => {
-                    if (e.target.files?.length) void handleDataPackFiles(e.target.files);
-                  }}
-                />
-              </label>
-
-              {!confirmWipe ? (
-                <button
-                  type="button"
-                  onClick={() => setConfirmWipe(true)}
-                  className="h-7 px-2.5 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> Clear Browser Cache
-                </button>
-              ) : (
-                <div className="inline-flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={wiping}
-                    onClick={() => void handleWipeLocalCache()}
-                    className="h-7 px-2.5 rounded bg-red-600 text-white font-medium cursor-pointer disabled:opacity-50"
-                  >
-                    {wiping ? 'Clearing…' : 'Confirm Clear'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmWipe(false)}
-                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* PRIMARY SYNC CARD: Private Google Drive Vault (Phone <-> Computer Sync) */}
-        <div className="p-4 rounded border border-[#0F5C6E]/40 dark:border-[#38BDF8]/30 bg-white dark:bg-[#16191D] space-y-3">
+    <div className="flex-1 min-h-0 overflow-y-auto p-3 md:p-4 bg-[#F6F5F0] dark:bg-[#111315]">
+      <div className="max-w-5xl mx-auto space-y-3">
+        {/* 1. Google Drive Sync */}
+        <section className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <HardDrive className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8]" />
-              <h2 className="text-sm font-semibold">
-                Private Google Drive Vault — Phone ↔ Computer Sync
-              </h2>
+              <h2 className="text-sm font-semibold">Google Drive Sync</h2>
+              <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E]">
+                {DRIVE_VAULT_FOLDER_NAME}/
+              </span>
             </div>
-            <span className="font-mono text-[11px] text-[#0F5C6E] dark:text-[#38BDF8]">
-              {DRIVE_VAULT_FOLDER_NAME}/
-            </span>
+
+            {meta && (
+              <div className="font-mono text-[11px] text-[#57544C] dark:text-[#9CA3AF] tabular-nums">
+                {meta.wordCount}w · {meta.rootCount}r · {meta.transcriptCount} clips · {meta.attestationCount} cuts ·{' '}
+                <span className={meta.github.dirtyCount ? 'text-[#B45309] dark:text-[#FBBF24] font-semibold' : ''}>
+                  {meta.github.dirtyCount} unsynced
+                </span>
+              </div>
+            )}
           </div>
 
           {!driveConnected ? (
-            <div className="p-3.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] space-y-3 text-xs">
-              <p className="text-[#57544C] dark:text-[#9CA3AF] leading-relaxed">
-                Sign in with your Google account to privately sync your Naghada lexicon, transcripts, voice recordings,
-                and cross-device staging drafts inside a dedicated folder in <strong>your own Google Drive</strong>.
-                This app requests least-privilege <code className="font-mono">drive.file</code> access — it can only see
-                and update files it creates inside <code className="font-mono">{DRIVE_VAULT_FOLDER_NAME}/</code>, never
-                the rest of your Drive.
-              </p>
-              <div className="flex flex-wrap items-center gap-3">
-                <GoogleSignInButton
-                  loading={driveAuthBusy}
-                  label="Sign in with Google to Connect Drive Vault"
-                  onClick={onConnectDrive}
-                />
-                <span className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">
-                  Your access token stays strictly in memory and clears on sign-out or page reload.
-                </span>
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#ECEAE2] dark:border-[#232830]">
+              <span className="text-[#57544C] dark:text-[#9CA3AF]">
+                Optional sync between local computer &amp; phone via private Drive folder.
+              </span>
+              <GoogleSignInButton
+                compact
+                loading={driveAuthBusy}
+                label="Connect Google Drive"
+                onClick={onConnectDrive}
+              />
             </div>
           ) : (
-            <div className="space-y-3 text-xs">
-              <div className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] flex flex-wrap items-center justify-between gap-2">
-                <div className="space-y-0.5 min-w-0">
-                  <div className="font-medium flex items-center gap-2">
-                    <span>Connected as {driveUser?.email || driveUser?.displayName}</span>
-                    {vaultInfo?.folderUrl && (
-                      <a
-                        href={vaultInfo.folderUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-[#0F5C6E] dark:text-[#38BDF8] hover:underline inline-flex items-center gap-1 font-normal"
-                      >
-                        Open Folder in Drive <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                  </div>
-                  <div className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E]">
+            <div className="space-y-2 pt-1.5 border-t border-[#ECEAE2] dark:border-[#232830]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                  <span className="font-sans font-medium text-xs">{driveUser?.email || driveUser?.displayName}</span>
+                  {vaultInfo?.folderUrl && (
+                    <a
+                      href={vaultInfo.folderUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[#0F5C6E] dark:text-[#38BDF8] hover:underline inline-flex items-center gap-0.5 font-sans"
+                    >
+                      Open <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                  <span className="text-[#6C6960] dark:text-[#8E959E]">
                     {vaultChecking
-                      ? 'Inspecting Google Drive Vault…'
+                      ? 'Checking…'
                       : vaultInfo?.exists
-                        ? `Vault found · ${vaultInfo.curatedFileCount} curated files · ${vaultInfo.audioFileCount} audio clip(s)${
-                            vaultInfo.hasWorkbench ? ' · workbench/ staging present' : ''
-                          }${vaultInfo.modifiedTime ? ` · updated ${new Date(vaultInfo.modifiedTime).toLocaleString()}` : ''}`
-                        : 'Vault folder not created yet — click Sync to Google Drive to create it.'}
-                  </div>
+                        ? `${vaultInfo.curatedFileCount} files · ${vaultInfo.audioFileCount} audio${
+                            vaultInfo.modifiedTime ? ` · ${new Date(vaultInfo.modifiedTime).toLocaleDateString()}` : ''
+                          }`
+                        : 'New vault'}
+                  </span>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={drivePullBusy}
+                    onClick={() => onPullFromDrive(includeWorkbenchSync)}
+                    className="h-7 px-2.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <CloudDownload className="w-3.5 h-3.5" />
+                    {drivePullBusy ? 'Pulling…' : 'Pull'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onRequestDriveSync}
+                    className="h-7 px-2.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    Sync{meta?.github.dirtyCount ? ` (${meta.github.dirtyCount})` : ''}
+                  </button>
                   <button
                     type="button"
                     disabled={vaultChecking}
                     onClick={() => void refreshDriveVault()}
-                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer"
+                    title="Refresh Drive status"
+                    className="h-7 w-7 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center justify-center cursor-pointer"
                   >
-                    <RefreshCw className={`w-3 h-3 ${vaultChecking ? 'animate-spin' : ''}`} /> Check Vault
+                    <RefreshCw className={`w-3.5 h-3.5 ${vaultChecking ? 'animate-spin' : ''}`} />
                   </button>
                   <button
                     type="button"
                     onClick={onDisconnectDrive}
-                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-red-500 hover:text-red-600 inline-flex items-center gap-1 cursor-pointer"
+                    title="Sign out"
+                    className="h-7 w-7 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-red-500 hover:text-red-600 inline-flex items-center justify-center cursor-pointer"
                   >
-                    <LogOut className="w-3 h-3" /> Sign Out
+                    <LogOut className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
 
-              {/* Cross-Device Private Workbench Option */}
-              <label className="p-2.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] flex items-start gap-2 cursor-pointer">
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[#57544C] dark:text-[#9CA3AF] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={includeWorkbenchSync}
                   onChange={(e) => onToggleIncludeWorkbench(e.target.checked)}
-                  className="mt-0.5 accent-[#0F5C6E]"
+                  className="accent-[#0F5C6E]"
                 />
-                <div className="space-y-0.5">
-                  <div className="font-medium flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8]" />
-                    <span>
-                      Sync private <code className="font-mono">workbench/</code> (staged drafts &amp; dismissed flags)
-                      between phone and computer
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">
-                    Saved separately in <code className="font-mono">workbench/staging.json</code> &amp;{' '}
-                    <code className="font-mono">workbench/dismissed.json</code> inside your private Drive folder so you
-                    can edit staged data from anywhere — while staying <strong>strictly excluded</strong> from curated
-                    exports, PDFs, CLDF archives, and GitHub backups.
-                  </p>
-                </div>
+                Include <code className="font-mono">workbench/</code> (staging &amp; dismissed)
               </label>
-
-              {/* Sync Actions */}
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={drivePullBusy}
-                  onClick={() => onPullFromDrive(includeWorkbenchSync)}
-                  className="h-8 px-3 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <CloudDownload className={`w-3.5 h-3.5 ${drivePullBusy ? 'animate-pulse' : ''}`} />
-                  {drivePullBusy ? 'Pulling from Drive…' : 'Pull Latest from Google Drive'}
-                </button>
-                <button
-                  type="button"
-                  onClick={onRequestDriveSync}
-                  className="h-8 px-3.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <CloudUpload className="w-3.5 h-3.5" />
-                  Sync to Google Drive…
-                  {meta?.github.dirtyCount ? ` (${meta.github.dirtyCount} local edits)` : ''}
-                </button>
-              </div>
-              <p className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">
-                Folder layout: <code className="font-mono">glossary/</code> (words.yaml, roots.yaml),{' '}
-                <code className="font-mono">studio/</code> (transcripts, attestations, speakers, igt, academic_meta),{' '}
-                <code className="font-mono">cldf/</code>, <code className="font-mono">audio/</code> (private voice clips),
-                and <code className="font-mono">workbench/</code> (private cross-device staging). You will always review
-                a confirmation summary before any Drive write.
-              </p>
             </div>
           )}
+        </section>
 
-          {/* Local Workspace Metrics */}
-          {meta && (
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1 font-mono text-xs">
-              <div className="p-2 rounded bg-[#FAF9F5] dark:bg-[#111315] border border-[#ECEAE2] dark:border-[#232830]">
-                <div className="text-[10px] text-[#6C6960]">WORDS</div>
-                <div className="text-base font-semibold">{meta.wordCount}</div>
-              </div>
-              <div className="p-2 rounded bg-[#FAF9F5] dark:bg-[#111315] border border-[#ECEAE2] dark:border-[#232830]">
-                <div className="text-[10px] text-[#6C6960]">ROOTS</div>
-                <div className="text-base font-semibold">{meta.rootCount}</div>
-              </div>
-              <div className="p-2 rounded bg-[#FAF9F5] dark:bg-[#111315] border border-[#ECEAE2] dark:border-[#232830]">
-                <div className="text-[10px] text-[#6C6960]">RECORDINGS</div>
-                <div className="text-base font-semibold">{meta.transcriptCount}</div>
-              </div>
-              <div className="p-2 rounded bg-[#FAF9F5] dark:bg-[#111315] border border-[#ECEAE2] dark:border-[#232830]">
-                <div className="text-[10px] text-[#6C6960]">AUDIO CUTS</div>
-                <div className="text-base font-semibold">{meta.attestationCount}</div>
-              </div>
-              <div className="p-2 rounded bg-[#FAF9F5] dark:bg-[#111315] border border-[#ECEAE2] dark:border-[#232830]">
-                <div className="text-[10px] text-[#6C6960]">UNSYNCED EDITS</div>
-                <div className="text-base font-semibold text-[#B45309] dark:text-[#FBBF24]">
-                  {meta.github.dirtyCount}
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Speakers, Provenance & Privacy Registry (ELDP / OLAC / CARE) */}
-        <div className="p-4 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-3">
+        {/* 2. One-Step Migrate & Import */}
+        <section className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Users className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8]" />
-              <h2 className="text-sm font-semibold">Speakers, Provenance &amp; Privacy Registry (ELDP / CARE)</h2>
+              <FolderUp className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8]" />
+              <h2 className="text-sm font-semibold">Migrate &amp; Import</h2>
+              <span className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">
+                YAML, JSON, staging, dismissed, WhatsApp .txt &amp; audio folders
+              </span>
             </div>
-            <span className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">
-              Controls <code className="font-mono">family_private</code> redaction in curated exports &amp; CLDF contributors
-            </span>
+            <div className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E] tabular-nums">
+              Cache: {privacy?.localCache.audioFileCount ?? 0} audio ({fmtBytes(privacy?.localCache.audioBytes ?? 0)})
+            </div>
           </div>
 
-          {speakers.length > 0 && (
-            <div className="divide-y divide-[#ECEAE2] dark:divide-[#232830] border border-[#E4E1D8] dark:border-[#252A30] rounded text-xs">
-              {speakers.map((sp) => (
-                <div key={sp.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <span className="font-semibold">{sp.name}</span>{' '}
-                    <span className="font-mono text-[10.5px] text-[#6C6960]">({sp.initials})</span>
-                    <span className="text-[#57544C] dark:text-[#9CA3AF] ml-2">
-                      {sp.role} · {sp.originPlace}
-                      {sp.birthYear ? ` · b. ${sp.birthYear}` : ''}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <select
-                      value={sp.accessTier}
-                      onChange={async (e) => {
-                        await api.saveSpeaker({ ...sp, accessTier: e.target.value as AccessTier });
-                        onRefreshBootstrap();
-                      }}
-                      className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315] text-[11px] font-mono"
-                    >
-                      <option value="family_private">family_private</option>
-                      <option value="academic">academic</option>
-                      <option value="public">public</option>
-                    </select>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await api.deleteSpeaker(sp.id);
-                        onRefreshBootstrap();
-                      }}
-                      className="p-1 text-[#8A867C] hover:text-red-600 cursor-pointer"
-                      title="Delete speaker"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 text-xs">
-            <input
-              value={newSpeaker.name}
-              onChange={(e) => setNewSpeaker((p) => ({ ...p, name: e.target.value }))}
-              placeholder="Speaker name (e.g. Grandma)"
-              className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
-            />
-            <input
-              value={newSpeaker.role}
-              onChange={(e) => setNewSpeaker((p) => ({ ...p, role: e.target.value }))}
-              placeholder="Role (Elder / Consultant)"
-              className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
-            />
-            <input
-              value={newSpeaker.birthYear}
-              onChange={(e) => setNewSpeaker((p) => ({ ...p, birthYear: e.target.value }))}
-              placeholder="Birth yr (1930s)"
-              className="sm:col-span-2 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
-            />
-            <select
-              value={newSpeaker.accessTier}
-              onChange={(e) => setNewSpeaker((p) => ({ ...p, accessTier: e.target.value as AccessTier }))}
-              className="sm:col-span-2 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315] font-mono text-[11px]"
-            >
-              <option value="family_private">family_private</option>
-              <option value="academic">academic</option>
-              <option value="public">public</option>
-            </select>
-            <button
-              type="button"
-              disabled={!newSpeaker.name.trim()}
-              onClick={() => void handleAddSpeaker()}
-              className="sm:col-span-2 h-7 px-2.5 rounded bg-[#0F5C6E] disabled:opacity-45 text-white font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" /> Add Speaker
-            </button>
-          </div>
-        </div>
-
-        {/* Academic & Archival Exports (100% Client-Side, Strictly Curated Corpus — Never Staging!) */}
-        <div className="p-4 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-semibold">Academic Exports &amp; Endangered-Language &quot;Forever Archive&quot;</h2>
-              <p className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">
-                Generated locally in your browser from curated entries only — <code className="font-mono">workbench/staging</code> and dismissed flags are never included.
-              </p>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <label className="h-7 px-2.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white font-medium inline-flex items-center gap-1.5 cursor-pointer">
+                <FolderUp className="w-3.5 h-3.5" />
+                {packBusy ? packProgress || 'Importing…' : 'Import Folder'}
+                <input
+                  type="file"
+                  multiple
+                  webkitdirectory=""
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) void handleMigrateFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+
+              <label className="h-7 px-2.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-medium inline-flex items-center gap-1.5 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" />
+                Select Files
+                <input
+                  type="file"
+                  multiple
+                  accept=".yaml,.yml,.json,.txt,.opus,.ogg,.mp3,.m4a,.wav,.webm,.aac,.flac,.wma,audio/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) void handleMigrateFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+
+              {packSummary && (
+                <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400">{packSummary}</span>
+              )}
             </div>
-            <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
+
+            {!confirmWipe ? (
+              <button
+                type="button"
+                onClick={() => setConfirmWipe(true)}
+                className="h-7 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" /> Clear Cache
+              </button>
+            ) : (
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={wiping}
+                  onClick={() => void handleWipeLocalCache()}
+                  className="h-7 px-2 rounded bg-red-600 text-white font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {wiping ? 'Clearing…' : 'Confirm Clear'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmWipe(false)}
+                  className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+
+          <details className="pt-1 border-t border-[#ECEAE2] dark:border-[#232830]">
+            <summary className="cursor-pointer text-[11px] font-medium text-[#57544C] dark:text-[#9CA3AF] hover:text-[#171614] dark:hover:text-white">
+              Paste raw words.yaml / roots.yaml
+            </summary>
+            <div className="mt-2 space-y-2">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                <textarea
+                  rows={4}
+                  value={wordsYaml}
+                  onChange={(e) => setWordsYaml(e.target.value)}
+                  placeholder="Paste words.yaml…"
+                  className="w-full p-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                />
+                <textarea
+                  rows={4}
+                  value={rootsYaml}
+                  onChange={(e) => setRootsYaml(e.target.value)}
+                  placeholder="Paste roots.yaml…"
+                  className="w-full p-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[11px] text-[#0F5C6E] dark:text-[#38BDF8]">
+                  {importPreview ? `${importPreview.wordsCount} words · ${importPreview.rootsCount} roots valid` : ''}
+                </span>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    disabled={!wordsYaml.trim() && !rootsYaml.trim()}
+                    onClick={async () => {
+                      try {
+                        const res = await api.importYaml({
+                          wordsYaml: wordsYaml || undefined,
+                          rootsYaml: rootsYaml || undefined,
+                          apply: false,
+                        });
+                        setImportPreview({ wordsCount: res.wordsCount, rootsCount: res.rootsCount });
+                      } catch (err) {
+                        onNotify(err instanceof Error ? err.message : 'YAML parse error', 'error');
+                      }
+                    }}
+                    className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] disabled:opacity-40 cursor-pointer"
+                  >
+                    Validate
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!wordsYaml.trim() && !rootsYaml.trim()}
+                    onClick={async () => {
+                      try {
+                        const res = await api.importYaml({
+                          wordsYaml: wordsYaml || undefined,
+                          rootsYaml: rootsYaml || undefined,
+                          apply: true,
+                        });
+                        setWordsYaml('');
+                        setRootsYaml('');
+                        setImportPreview(null);
+                        onRefreshBootstrap();
+                        await refreshPrivacy();
+                        onNotify(`Imported ${res.wordsCount}w · ${res.rootsCount}r`);
+                      } catch (err) {
+                        onNotify(err instanceof Error ? err.message : 'Import failed', 'error');
+                      }
+                    }}
+                    className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white font-medium disabled:opacity-40 cursor-pointer"
+                  >
+                    Apply
+                  </button>
+                </div>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        {/* 3. Dictionary Book & Exports */}
+        <section className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Dictionary Book &amp; Exports</h2>
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-[#57544C] dark:text-[#9CA3AF] cursor-pointer">
               <input
                 type="checkbox"
                 checked={excludePrivate}
                 onChange={(e) => setExcludePrivate(e.target.checked)}
+                className="accent-[#0F5C6E]"
               />
-              Exclude <code className="font-mono text-[11px]">family_private</code> speaker data in archive/ELAN exports
+              Exclude <code className="font-mono">family_private</code>
             </label>
           </div>
 
-          <div className="flex flex-wrap gap-2 text-xs">
-            <button
-              type="button"
-              onClick={() => runCuratedExport('words_yaml')}
-              className="h-8 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1.5 font-medium cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" /> Sorted words.yaml
-            </button>
-            <button
-              type="button"
-              onClick={() => runCuratedExport('roots_yaml')}
-              className="h-8 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1.5 font-medium cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" /> Sorted roots.yaml
-            </button>
+          <div className="flex flex-wrap gap-1.5">
             <button
               type="button"
               onClick={() => runCuratedExport('latex')}
-              className="h-8 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1.5 font-medium cursor-pointer"
+              className="h-7 px-2.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white inline-flex items-center gap-1.5 font-medium cursor-pointer"
             >
-              <FileCode2 className="w-3.5 h-3.5" /> Readable XeLaTeX (.tex)
-            </button>
-            <button
-              type="button"
-              onClick={() => runCuratedExport('lift')}
-              className="h-8 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1.5 font-medium cursor-pointer"
-            >
-              <BookMarked className="w-3.5 h-3.5" /> SIL FieldWorks LIFT (.lift)
-            </button>
-            <button
-              type="button"
-              onClick={() => runCuratedExport('bibtex')}
-              className="h-8 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1.5 font-medium cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" /> BibTeX (.bib)
-            </button>
-            <button
-              type="button"
-              onClick={() => runCuratedExport('citation_cff')}
-              className="h-8 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1.5 font-medium cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" /> CITATION.cff
-            </button>
-            <button
-              type="button"
-              onClick={() => runCuratedExport('archive_json')}
-              className="h-8 px-3 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 inline-flex items-center gap-1.5 font-medium cursor-pointer"
-            >
-              <Archive className="w-3.5 h-3.5" /> CLDF / JSON-LD Forever Archive
+              <FileCode2 className="w-3.5 h-3.5" /> Full XeLaTeX Book (.tex)
             </button>
             <button
               type="button"
               onClick={() => window.print()}
-              className="h-8 px-3 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white inline-flex items-center gap-1.5 font-medium cursor-pointer"
+              className="h-7 px-2.5 rounded bg-[#171614] dark:bg-white text-white dark:text-[#171614] inline-flex items-center gap-1.5 font-medium cursor-pointer"
             >
-              <Printer className="w-3.5 h-3.5" /> Print Readable PDF Dictionary
+              <Printer className="w-3.5 h-3.5" /> Print / Save PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => runCuratedExport('words_yaml')}
+              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3 h-3" /> words.yaml
+            </button>
+            <button
+              type="button"
+              onClick={() => runCuratedExport('roots_yaml')}
+              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3 h-3" /> roots.yaml
+            </button>
+            <button
+              type="button"
+              onClick={() => runCuratedExport('lift')}
+              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <BookMarked className="w-3 h-3" /> LIFT (.lift)
+            </button>
+            <button
+              type="button"
+              onClick={() => runCuratedExport('archive_json')}
+              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Archive className="w-3 h-3" /> CLDF Archive (.json)
+            </button>
+            <button
+              type="button"
+              onClick={() => runCuratedExport('bibtex')}
+              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3 h-3" /> BibTeX
+            </button>
+            <button
+              type="button"
+              onClick={() => runCuratedExport('citation_cff')}
+              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3 h-3" /> CITATION.cff
             </button>
           </div>
 
           {transcripts.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#ECEAE2] dark:border-[#232830] text-xs">
-              <span className="text-[#57544C] dark:text-[#9CA3AF]">
-                ELAN Archival Transcript (.eaf with Leipzig IGT tiers):
-              </span>
+            <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#ECEAE2] dark:border-[#232830]">
+              <span className="text-[11px] text-[#57544C] dark:text-[#9CA3AF]">ELAN (.eaf):</span>
               <select
                 value={elanRecId}
                 onChange={(e) => setElanRecId(e.target.value)}
-                className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                className="h-7 px-2 max-w-xs truncate rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
               >
                 {transcripts.map((t) => (
                   <option key={t.id} value={t.id}>
@@ -747,250 +742,227 @@ export function SyncExportView({
               <button
                 type="button"
                 onClick={() => runCuratedExport('elan')}
-                className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer"
+                className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer"
               >
                 <Download className="w-3 h-3" /> Download .eaf
               </button>
             </div>
           )}
-        </div>
+        </section>
 
-        {/* Manual YAML Upload / Paste Import */}
-        <div className="p-4 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-3">
-          <h2 className="text-sm font-semibold">Import Local YAML Files (With Validation Preview)</h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="font-mono">words.yaml</span>
-                <label className="text-[#0F5C6E] dark:text-[#38BDF8] cursor-pointer inline-flex items-center gap-1">
-                  <Upload className="w-3 h-3" /> Choose file
-                  <input
-                    type="file"
-                    accept=".yaml,.yml,.txt"
-                    className="hidden"
-                    onChange={async (e) => {
-                      const f = e.target.files?.[0];
-                      if (f) setWordsYaml(await f.text());
-                    }}
-                  />
-                </label>
-              </div>
-              <textarea
-                rows={4}
-                value={wordsYaml}
-                onChange={(e) => setWordsYaml(e.target.value)}
-                placeholder="Paste or load words.yaml…"
-                className="w-full p-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
-              />
+        {/* 4. Speakers Registry */}
+        <section className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8]" />
+              <h2 className="text-sm font-semibold">Speakers</h2>
+              <span className="font-mono text-[11px] text-[#6C6960] tabular-nums">{speakers.length}</span>
             </div>
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="font-mono">roots.yaml</span>
-                <label className="text-[#0F5C6E] dark:text-[#38BDF8] cursor-pointer inline-flex items-center gap-1">
-                  <Upload className="w-3 h-3" /> Choose file
-                  <input
-                    type="file"
-                    accept=".yaml,.yml,.txt"
-                    className="hidden"
-                    onChange={async (e) => {
-                      const f = e.target.files?.[0];
-                      if (f) setRootsYaml(await f.text());
-                    }}
-                  />
-                </label>
-              </div>
-              <textarea
-                rows={4}
-                value={rootsYaml}
-                onChange={(e) => setRootsYaml(e.target.value)}
-                placeholder="Paste or load roots.yaml…"
-                className="w-full p-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
-              />
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <div>
-              {importPreview && (
-                <span className="text-[#0F5C6E] dark:text-[#38BDF8] font-mono">
-                  Validated: {importPreview.wordsCount} words, {importPreview.rootsCount} roots ready to import.
-                </span>
-              )}
-            </div>
-            <div className="flex gap-2">
+            {speakersNeedCleanup && (
               <button
                 type="button"
-                disabled={!wordsYaml.trim() && !rootsYaml.trim()}
-                onClick={async () => {
-                  try {
-                    const res = await api.importYaml({
-                      wordsYaml: wordsYaml || undefined,
-                      rootsYaml: rootsYaml || undefined,
-                      apply: false,
-                    });
-                    setImportPreview({ wordsCount: res.wordsCount, rootsCount: res.rootsCount });
-                  } catch (err) {
-                    onNotify(err instanceof Error ? err.message : 'YAML parse error', 'error');
-                  }
-                }}
-                className="h-7 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] disabled:opacity-40 cursor-pointer"
+                disabled={cleaningSpeakers}
+                onClick={() => void handleCleanSpeakers()}
+                className="h-7 px-2 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
               >
-                Validate YAML
+                <Sparkles className="w-3 h-3" />
+                {cleaningSpeakers ? 'Cleaning…' : 'Clean Duplicates & Initials'}
               </button>
-              <button
-                type="button"
-                disabled={!wordsYaml.trim() && !rootsYaml.trim()}
-                onClick={async () => {
-                  try {
-                    const res = await api.importYaml({
-                      wordsYaml: wordsYaml || undefined,
-                      rootsYaml: rootsYaml || undefined,
-                      apply: true,
-                    });
-                    setWordsYaml('');
-                    setRootsYaml('');
-                    setImportPreview(null);
-                    onRefreshBootstrap();
-                    await refreshPrivacy();
-                    onNotify(`Imported ${res.wordsCount} words & ${res.rootsCount} roots (undoable)`);
-                  } catch (err) {
-                    onNotify(err instanceof Error ? err.message : 'Import failed', 'error');
-                  }
-                }}
-                className="h-7 px-3 rounded bg-[#0F5C6E] text-white font-medium disabled:opacity-40 cursor-pointer"
-              >
-                Apply Import
-              </button>
-            </div>
+            )}
           </div>
-        </div>
 
-        {/* Three-Pillar Setup & Cross-OS Install Guide (Data -> Drive · Keys -> Local · Studio -> GitHub) */}
-        <details className="p-4 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D]">
-          <summary className="cursor-pointer flex flex-wrap items-center justify-between gap-2 text-sm font-semibold">
-            <span className="inline-flex items-center gap-2">
-              <Laptop className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8]" />
-              Three-Pillar Setup &amp; Cross-OS App Guide (Fedora Linux · Render · Vercel · Phone)
-            </span>
-            <span className="font-mono text-[11px] font-normal text-[#6C6960] dark:text-[#8E959E]">
-              {pwa.isInstalled ? 'Installed App' : pwa.isInstallable ? 'Ready to Install' : 'Web App'} ·{' '}
-              {isOnline ? 'Online' : 'Offline Mode'}
-            </span>
-          </summary>
+          {speakers.length > 0 && (
+            <div className="divide-y divide-[#ECEAE2] dark:divide-[#232830] border border-[#E4E1D8] dark:border-[#252A30] rounded">
+              {speakers.map((sp) => {
+                const isEditing = editingSpeakerId === sp.id && editSpeaker;
+                if (isEditing) {
+                  return (
+                    <div key={sp.id} className="p-2.5 bg-[#FAF9F5] dark:bg-[#111315] space-y-1.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+                        <input
+                          value={editSpeaker.name}
+                          onChange={(e) => setEditSpeaker((p) => (p ? { ...p, name: e.target.value } : p))}
+                          placeholder="Speaker name"
+                          className="sm:col-span-4 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
+                        />
+                        <input
+                          value={editSpeaker.initials}
+                          onChange={(e) => setEditSpeaker((p) => (p ? { ...p, initials: e.target.value } : p))}
+                          placeholder="Initials"
+                          maxLength={6}
+                          className="sm:col-span-2 h-7 px-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
+                        />
+                        <input
+                          value={editSpeaker.role}
+                          onChange={(e) => setEditSpeaker((p) => (p ? { ...p, role: e.target.value } : p))}
+                          placeholder="Role"
+                          className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
+                        />
+                        <input
+                          value={editSpeaker.birthYear}
+                          onChange={(e) => setEditSpeaker((p) => (p ? { ...p, birthYear: e.target.value } : p))}
+                          placeholder="Birth yr"
+                          className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5">
+                        <input
+                          value={editSpeaker.originPlace}
+                          onChange={(e) => setEditSpeaker((p) => (p ? { ...p, originPlace: e.target.value } : p))}
+                          placeholder="Origin place"
+                          className="sm:col-span-4 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
+                        />
+                        <select
+                          value={editSpeaker.consentStatus}
+                          onChange={(e) =>
+                            setEditSpeaker((p) =>
+                              p ? { ...p, consentStatus: e.target.value as SpeakerProfile['consentStatus'] } : p,
+                            )
+                          }
+                          className="sm:col-span-3 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D] font-mono text-[11px]"
+                        >
+                          <option value="family_archive_only">family_archive_only</option>
+                          <option value="recorded_verbal">recorded_verbal</option>
+                          <option value="written">written</option>
+                          <option value="pending">pending</option>
+                        </select>
+                        <select
+                          value={editSpeaker.accessTier}
+                          onChange={(e) =>
+                            setEditSpeaker((p) => (p ? { ...p, accessTier: e.target.value as AccessTier } : p))
+                          }
+                          className="sm:col-span-2 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D] font-mono text-[11px]"
+                        >
+                          <option value="family_private">family_private</option>
+                          <option value="academic">academic</option>
+                          <option value="public">public</option>
+                        </select>
+                        <input
+                          value={editSpeaker.notes}
+                          onChange={(e) => setEditSpeaker((p) => (p ? { ...p, notes: e.target.value } : p))}
+                          placeholder="Notes"
+                          className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
+                        />
+                      </div>
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingSpeakerId(null);
+                            setEditSpeaker(null);
+                          }}
+                          className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" /> Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!editSpeaker.name.trim()}
+                          onClick={() => void handleSaveEditSpeaker()}
+                          className="h-6 px-2.5 rounded bg-[#0F5C6E] disabled:opacity-45 text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="w-3 h-3" /> Save
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
 
-          <div className="mt-3 pt-3 border-t border-[#ECEAE2] dark:border-[#232830] space-y-3 text-xs">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-              <div className="p-2.5 rounded border border-[#ECEAE2] dark:border-[#232830] bg-[#FAF9F5] dark:bg-[#111315] space-y-1">
-                <div className="font-semibold flex items-center gap-1.5 text-[#0F5C6E] dark:text-[#38BDF8]">
-                  <HardDrive className="w-3.5 h-3.5" /> 1. Data → Google Drive
-                </div>
-                <p className="text-[11px] text-[#57544C] dark:text-[#9CA3AF]">
-                  Your Naghada dictionary, transcripts, audio clips, and <code className="font-mono">workbench/</code>{' '}
-                  staging live privately in IndexedDB + your Google Drive Vault—never in GitHub.
-                </p>
-              </div>
-              <div className="p-2.5 rounded border border-[#ECEAE2] dark:border-[#232830] bg-[#FAF9F5] dark:bg-[#111315] space-y-1">
-                <div className="font-semibold flex items-center gap-1.5 text-[#0F5C6E] dark:text-[#38BDF8]">
-                  <KeyRound className="w-3.5 h-3.5" /> 2. API Keys → Strictly Local
-                </div>
-                <p className="text-[11px] text-[#57544C] dark:text-[#9CA3AF]">
-                  Put <code className="font-mono">GEMINI_API_KEY</code> (and optional Groq/other keys) in your gitignored{' '}
-                  <code className="font-mono">.env</code> on Fedora or Render/Vercel Environment Variables. Never in Git
-                  or Drive.
-                </p>
-              </div>
-              <div className="p-2.5 rounded border border-[#ECEAE2] dark:border-[#232830] bg-[#FAF9F5] dark:bg-[#111315] space-y-1">
-                <div className="font-semibold flex items-center gap-1.5 text-[#0F5C6E] dark:text-[#38BDF8]">
-                  <GitBranch className="w-3.5 h-3.5" /> 3. Studio → Public GitHub
-                </div>
-                <p className="text-[11px] text-[#57544C] dark:text-[#9CA3AF]">
-                  Edit the studio code from Fedora, VS Code, or AI Studio. Push to <code className="font-mono">main</code>{' '}
-                  to auto-update Render/Vercel and every installed device.
-                </p>
-              </div>
+                return (
+                  <div key={sp.id} className="px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-semibold">{sp.name}</span>{' '}
+                      <span className="font-mono text-[10.5px] text-[#6C6960]">({sp.initials})</span>
+                      <span className="text-[#57544C] dark:text-[#9CA3AF] ml-2">
+                        {sp.role} · {sp.originPlace}
+                        {sp.birthYear ? ` · b. ${sp.birthYear}` : ''}
+                      </span>
+                      {sp.notes && <span className="text-[#8A867C] ml-2">— {sp.notes}</span>}
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <select
+                        value={sp.accessTier}
+                        onChange={async (e) => {
+                          await api.saveSpeaker({ ...sp, accessTier: e.target.value as AccessTier });
+                          onRefreshBootstrap();
+                        }}
+                        className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315] text-[11px] font-mono"
+                      >
+                        <option value="family_private">family_private</option>
+                        <option value="academic">academic</option>
+                        <option value="public">public</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => handleStartEditSpeaker(sp)}
+                        className="p-1 text-[#6C6960] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] cursor-pointer"
+                        title="Edit speaker"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.deleteSpeaker(sp.id);
+                          onRefreshBootstrap();
+                        }}
+                        className="p-1 text-[#8A867C] hover:text-red-600 cursor-pointer"
+                        title="Delete speaker"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
+          )}
 
-            {/* Fedora Linux / Desktop Local Quickstart */}
-            <div className="p-3 rounded border border-[#ECEAE2] dark:border-[#232830] bg-[#FAF9F5] dark:bg-[#111315] space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold inline-flex items-center gap-1.5">
-                  <Terminal className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8]" />
-                  Run Locally on Fedora Linux (or macOS / Windows) with Local <code className="font-mono">.env</code>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(
-                      'cp .env.example .env\n# Edit .env and add your GEMINI_API_KEY (never committed to Git)\nnpm install\nnpm run dev',
-                    );
-                    setCopiedFedoraCmd(true);
-                    setTimeout(() => setCopiedFedoraCmd(false), 1800);
-                  }}
-                  className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                >
-                  {copiedFedoraCmd ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-                  {copiedFedoraCmd ? 'Copied' : 'Copy commands'}
-                </button>
-              </div>
-              <pre className="p-2 rounded bg-white dark:bg-[#16191D] border border-[#E4E1D8] dark:border-[#252A30] overflow-x-auto font-mono text-[11px] leading-relaxed">
-{`cp .env.example .env
-# Edit .env with your GEMINI_API_KEY (gitignored — stays on your machine)
-npm install
-npm run dev`}
-              </pre>
-            </div>
-
-            {/* Auto-Deploy + Cross-OS Install Notes */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              <div className="p-3 rounded border border-[#ECEAE2] dark:border-[#232830] bg-[#FAF9F5] dark:bg-[#111315] space-y-1.5">
-                <div className="font-semibold">Auto-Deploy from GitHub (Phone &amp; Any Computer)</div>
-                <ul className="text-[11px] text-[#57544C] dark:text-[#9CA3AF] space-y-1 list-disc list-inside">
-                  <li>
-                    <strong>Render (Recommended)</strong>: New → Blueprint from your GitHub repo (uses{' '}
-                    <code className="font-mono">render.yaml</code>; supports full 45 MB audio uploads).
-                  </li>
-                  <li>
-                    <strong>Vercel</strong>: Import GitHub repo (uses <code className="font-mono">vercel.json</code> +{' '}
-                    <code className="font-mono">api/index.ts</code>; ~4.5 MB serverless upload cap).
-                  </li>
-                  <li>
-                    <strong>One-time Firebase step</strong>: Add your live Render/Vercel domain under{' '}
-                    <em>Firebase Console → Authentication → Settings → Authorized domains</em> so Google Drive sign-in
-                    works there (<code className="font-mono">localhost</code> is already allowed).
-                  </li>
-                </ul>
-              </div>
-
-              <div className="p-3 rounded border border-[#ECEAE2] dark:border-[#232830] bg-[#FAF9F5] dark:bg-[#111315] space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold">Install on Every OS (Offline PWA)</span>
-                  {pwa.isInstallable && (
-                    <button
-                      type="button"
-                      onClick={() => void pwa.install()}
-                      className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Download className="w-3 h-3" /> Install Now
-                    </button>
-                  )}
-                </div>
-                <ul className="text-[11px] text-[#57544C] dark:text-[#9CA3AF] space-y-1 list-disc list-inside">
-                  <li>
-                    <strong>Fedora Linux / macOS / Windows</strong>: Open in Chrome, Chromium, Brave, or Edge and click{' '}
-                    <strong>Install</strong> in the top bar. Firefox works seamlessly in-browser with full offline
-                    IndexedDB editing.
-                  </li>
-                  <li>
-                    <strong>Android</strong>: Open in Chrome → tap <strong>Install</strong> in the top bar.
-                  </li>
-                  <li>
-                    <strong>iOS (iPhone / iPad)</strong>: Open in Safari → tap <strong>Share → Add to Home Screen</strong>.
-                  </li>
-                </ul>
-              </div>
-            </div>
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 pt-0.5">
+            <input
+              value={newSpeaker.name}
+              onChange={(e) => setNewSpeaker((p) => ({ ...p, name: e.target.value }))}
+              placeholder="Name"
+              className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+            />
+            <input
+              value={newSpeaker.initials}
+              onChange={(e) => setNewSpeaker((p) => ({ ...p, initials: e.target.value }))}
+              placeholder="Initials"
+              maxLength={6}
+              className="sm:col-span-1 h-7 px-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+            />
+            <input
+              value={newSpeaker.originPlace}
+              onChange={(e) => setNewSpeaker((p) => ({ ...p, originPlace: e.target.value }))}
+              placeholder="Origin place"
+              className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+            />
+            <input
+              value={newSpeaker.notes}
+              onChange={(e) => setNewSpeaker((p) => ({ ...p, notes: e.target.value }))}
+              placeholder="Notes"
+              className="sm:col-span-2 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+            />
+            <select
+              value={newSpeaker.accessTier}
+              onChange={(e) => setNewSpeaker((p) => ({ ...p, accessTier: e.target.value as AccessTier }))}
+              className="sm:col-span-1 h-7 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315] font-mono text-[11px]"
+            >
+              <option value="family_private">private</option>
+              <option value="academic">academic</option>
+              <option value="public">public</option>
+            </select>
+            <button
+              type="button"
+              disabled={!newSpeaker.name.trim()}
+              onClick={() => void handleAddSpeaker()}
+              className="sm:col-span-2 h-7 px-2 rounded bg-[#0F5C6E] disabled:opacity-45 text-white font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add
+            </button>
           </div>
-        </details>
+        </section>
       </div>
     </div>
   );

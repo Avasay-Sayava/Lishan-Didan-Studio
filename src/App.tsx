@@ -6,13 +6,13 @@ import {
   Cpu,
   HardDrive,
   Headphones,
+  Inbox,
   Keyboard,
   LogOut,
   Mic,
   Moon,
   Redo2,
   Search,
-  ShieldCheck,
   Sun,
   Undo2,
   Upload,
@@ -62,7 +62,7 @@ import { DriveConfirmModal } from './components/DriveConfirmModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
-type TabId = 'glossary' | 'transcripts' | 'grandma' | 'detectors' | 'sync';
+type TabId = 'glossary' | 'transcripts' | 'staging' | 'grandma' | 'sync';
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('glossary');
@@ -71,7 +71,7 @@ export default function App() {
   const [globalSearch, setGlobalSearch] = useState('');
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
 
-  // Per-User Google Drive Vault State (access token strictly in JS memory, never localStorage!)
+  // Per-User Google Drive Vault State (access token strictly in JS memory, never localStorage)
   const [driveUser, setDriveUser] = useState<DriveUserInfo | null>(null);
   const [driveConnected, setDriveConnected] = useState(false);
   const [driveAuthBusy, setDriveAuthBusy] = useState(false);
@@ -97,6 +97,7 @@ export default function App() {
   const [igtList, setIgtList] = useState<IgtGloss[]>([]);
   const [entryMeta, setEntryMeta] = useState<EntryAcademicMeta[]>([]);
   const [coverage, setCoverage] = useState<CoverageReport | null>(null);
+  const [aiEnabled, setAiEnabled] = useState(false);
   const [aiProviders, setAiProviders] = useState<AIProviderStatus[]>([]);
   const [aiSettings, setAiSettings] = useState<AISettings | null>(null);
   const [jobs, setJobs] = useState<BatchJobStatus[]>([]);
@@ -107,7 +108,6 @@ export default function App() {
     segmentId?: string;
     startSec?: number;
   } | null>(null);
-  const [localAudioMap, setLocalAudioMap] = useState<Map<string, string>>(new Map());
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'error' } | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -139,11 +139,12 @@ export default function App() {
         setIgtList(data.igt || []);
         setEntryMeta(data.entryMeta || []);
         setCoverage(data.coverage || null);
+        setAiEnabled(Boolean(data.aiEnabled));
         setAiProviders(data.ai.providers);
         setAiSettings(data.ai.settings);
         setJobs(data.jobs);
       } catch (err) {
-        notify(err instanceof Error ? err.message : 'Failed to load local workspace', 'error');
+        notify(err instanceof Error ? err.message : 'Failed to load workspace', 'error');
       } finally {
         if (!silent) setLoading(false);
       }
@@ -151,7 +152,6 @@ export default function App() {
     [notify],
   );
 
-  // Initialize open public tool immediately with per-user IndexedDB + Google Auth listener
   useEffect(() => {
     void loadBootstrap();
     const unsubJobs = subscribeClientJobs((nextJobs) => {
@@ -168,7 +168,6 @@ export default function App() {
     };
   }, [loadBootstrap]);
 
-  // Recompute sync plan when workbench checkbox toggles inside confirmation modal
   useEffect(() => {
     if (syncModalOpen && syncSnapshot) {
       const isNewVault = !localStore.getState().driveFolderId;
@@ -182,7 +181,7 @@ export default function App() {
       const { user } = await signInWithGoogleDrive();
       setDriveUser(user);
       setDriveConnected(true);
-      notify(`Connected Google Drive Vault (${user.email || user.displayName || 'signed in'})`);
+      notify(`Drive connected (${user.email || user.displayName || 'signed in'})`);
       return true;
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Google sign-in failed', 'error');
@@ -196,10 +195,9 @@ export default function App() {
     await signOutGoogleDrive();
     setDriveUser(null);
     setDriveConnected(false);
-    notify('Signed out of Google Drive (in-memory token cleared)');
+    notify('Signed out of Google Drive');
   };
 
-  // Pull latest curated corpus + private cross-device workbench from user's Google Drive Vault
   const handlePullFromDrive = async (includeWorkbench = true) => {
     if (!getDriveAccessToken()) {
       const ok = await handleConnectDrive();
@@ -211,18 +209,17 @@ export default function App() {
       await localStore.applyDrivePull(res);
       await loadBootstrap(true);
       notify(
-        `Loaded from Google Drive: ${res.words?.length ?? 0} words, ${res.roots?.length ?? 0} roots, ${res.transcripts?.length ?? 0} clips${
+        `Loaded from Drive: ${res.words?.length ?? 0}w, ${res.roots?.length ?? 0}r, ${res.transcripts?.length ?? 0} clips${
           includeWorkbench && res.staging ? `, ${res.staging.length} staged` : ''
         }`,
       );
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to pull from Google Drive', 'error');
+      notify(err instanceof Error ? err.message : 'Drive pull failed', 'error');
     } finally {
       setDrivePullBusy(false);
     }
   };
 
-  // Open mandatory confirmation modal BEFORE any write/upload to Google Drive
   const handleRequestDriveSync = async () => {
     if (!getDriveAccessToken()) {
       const ok = await handleConnectDrive();
@@ -235,7 +232,7 @@ export default function App() {
       snapshot.transcripts.length === 0 &&
       snapshot.staging.length === 0
     ) {
-      notify('Your local workspace is empty — pull from Google Drive or import files before syncing.', 'error');
+      notify('Workspace is empty — pull from Drive or import files first.', 'error');
       return;
     }
     const isNewVault = !localStore.getState().driveFolderId;
@@ -248,7 +245,7 @@ export default function App() {
   const handleConfirmDriveSync = async () => {
     if (!syncSnapshot) return;
     setSyncBusy(true);
-    setSyncProgress('Connecting to Naghada Lishan Didan Vault…');
+    setSyncProgress('Connecting to Drive…');
     try {
       const result = await executeDriveSync(syncSnapshot, includeWorkbenchSync, (step: string) =>
         setSyncProgress(step),
@@ -258,8 +255,8 @@ export default function App() {
       setSyncModalOpen(false);
       const audioUploadedCount = Object.keys(result.uploadedAudio).length;
       notify(
-        `Synced your private Google Drive Vault${
-          audioUploadedCount ? ` (+ ${audioUploadedCount} audio clip${audioUploadedCount > 1 ? 's' : ''})` : ''
+        `Synced to Google Drive${
+          audioUploadedCount ? ` (+${audioUploadedCount} audio)` : ''
         }`,
       );
     } catch (err) {
@@ -270,7 +267,6 @@ export default function App() {
     }
   };
 
-  // Theme class sync
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     localStorage.setItem('naghada_theme', dark ? 'dark' : 'light');
@@ -280,14 +276,12 @@ export default function App() {
     localStorage.setItem('naghada_diacritics', showDiacritics ? '1' : '0');
   }, [showDiacritics]);
 
-  // Track last focused input globally so DiacriticBar works EVERYWHERE
   useEffect(() => {
     const onFocusIn = (e: FocusEvent) => trackFocusElement(e.target);
     document.addEventListener('focusin', onFocusIn, true);
     return () => document.removeEventListener('focusin', onFocusIn, true);
   }, []);
 
-  // Global shortcuts: `/` focuses search, `Cmd/Ctrl+Z` Undo, `Cmd/Ctrl+Shift+Z` Redo
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -320,61 +314,16 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [loadBootstrap, notify]);
 
-  const handleAttachLocalFiles = (files: FileList) => {
-    const next = new Map(localAudioMap);
-    let added = 0;
-    for (const f of Array.from(files)) {
-      const url = URL.createObjectURL(f);
-      next.set(f.name.toLowerCase(), url);
-      next.set(f.name.replace(/\.[^.]+$/, '').toLowerCase(), url);
-      added++;
-    }
-    setLocalAudioMap(next);
-    notify(`Attached ${added} browser-local audio file${added > 1 ? 's' : ''} (stays private in your browser)`);
-  };
-
-  // Play exact millisecond slice of a form-exact attestation (IndexedDB Blob, session file, or Drive audio/)
   const handlePlayAttestation = async (att: Attestation) => {
     const rec = transcripts.find((t) => t.id === att.recordingId);
-    let playableSrc = '';
-
-    // 1. Check session-attached local files
-    const keys = [
-      att.audioFilename,
-      att.recordingId,
-      rec?.local_filename,
-      rec?.audio_url ? decodeURIComponent(rec.audio_url.split('/').pop() || '') : '',
-    ].filter(Boolean) as string[];
-    for (const k of keys) {
-      const lk = k.toLowerCase();
-      if (localAudioMap.has(lk)) {
-        playableSrc = localAudioMap.get(lk)!;
-        break;
-      }
-      for (const [mk, mu] of localAudioMap.entries()) {
-        if (mk.includes(lk) || lk.includes(mk.replace(/\.[^.]+$/, ''))) {
-          playableSrc = mu;
-          break;
-        }
-      }
-      if (playableSrc) break;
-    }
-
-    // 2. Resolve from private IndexedDB Blob or stream on demand from user's Google Drive Vault
-    if (!playableSrc) {
-      const resolved = await resolvePlayableAudio({
-        audioUrl: att.audioUrl || rec?.audio_url,
-        filename: att.audioFilename || rec?.local_filename,
-        driveFileId: att.driveFileId || rec?.driveFileId,
-      });
-      if (resolved) playableSrc = resolved;
-    }
+    const playableSrc = await resolvePlayableAudio({
+      audioUrl: att.audioUrl || rec?.audio_url,
+      filename: att.audioFilename || rec?.local_filename,
+      driveFileId: att.driveFileId || rec?.driveFileId,
+    });
 
     if (!playableSrc) {
-      notify(
-        `Audio clip for "${att.recordingId}" isn't cached yet — connect Google Drive or attach audio in Transcripts.`,
-        'error',
-      );
+      notify(`Audio missing for "${att.recordingId}" — attach audio folder in Audio or Sync.`, 'error');
       return;
     }
 
@@ -394,41 +343,38 @@ export default function App() {
     }
   };
 
-  const navTabs: Array<{ id: TabId; label: string; shortLabel: string; icon: typeof BookOpen; badge?: number }> = [
-    { id: 'glossary', label: 'Glossary', shortLabel: 'Glossary', icon: BookOpen },
-    { id: 'transcripts', label: 'Transcripts', shortLabel: 'Audio', icon: Headphones },
-    { id: 'grandma', label: 'Ask Grandma', shortLabel: 'Grandma', icon: Mic },
+  const navTabs: Array<{ id: TabId; label: string; icon: typeof BookOpen; badge?: number }> = [
+    { id: 'glossary', label: 'Glossary', icon: BookOpen },
+    { id: 'transcripts', label: 'Audio', icon: Headphones },
     {
-      id: 'detectors',
-      label: 'Detectors & Staging',
-      shortLabel: 'Fix',
-      icon: ShieldCheck,
+      id: 'staging',
+      label: 'Staging',
+      icon: Inbox,
       badge: meta?.stagingPendingCount || undefined,
     },
+    { id: 'grandma', label: 'Grandma', icon: Mic },
     {
       id: 'sync',
-      label: 'Drive & Export',
-      shortLabel: 'Drive',
+      label: 'Sync',
       icon: HardDrive,
       badge: meta?.github.dirtyCount || undefined,
     },
   ];
 
-  const isEmptyVault = !loading && words.length === 0 && roots.length === 0 && transcripts.length === 0;
+  const isEmptyWorkspace = !loading && words.length === 0 && roots.length === 0 && transcripts.length === 0;
 
   return (
     <div className="h-screen flex flex-col overflow-hidden bg-[#F6F5F0] dark:bg-[#111315] text-[#171614] dark:text-[#ECEEEB]">
       <audio ref={sliceAudioRef} className="hidden" />
 
-      {/* Compact 3-Zone 44px Top Bar */}
+      {/* Compact 44px Header */}
       <header className="no-print h-11 px-3 border-b border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#15181C] flex items-center justify-between gap-2 shrink-0">
-        {/* Zone 1: Brand + Desktop Navigation */}
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2 shrink-0">
             <span className="font-semibold text-sm tracking-tight text-[#0F5C6E] dark:text-[#38BDF8] whitespace-nowrap">
               Naghada LD
             </span>
-            <span className="hidden xl:inline font-mono text-[10.5px] text-[#8A867C]">
+            <span className="hidden xl:inline font-mono text-[10.5px] text-[#8A867C] tabular-nums">
               {meta ? `${meta.wordCount}w · ${meta.rootCount}r` : ''}
             </span>
           </div>
@@ -452,7 +398,7 @@ export default function App() {
                   <span>{t.label}</span>
                   {t.badge ? (
                     <span
-                      className={`font-mono text-[10px] px-1 rounded ${
+                      className={`font-mono text-[10px] px-1 rounded tabular-nums ${
                         active
                           ? 'bg-white/20 text-white'
                           : 'bg-[#EFECE3] dark:bg-[#252A32] text-[#0F5C6E] dark:text-[#38BDF8]'
@@ -467,7 +413,7 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Zone 2: Global Search (/) */}
+        {/* Global Search (/) */}
         <div className="flex-1 max-w-xs relative">
           <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-[#8A867C]" />
           <input
@@ -477,7 +423,7 @@ export default function App() {
               setGlobalSearch(e.target.value);
               if (tab !== 'glossary' && e.target.value.trim()) setTab('glossary');
             }}
-            placeholder="Search Naghada, forms, EN, עברית (/)"
+            placeholder="Search LD, forms, EN, עברית (/)"
             className="w-full h-7 pl-7 pr-6 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315] focus:outline-none focus:border-[#0F5C6E]"
           />
           {globalSearch && (
@@ -491,12 +437,12 @@ export default function App() {
           )}
         </div>
 
-        {/* Zone 3: Compact Tools (Diacritics, Undo/Redo, AI, Theme, Google Drive Vault) */}
+        {/* Compact Tools */}
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => setShowDiacritics((v) => !v)}
-            title="Toggle Naghada diacritic bar"
+            title="Toggle diacritic bar"
             className={`h-7 px-2 rounded border text-xs inline-flex items-center gap-1 cursor-pointer ${
               showDiacritics
                 ? 'border-[#0F5C6E] text-[#0F5C6E] dark:text-[#38BDF8] bg-[#0F5C6E]/8'
@@ -541,34 +487,36 @@ export default function App() {
             <Redo2 className="w-3.5 h-3.5" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => setAiDrawerOpen(true)}
-            title="AI Providers & Models (all 6)"
-            className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-xs inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-          >
-            <Cpu className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8]" />
-            <span className="hidden sm:inline">AI</span>
-          </button>
+          {aiEnabled && (
+            <button
+              type="button"
+              onClick={() => setAiDrawerOpen(true)}
+              title="Local AI Providers"
+              className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-xs inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            >
+              <Cpu className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8]" />
+              <span className="hidden sm:inline">AI</span>
+            </button>
+          )}
 
           <button
             type="button"
             onClick={() => setDark((d) => !d)}
-            title="Switch light / dark theme"
+            title="Switch theme"
             className="h-7 w-7 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center justify-center cursor-pointer"
           >
             {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
           </button>
 
-          <PWAInstallButton onInstalled={() => notify('Naghada LD installed for offline desktop/mobile use')} />
+          <PWAInstallButton onInstalled={() => notify('Installed for offline use')} />
 
           {driveConnected && driveUser ? (
             <div className="inline-flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => void handleRequestDriveSync()}
-                title={`Sync private workspace to Google Drive (${driveUser.email || 'connected'})`}
-                className="h-7 px-2 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                title={`Sync to Google Drive (${driveUser.email || 'connected'})`}
+                className="h-7 px-2 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap tabular-nums"
               >
                 <CloudUpload className="w-3.5 h-3.5" />
                 <span className="hidden lg:inline">
@@ -578,7 +526,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleDisconnectDrive()}
-                title={`Signed in as ${driveUser.email || driveUser.displayName} — click to sign out`}
+                title={`Sign out (${driveUser.email || driveUser.displayName})`}
                 className="h-7 w-7 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-red-500 hover:text-red-600 dark:hover:text-red-400 inline-flex items-center justify-center cursor-pointer"
               >
                 <LogOut className="w-3.5 h-3.5" />
@@ -595,41 +543,37 @@ export default function App() {
         </div>
       </header>
 
-      {/* Persistent Universal Naghada Diacritic Character Bar */}
       <DiacriticBar visible={showDiacritics} />
 
-      {/* Public Zero-Data Tool Onboarding Banner when browser IndexedDB is empty */}
-      {isEmptyVault && tab !== 'sync' && (
-        <div className="no-print px-4 py-2 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/10 border-b border-[#0F5C6E]/25 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span>
-            <strong>Public Tool · Private Data:</strong> Zero personal data is published here. Connect your private
-            Google Drive Vault to sync across phone &amp; computer, or load local files into your browser.
-          </span>
-          <div className="flex flex-wrap items-center gap-1.5">
+      {/* Minimal 1-Line Empty Workspace Strip */}
+      {isEmptyWorkspace && tab !== 'sync' && (
+        <div className="no-print px-3 py-1.5 bg-[#FAF9F5] dark:bg-[#16191D] border-b border-[#E4E1D8] dark:border-[#252A30] flex items-center justify-between gap-2 text-xs">
+          <span className="text-[#57544C] dark:text-[#9CA3AF]">Empty local workspace.</span>
+          <div className="flex items-center gap-1.5">
             {driveConnected ? (
               <button
                 type="button"
                 disabled={drivePullBusy}
                 onClick={() => void handlePullFromDrive(true)}
-                className="h-7 px-2.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                className="h-6 px-2 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
-                <CloudDownload className="w-3.5 h-3.5" />
-                {drivePullBusy ? 'Loading Vault…' : 'Load My Google Drive Vault'}
+                <CloudDownload className="w-3 h-3" />
+                {drivePullBusy ? 'Pulling…' : 'Pull Drive'}
               </button>
             ) : (
               <GoogleSignInButton
                 compact
                 loading={driveAuthBusy}
-                label="Sign in with Google Drive"
+                label="Connect Drive"
                 onClick={() => void handleConnectDrive()}
               />
             )}
             <button
               type="button"
               onClick={() => setTab('sync')}
-              className="h-7 px-2.5 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] bg-white dark:bg-[#171A1E] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
             >
-              <Upload className="w-3.5 h-3.5" /> Load Local Data Pack
+              <Upload className="w-3 h-3" /> Import Folder / Files
             </button>
           </div>
         </div>
@@ -639,7 +583,7 @@ export default function App() {
       <main className="no-print flex-1 min-h-0 flex flex-col overflow-hidden">
         {loading ? (
           <div className="flex-1 flex items-center justify-center text-xs font-mono text-[#6C6960]">
-            Opening local Naghada workspace…
+            Opening workspace…
           </div>
         ) : tab === 'glossary' ? (
           <GlossaryView
@@ -650,6 +594,7 @@ export default function App() {
             entryMetaMap={entryMetaMap}
             globalSearch={globalSearch}
             selectedEntry={selectedEntry}
+            aiEnabled={aiEnabled}
             onSelectEntry={setSelectedEntry}
             onWordSaved={(w) => {
               setWords((prev) => {
@@ -688,8 +633,7 @@ export default function App() {
             speakers={speakers}
             igtList={igtList}
             resolver={resolver}
-            localAudioMap={localAudioMap}
-            onAttachLocalFiles={handleAttachLocalFiles}
+            aiEnabled={aiEnabled}
             focusTarget={transcriptFocus}
             jobs={jobs}
             onTranscriptSaved={(rec) => {
@@ -711,11 +655,32 @@ export default function App() {
             onRefreshBootstrap={() => void loadBootstrap(true)}
             onNotify={notify}
           />
+        ) : tab === 'staging' ? (
+          <StagingDetectorsView
+            words={words}
+            roots={roots}
+            staging={staging}
+            transcripts={transcripts}
+            resolver={resolver}
+            jobs={jobs}
+            aiEnabled={aiEnabled}
+            onOpenEntry={(type, id) => {
+              setSelectedEntry({ type, id });
+              setTab('glossary');
+            }}
+            onOpenRecording={(recordingId) => {
+              setTranscriptFocus({ recordingId });
+              setTab('transcripts');
+            }}
+            onRefreshBootstrap={() => void loadBootstrap(true)}
+            onNotify={notify}
+          />
         ) : tab === 'grandma' ? (
           <AskGrandmaView
             speakers={speakers}
             coverage={coverage}
             resolver={resolver}
+            aiEnabled={aiEnabled}
             onAttestationSaved={(att) => {
               setAttestations((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
               void loadBootstrap(true);
@@ -724,20 +689,6 @@ export default function App() {
               setTranscriptFocus({ recordingId, segmentId, startSec });
               setTab('transcripts');
             }}
-            onOpenEntry={(type, id) => {
-              setSelectedEntry({ type, id });
-              setTab('glossary');
-            }}
-            onRefreshBootstrap={() => void loadBootstrap(true)}
-            onNotify={notify}
-          />
-        ) : tab === 'detectors' ? (
-          <StagingDetectorsView
-            words={words}
-            roots={roots}
-            staging={staging}
-            resolver={resolver}
-            jobs={jobs}
             onOpenEntry={(type, id) => {
               setSelectedEntry({ type, id });
               setTab('glossary');
@@ -781,7 +732,7 @@ export default function App() {
               }`}
             >
               <Icon className="w-4 h-4" />
-              <span>{t.shortLabel}</span>
+              <span>{t.label}</span>
             </button>
           );
         })}
@@ -800,8 +751,8 @@ export default function App() {
         onCancel={() => !syncBusy && setSyncModalOpen(false)}
       />
 
-      {/* AI Providers Slide-Over Drawer */}
-      {aiSettings && (
+      {/* Local-Only AI Providers Slide-Over Drawer */}
+      {aiEnabled && aiSettings && (
         <AIProvidersDrawer
           open={aiDrawerOpen}
           onClose={() => setAiDrawerOpen(false)}
@@ -815,13 +766,9 @@ export default function App() {
         />
       )}
 
-      {/* Printable 2-Column Dictionary Sheet (Readable Headwords Only) */}
       <PrintDictionary words={words} roots={roots} entryMeta={entryMeta} />
-
-      {/* Offline Status Banner */}
       <OfflineIndicator />
 
-      {/* Crisp Toast Notification */}
       {toast && (
         <div
           className={`no-print fixed bottom-14 md:bottom-4 right-4 z-50 px-3 py-2 rounded border text-xs font-medium shadow-md max-w-sm ${

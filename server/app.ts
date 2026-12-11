@@ -80,16 +80,30 @@ function splitNaghadaSentenceTokens(sentence: string): string[] {
   return out;
 }
 
+function isLoopbackHost(hostHeader: string | undefined): boolean {
+  const host = (hostHeader || '').split(':')[0].toLowerCase().trim();
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+}
+
+export function isLocalAiAllowed(req: express.Request): boolean {
+  if (process.env.DISABLE_SERVER_AI === 'true') return false;
+  if (process.env.RENDER || process.env.VERCEL || process.env.NETLIFY || process.env.FLY_APP_NAME) {
+    return false;
+  }
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_LOCAL_AI !== 'true') {
+    if (!isLoopbackHost(req.hostname || req.headers.host)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Shared 100% stateless Express application factory.
- * Used identically by:
- *  - Persistent Node server (Fedora local dev, AI Studio, Render Web Service)
- *  - Vercel serverless API adapter (api/index.ts)
+ * Shared 100% stateless Express application factory for local desktop use.
  *
- * Three-Pillar Architecture:
- *  - Data: User's browser IndexedDB + Private Google Drive Vault
- *  - API Keys: Strictly local (.env on Fedora or private host env vars on Render/Vercel)
- *  - Studio: Public GitHub repository (tool only, zero user records on server)
+ * - Data: User's browser IndexedDB + optional private Google Drive Vault
+ * - API Keys: Strictly local (.env on your computer, loopback-only)
+ * - Studio: Public GitHub repository (tool only, zero user records on server)
  */
 export function createApiApp(): Express {
   const app = express();
@@ -103,9 +117,9 @@ export function createApiApp(): Express {
     next();
   });
 
-  // ---- Health Check (Render / Monitoring) ----
+  // ---- Health Check ----
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, stateless: true });
+    res.json({ ok: true, stateless: true, localOnlyAi: true });
   });
 
   // ---- Privacy Bundle & Stateless Server Self-Audit ----
@@ -130,14 +144,26 @@ export function createApiApp(): Express {
     res.sendFile(file);
   });
 
-  // ---- Stateless Multi-Provider AI Proxy (Keys strictly in local .env / host process.env) ----
-  app.get('/api/ai/providers', (_req, res) => {
-    res.json(getProviderStatuses());
+  // ---- Local-Only Multi-Provider AI Proxy (Keys strictly in local .env) ----
+  app.get('/api/ai/providers', (req, res) => {
+    if (!isLocalAiAllowed(req)) {
+      res.json({ aiEnabled: false, localOnly: true, providers: [], settings: null });
+      return;
+    }
+    res.json({ aiEnabled: true, localOnly: true, ...getProviderStatuses() });
+  });
+
+  app.use('/api/ai', (req, res, next) => {
+    if (!isLocalAiAllowed(req)) {
+      res.status(403).json({ error: 'AI endpoints are local-only and disabled on hosted deployments.' });
+      return;
+    }
+    next();
   });
 
   app.put('/api/ai/settings', (req, res) => {
     const saved = saveAISettings((req.body || {}) as Partial<AISettings>);
-    res.json({ ...getProviderStatuses(saved), settings: saved });
+    res.json({ aiEnabled: true, localOnly: true, ...getProviderStatuses(saved), settings: saved });
   });
 
   app.get('/api/ai/models/:provider', async (req, res) => {

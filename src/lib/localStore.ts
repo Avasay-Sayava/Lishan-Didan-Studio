@@ -42,7 +42,58 @@ import {
   generateLiftXml,
   generatePreservationBundle,
 } from '../../server/exportArchive';
+import * as yaml from 'js-yaml';
 import { downloadDriveAudioBlob, type DrivePullResult, type DriveSyncSnapshot } from './googleDrive';
+
+const AUDIO_EXT_RE = /\.(opus|ogg|mp3|m4a|wav|webm|aac|flac|wma)$/i;
+const WA_MEDIA_ID_RE = /((?:PTT|AUD)-\d{8}-WA\d+)/i;
+
+export function isAudioFilename(name: string): boolean {
+  return AUDIO_EXT_RE.test(name || '');
+}
+
+export function inferAudioMimeType(filename: string, rawType?: string): string {
+  const lower = (filename || '').toLowerCase();
+  if (lower.endsWith('.opus') || lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.m4a') || lower.endsWith('.aac')) return 'audio/mp4';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.webm')) return 'audio/webm';
+  if (lower.endsWith('.flac')) return 'audio/flac';
+  if (lower.endsWith('.wma')) return 'audio/x-ms-wma';
+  return rawType || 'audio/mpeg';
+}
+
+function basenameOf(p: string): string {
+  const clean = (p || '').trim().replace(/^local_audio:/i, '').split('?')[0];
+  const parts = clean.split(/[\\/]/);
+  return (parts[parts.length - 1] || '').trim();
+}
+
+function stemOf(name: string): string {
+  const base = basenameOf(name);
+  return base.replace(/\.[^.]+$/, '');
+}
+
+function normalizeAudioKey(name: string): string {
+  return stemOf(name)
+    .toLowerCase()
+    .replace(/[\s_.-]+/g, '')
+    .trim();
+}
+
+function extractWaMediaToken(text: string): string {
+  const m = WA_MEDIA_ID_RE.exec(text || '');
+  return m ? m[1].toUpperCase() : '';
+}
+
+function normalizeBlobForPlayback(file: File | Blob, filename: string): { blob: Blob; mimeType: string } {
+  const mimeType = inferAudioMimeType(filename, file.type);
+  if (!file.type || (filename.toLowerCase().endsWith('.opus') && file.type !== 'audio/ogg')) {
+    return { blob: new Blob([file], { type: mimeType }), mimeType };
+  }
+  return { blob: file, mimeType };
+}
 
 const IDB_NAME = 'naghada_ld_studio_v2';
 const IDB_VERSION = 1;
@@ -149,12 +200,34 @@ async function idbGetAll<T>(storeName: string): Promise<T[]> {
   });
 }
 
+async function idbGetAllKeys(storeName: string): Promise<string[]> {
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).getAllKeys();
+    req.onsuccess = () => resolve(((req.result || []) as IDBValidKey[]).map(String));
+    req.onerror = () => reject(req.error);
+  });
+}
+
 async function idbPut(storeName: string, value: unknown, key?: string): Promise<void> {
   const db = await openIdb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readwrite');
     if (key !== undefined) tx.objectStore(storeName).put(value, key);
     else tx.objectStore(storeName).put(value);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbPutBatch(storeName: string, values: unknown[]): Promise<void> {
+  if (!values.length) return;
+  const db = await openIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    for (const v of values) store.put(v);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -471,58 +544,190 @@ class LocalStudioStore {
     }
   }
 
+  private computeSpeakerInitials(name: string): string {
+    const base = name.replace(/\([^)]*\)/g, ' ').trim();
+    const parts = base
+      .split(/[\s\-/&+]+/)
+      .map((p) => p.replace(/^[^\p{L}\p{N}]+/u, ''))
+      .filter(Boolean);
+    const chars = parts.map((p) => Array.from(p)[0] || '').join('');
+    return (chars ? chars.toUpperCase().slice(0, 3) : 'SPK');
+  }
+
+  private normalizeSpeakerKey(name: string): string {
+    return name
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+  }
+
+  private parseRawSpeakerLabel(raw: string): Array<{ name: string; note?: string }> {
+    const pieces = raw
+      .split(/\s*(?:&|\+|,\s*and\s+|\band\b)\s*/i)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const out: Array<{ name: string; note?: string }> = [];
+    for (const piece of pieces) {
+      const notes: string[] = [];
+      const cleaned = piece
+        .replace(/\(([^)]+)\)/g, (_m, inner: string) => {
+          const trimmed = inner.trim();
+          if (trimmed) notes.push(trimmed);
+          return ' ';
+        })
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!cleaned || cleaned.toLowerCase() === 'unknown') continue;
+      out.push({ name: cleaned, note: notes.length ? notes.join('; ') : undefined });
+    }
+    return out;
+  }
+
   private syncSpeakersFromCorpus() {
-    const existing = new Set(this.state.speakers.map((s) => s.name.trim().toLowerCase()));
-    const names = new Set<string>();
+    // Auto-repair malformed punctuation initials (e.g. "MB(" -> "MB") on existing records
+    for (const sp of this.state.speakers) {
+      if (!sp.initials || /[()[\]{}&/\\,.:;]/.test(sp.initials)) {
+        sp.initials = this.computeSpeakerInitials(sp.name);
+      }
+    }
+
+    const existing = new Set(this.state.speakers.map((s) => this.normalizeSpeakerKey(s.name)));
+    const rawNames = new Set<string>();
     for (const tr of this.state.transcripts) {
-      if (tr.speaker?.trim()) names.add(tr.speaker.trim());
+      if (tr.speaker?.trim()) rawNames.add(tr.speaker.trim());
       for (const seg of tr.segments || []) {
-        if (seg.sender?.trim()) names.add(seg.sender.trim());
+        if (seg.sender?.trim()) rawNames.add(seg.sender.trim());
       }
     }
     for (const att of this.state.attestations) {
-      if (att.speaker?.trim()) names.add(att.speaker.trim());
+      if (att.speaker?.trim()) rawNames.add(att.speaker.trim());
     }
+
     const now = new Date().toISOString();
-    for (const name of names) {
-      if (name.toLowerCase() === 'unknown' || existing.has(name.toLowerCase())) continue;
-      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
-      const initials = name.split(/\s+/).map((p) => p[0] || '').join('').toUpperCase().slice(0, 3) || 'SPK';
-      this.state.speakers.push({
-        id: `spk_${slug || Math.random().toString(36).slice(2, 7)}`,
-        name,
-        initials,
-        role: /grandma|סבתא/i.test(name) ? 'Elder / Primary Consultant' : 'Community Speaker',
-        originPlace: 'Naghada (Naqadeh / Solduz)',
-        consentStatus: 'family_archive_only',
-        accessTier: 'family_private',
-        updatedAt: now,
-      });
-      existing.add(name.toLowerCase());
+    for (const raw of rawNames) {
+      for (const parsed of this.parseRawSpeakerLabel(raw)) {
+        const key = this.normalizeSpeakerKey(parsed.name);
+        if (!key || existing.has(key)) continue;
+        const slug = parsed.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+        const initials = this.computeSpeakerInitials(parsed.name);
+        const isOriginCheck = Boolean(parsed.note && /origin|kirkuk|baghdad|urmia|salmas|miandoab|tehran|israel/i.test(parsed.note));
+        this.state.speakers.push({
+          id: `spk_${slug || Math.random().toString(36).slice(2, 7)}`,
+          name: parsed.name,
+          initials,
+          role: /grandma|סבתא|נני|nani/i.test(parsed.name) ? 'Elder / Primary Consultant' : 'Community Speaker',
+          originPlace: isOriginCheck ? parsed.note! : 'Naghada (Naqadeh / Solduz)',
+          notes: parsed.note && !isOriginCheck ? parsed.note : undefined,
+          consentStatus: 'family_archive_only',
+          accessTier: 'family_private',
+          updatedAt: now,
+        });
+        existing.add(key);
+      }
     }
+  }
+
+  async cleanAndDedupeSpeakers(): Promise<{ beforeCount: number; afterCount: number; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const beforeCount = this.state.speakers.length;
+    const now = new Date().toISOString();
+    const merged = new Map<string, SpeakerProfile>();
+
+    const upsertParsed = (sp: SpeakerProfile, name: string, extractedNote?: string) => {
+      const key = this.normalizeSpeakerKey(name);
+      if (!key) return;
+      const cleanInitials =
+        sp.initials && !/[()[\]{}&/\\,.:;]/.test(sp.initials) && sp.name.trim() === name && sp.initials.length >= 2
+          ? sp.initials.trim()
+          : this.computeSpeakerInitials(name);
+      const existing = merged.get(key);
+      const isOriginHint = Boolean(
+        extractedNote && /origin|kirkuk|baghdad|urmia|salmas|miandoab|tehran|israel|mahabad/i.test(extractedNote),
+      );
+      const derivedOrigin =
+        sp.originPlace && sp.originPlace !== 'Naghada (Naqadeh / Solduz)'
+          ? sp.originPlace
+          : isOriginHint
+            ? extractedNote!
+            : sp.originPlace || 'Naghada (Naqadeh / Solduz)';
+      const combinedNotes = [existing?.notes, sp.notes, extractedNote && !isOriginHint ? extractedNote : '']
+        .map((s) => (s || '').trim())
+        .filter((s, idx, arr) => Boolean(s) && arr.indexOf(s) === idx)
+        .join(' · ') || undefined;
+
+      if (!existing) {
+        const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+        merged.set(key, {
+          ...sp,
+          id: sp.name.trim() === name ? sp.id : `spk_${slug || Math.random().toString(36).slice(2, 7)}`,
+          name,
+          initials: cleanInitials,
+          role:
+            sp.role && sp.role !== 'Community Speaker'
+              ? sp.role
+              : /grandma|סבתא|נני|nani/i.test(name)
+                ? 'Elder / Primary Consultant'
+                : 'Community Speaker',
+          originPlace: derivedOrigin,
+          notes: combinedNotes,
+          updatedAt: now,
+        });
+      } else {
+        merged.set(key, {
+          ...existing,
+          initials:
+            existing.initials && !/[()[\]{}&/\\,.:;]/.test(existing.initials) && existing.initials.length >= 2
+              ? existing.initials
+              : cleanInitials,
+          role: existing.role !== 'Community Speaker' ? existing.role : sp.role || existing.role,
+          birthYear: existing.birthYear || sp.birthYear,
+          originPlace:
+            existing.originPlace !== 'Naghada (Naqadeh / Solduz)' ? existing.originPlace : derivedOrigin,
+          dialectNotes: existing.dialectNotes || sp.dialectNotes,
+          notes: combinedNotes,
+          updatedAt: now,
+        });
+      }
+    };
+
+    for (const sp of this.state.speakers) {
+      const parsedList = this.parseRawSpeakerLabel(sp.name);
+      if (parsedList.length === 0) continue;
+      for (const parsed of parsedList) {
+        upsertParsed(sp, parsed.name, parsed.note);
+      }
+    }
+
+    this.state.speakers = Array.from(merged.values()).sort((a, b) => a.name.localeCompare(b.name));
+    this.state.dirtyCount++;
+    await this.persist();
+    return { beforeCount, afterCount: this.state.speakers.length, meta: this.getMeta() };
   }
 
   async saveSpeaker(profile: Partial<SpeakerProfile> & { name: string }): Promise<{ speaker: SpeakerProfile; meta: StudioMeta }> {
     await this.ensureLoaded();
     const now = new Date().toISOString();
+    const cleanName = profile.name.trim();
     const id =
       profile.id ||
-      `spk_${profile.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || Date.now()}`;
+      `spk_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || Date.now()}`;
+    const rawInitials = (profile.initials || '').trim();
     const initials =
-      profile.initials?.trim() ||
-      profile.name.split(/\s+/).map((p) => p[0] || '').join('').toUpperCase().slice(0, 3) ||
-      'SPK';
+      rawInitials && !/[()[\]{}&/\\,.:;]/.test(rawInitials)
+        ? rawInitials
+        : this.computeSpeakerInitials(cleanName);
     const record: SpeakerProfile = {
       id,
-      name: profile.name.trim(),
+      name: cleanName,
       initials,
-      role: profile.role || 'Community Speaker',
-      birthYear: profile.birthYear || undefined,
-      originPlace: profile.originPlace || 'Naghada (Naqadeh / Solduz)',
-      dialectNotes: profile.dialectNotes,
+      role: (profile.role || '').trim() || 'Community Speaker',
+      birthYear: (profile.birthYear || '').trim() || undefined,
+      originPlace: (profile.originPlace || '').trim() || 'Naghada (Naqadeh / Solduz)',
+      dialectNotes: (profile.dialectNotes || '').trim() || undefined,
       consentStatus: profile.consentStatus || 'family_archive_only',
       accessTier: profile.accessTier || 'family_private',
-      notes: profile.notes,
+      notes: (profile.notes || '').trim() || undefined,
       updatedAt: now,
     };
     this.state.speakers = [...this.state.speakers.filter((s) => s.id !== id), record].sort((a, b) =>
@@ -636,11 +841,13 @@ class LocalStudioStore {
       word: normalizeOrthography(item.word || '').trim(),
       normalizedWord: item.normalizedWord || foldForSearch(item.word || ''),
       entryType: item.entryType || 'word',
-      pos: item.pos,
-      gender: item.gender,
-      meaning_en: item.meaning_en,
-      meaning_he: item.meaning_he,
-      rootGuess: item.rootGuess,
+      pos: item.pos?.trim() || undefined,
+      gender: item.gender?.trim() || undefined,
+      plural: item.plural?.trim() || undefined,
+      meaning_en: item.meaning_en?.trim() || undefined,
+      meaning_he: item.meaning_he?.trim() || undefined,
+      rootGuess: item.rootGuess?.trim() || undefined,
+      notes: item.notes?.trim() || undefined,
       source: item.source || 'manual',
       sourceMeta: item.sourceMeta,
       context: item.context,
@@ -690,27 +897,263 @@ class LocalStudioStore {
     return { ok: true };
   }
 
-  // ---- Audio Blob Storage in IndexedDB + Google Drive On-Demand Streaming ----
+  // ---- Audio Blob Storage in IndexedDB + Auto-Matching + Google Drive On-Demand Streaming ----
   async saveAudioBlob(blob: Blob, filenameRaw: string): Promise<{ filename: string; audioUrl: string; bytes: number }> {
     const safeName = `${Date.now()}_${filenameRaw.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+    const { blob: normalizedBlob, mimeType } = normalizeBlobForPlayback(blob, safeName);
     const rec: LocalAudioRecord = {
       filename: safeName,
-      blob,
-      mimeType: blob.type || 'audio/webm',
-      bytes: blob.size,
+      blob: normalizedBlob,
+      mimeType,
+      bytes: normalizedBlob.size,
       dirty: true,
       updatedAt: new Date().toISOString(),
     };
     await idbPut(STORE_AUDIO, rec);
-    const objectUrl = URL.createObjectURL(blob);
+    const objectUrl = URL.createObjectURL(normalizedBlob);
     this.audioUrlCache.set(safeName, objectUrl);
     this.state.dirtyCount++;
     await this.persist();
     return {
       filename: safeName,
       audioUrl: `local_audio:${safeName}`,
-      bytes: blob.size,
+      bytes: normalizedBlob.size,
     };
+  }
+
+  async getAudioFilenameSet(): Promise<Set<string>> {
+    await this.ensureLoaded();
+    const keys = await idbGetAllKeys(STORE_AUDIO);
+    const out = new Set<string>();
+    for (const k of keys) {
+      out.add(k);
+      out.add(k.toLowerCase());
+      const norm = normalizeAudioKey(k);
+      if (norm) out.add(`stem:${norm}`);
+      const wa = extractWaMediaToken(k);
+      if (wa) out.add(`wa:${wa}`);
+    }
+    for (const k of Object.keys(this.state.driveAudioIndex || {})) {
+      out.add(k);
+      out.add(k.toLowerCase());
+      const norm = normalizeAudioKey(k);
+      if (norm) out.add(`stem:${norm}`);
+      const wa = extractWaMediaToken(k);
+      if (wa) out.add(`wa:${wa}`);
+    }
+    return out;
+  }
+
+  hasAudioInSet(rec: TranscriptRecording, audioSet: Set<string>): boolean {
+    if (rec.driveFileId) return true;
+    const candidates = [rec.local_filename, rec.audio_url ? basenameOf(rec.audio_url) : '', rec.id, rec.title].filter(Boolean) as string[];
+    for (const c of candidates) {
+      if (audioSet.has(c) || audioSet.has(c.toLowerCase())) return true;
+      const norm = normalizeAudioKey(c);
+      if (norm && audioSet.has(`stem:${norm}`)) return true;
+      const wa = extractWaMediaToken(c);
+      if (wa && audioSet.has(`wa:${wa}`)) return true;
+    }
+    if (rec.audio_url && (rec.audio_url.startsWith('blob:') || rec.audio_url.startsWith('http'))) return true;
+    return false;
+  }
+
+  private findMatchingTranscriptIndex(filename: string): number {
+    const base = basenameOf(filename);
+    const baseLower = base.toLowerCase();
+    const norm = normalizeAudioKey(base);
+    const waToken = extractWaMediaToken(base);
+
+    // 1. Exact filename or audio_url basename match
+    const exactIdx = this.state.transcripts.findIndex((t) => {
+      const lf = basenameOf(t.local_filename || '').toLowerCase();
+      const au = basenameOf(t.audio_url || '').toLowerCase();
+      return (lf && lf === baseLower) || (au && au === baseLower);
+    });
+    if (exactIdx >= 0) return exactIdx;
+
+    // 2. WhatsApp PTT/AUD token match
+    if (waToken) {
+      const waIdx = this.state.transcripts.findIndex((t) => {
+        return (
+          extractWaMediaToken(t.local_filename || '') === waToken ||
+          extractWaMediaToken(t.audio_url || '') === waToken ||
+          extractWaMediaToken(t.id || '') === waToken ||
+          extractWaMediaToken(t.title || '') === waToken
+        );
+      });
+      if (waIdx >= 0) return waIdx;
+    }
+
+    // 3. Normalized stem match against local_filename, audio_url, id, or title
+    if (norm && norm.length >= 2) {
+      const stemIdx = this.state.transcripts.findIndex((t) => {
+        const candidates = [t.local_filename, t.audio_url, t.id, t.title].filter(Boolean) as string[];
+        return candidates.some((c) => normalizeAudioKey(c) === norm);
+      });
+      if (stemIdx >= 0) return stemIdx;
+    }
+
+    return -1;
+  }
+
+  async importAudioFiles(
+    files: File[],
+    options?: {
+      createUnmatched?: boolean;
+      source?: string;
+      speaker?: string;
+      onProgress?: (done: number, total: number) => void;
+    },
+  ): Promise<{ matched: number; created: number; skipped: number; total: number; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const audioFiles = files.filter((f) => isAudioFilename(f.name));
+    if (!audioFiles.length) {
+      return { matched: 0, created: 0, skipped: files.length, total: 0, meta: this.getMeta() };
+    }
+
+    const createUnmatched = options?.createUnmatched !== false;
+    const now = new Date().toISOString();
+    const existingKeys = new Set(await idbGetAllKeys(STORE_AUDIO));
+    let matched = 0;
+    let created = 0;
+    let done = 0;
+    const batch: LocalAudioRecord[] = [];
+
+    const flushBatch = async () => {
+      if (!batch.length) return;
+      await idbPutBatch(STORE_AUDIO, batch.splice(0, batch.length));
+    };
+
+    for (const file of audioFiles) {
+      const filename = basenameOf(file.name);
+      if (!filename) continue;
+      if (!existingKeys.has(filename)) {
+        const { blob, mimeType } = normalizeBlobForPlayback(file, filename);
+        batch.push({
+          filename,
+          blob,
+          mimeType,
+          bytes: blob.size,
+          dirty: true,
+          updatedAt: now,
+        });
+        existingKeys.add(filename);
+      }
+
+      const idx = this.findMatchingTranscriptIndex(filename);
+      if (idx >= 0) {
+        const rec = this.state.transcripts[idx];
+        const nextRec: TranscriptRecording = {
+          ...rec,
+          local_filename: filename,
+          audio_url: `local_audio:${filename}`,
+        };
+        this.state.transcripts[idx] = nextRec;
+        for (const att of this.state.attestations) {
+          if (att.recordingId === rec.id) {
+            att.audioFilename = filename;
+            att.audioUrl = `local_audio:${filename}`;
+          }
+        }
+        matched++;
+      } else if (createUnmatched) {
+        const stem = stemOf(filename);
+        const waTok = extractWaMediaToken(filename);
+        const slug = stem
+          .toLowerCase()
+          .replace(/[^a-z0-9\u0590-\u05ff]+/g, '_')
+          .replace(/^_|_$/g, '')
+          .slice(0, 64);
+        const recId = waTok ? `wa_${waTok.toLowerCase()}` : `rec_${slug || Date.now()}_${created}`;
+        const existingIdIdx = this.state.transcripts.findIndex((t) => t.id === recId);
+        if (existingIdIdx >= 0) {
+          this.state.transcripts[existingIdIdx] = {
+            ...this.state.transcripts[existingIdIdx],
+            local_filename: filename,
+            audio_url: `local_audio:${filename}`,
+          };
+          matched++;
+        } else {
+          this.state.transcripts.push({
+            id: recId,
+            title: stem,
+            source: options?.source || (waTok ? 'whatsapp' : 'local_audio'),
+            speaker: options?.speaker || '',
+            local_filename: filename,
+            audio_url: `local_audio:${filename}`,
+            segments: [],
+          });
+          created++;
+        }
+      }
+
+      done++;
+      if (batch.length >= 25) {
+        await flushBatch();
+        options?.onProgress?.(done, audioFiles.length);
+      }
+    }
+
+    await flushBatch();
+    options?.onProgress?.(audioFiles.length, audioFiles.length);
+    this.syncSpeakersFromCorpus();
+    this.state.dirtyCount++;
+    await this.persist();
+
+    return {
+      matched,
+      created,
+      skipped: files.length - audioFiles.length,
+      total: audioFiles.length,
+      meta: this.getMeta(),
+    };
+  }
+
+  async linkAudioFileToRecording(
+    recordingId: string,
+    file: File,
+  ): Promise<{ transcript: TranscriptRecording; filename: string; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const idx = this.state.transcripts.findIndex((t) => t.id === recordingId);
+    if (idx < 0) throw new Error(`Recording "${recordingId}" not found`);
+
+    const filename = basenameOf(file.name) || `${recordingId}.mp3`;
+    const { blob, mimeType } = normalizeBlobForPlayback(file, filename);
+    const recAudio: LocalAudioRecord = {
+      filename,
+      blob,
+      mimeType,
+      bytes: blob.size,
+      dirty: true,
+      updatedAt: new Date().toISOString(),
+    };
+    await idbPut(STORE_AUDIO, recAudio);
+    const prevUrl = this.audioUrlCache.get(filename);
+    if (prevUrl) {
+      try {
+        URL.revokeObjectURL(prevUrl);
+      } catch {
+        // ignore
+      }
+    }
+    this.audioUrlCache.set(filename, URL.createObjectURL(blob));
+
+    const updated: TranscriptRecording = {
+      ...this.state.transcripts[idx],
+      local_filename: filename,
+      audio_url: `local_audio:${filename}`,
+    };
+    this.state.transcripts[idx] = updated;
+    for (const att of this.state.attestations) {
+      if (att.recordingId === recordingId) {
+        att.audioFilename = filename;
+        att.audioUrl = `local_audio:${filename}`;
+      }
+    }
+    this.state.dirtyCount++;
+    await this.persist();
+    return { transcript: updated, filename, meta: this.getMeta() };
   }
 
   async getAudioStats(): Promise<{ count: number; bytes: number; pendingCount: number }> {
@@ -724,23 +1167,79 @@ class LocalStudioStore {
     return { count: all.length, bytes, pendingCount };
   }
 
+  private async lookupAudioRecord(ref: { audioUrl?: string; filename?: string; driveFileId?: string }): Promise<LocalAudioRecord | null> {
+    const rawCandidates = [
+      ref.filename,
+      ref.audioUrl?.startsWith('local_audio:') ? ref.audioUrl.slice(12) : basenameOf(ref.audioUrl || ''),
+    ].filter(Boolean) as string[];
+
+    for (const cand of rawCandidates) {
+      const exact = await idbGet<LocalAudioRecord>(STORE_AUDIO, cand);
+      if (exact?.blob) return exact;
+    }
+
+    // Fallback: match case-insensitively, by stem, or by WhatsApp PTT/AUD token across stored keys
+    if (rawCandidates.length > 0) {
+      const allKeys = await idbGetAllKeys(STORE_AUDIO);
+      for (const cand of rawCandidates) {
+        const lower = cand.toLowerCase();
+        const norm = normalizeAudioKey(cand);
+        const wa = extractWaMediaToken(cand);
+        const matchedKey = allKeys.find(
+          (k) =>
+            k.toLowerCase() === lower ||
+            (wa && extractWaMediaToken(k) === wa) ||
+            (norm && norm.length >= 2 && normalizeAudioKey(k) === norm),
+        );
+        if (matchedKey) {
+          const hit = await idbGet<LocalAudioRecord>(STORE_AUDIO, matchedKey);
+          if (hit?.blob) return hit;
+        }
+      }
+    }
+    return null;
+  }
+
+  async getAudioBlobByRef(ref: { audioUrl?: string; filename?: string; driveFileId?: string }): Promise<{ blob: Blob; filename: string } | null> {
+    await this.ensureLoaded();
+    const local = await this.lookupAudioRecord(ref);
+    if (local?.blob) {
+      return { blob: local.blob, filename: local.filename };
+    }
+    const fname = ref.filename || basenameOf(ref.audioUrl || '');
+    const driveId = ref.driveFileId || (fname ? this.state.driveAudioIndex[fname]?.fileId : undefined);
+    if (driveId) {
+      const blob = await downloadDriveAudioBlob(driveId);
+      const cacheKey = fname || `drive_${driveId}.webm`;
+      const { blob: normBlob, mimeType } = normalizeBlobForPlayback(blob, cacheKey);
+      await idbPut(STORE_AUDIO, {
+        filename: cacheKey,
+        blob: normBlob,
+        mimeType,
+        bytes: normBlob.size,
+        driveFileId: driveId,
+        dirty: false,
+        updatedAt: new Date().toISOString(),
+      } satisfies LocalAudioRecord);
+      return { blob: normBlob, filename: cacheKey };
+    }
+    return null;
+  }
+
   async resolvePlayableAudioUrl(ref: { audioUrl?: string; filename?: string; driveFileId?: string }): Promise<string | null> {
-    const fname =
-      ref.filename ||
-      (ref.audioUrl?.startsWith('local_audio:') ? ref.audioUrl.slice(12) : '') ||
-      '';
+    const fname = ref.filename || basenameOf(ref.audioUrl || '');
 
     if (fname && this.audioUrlCache.has(fname)) {
       return this.audioUrlCache.get(fname)!;
     }
 
-    if (fname) {
-      const local = await idbGet<LocalAudioRecord>(STORE_AUDIO, fname);
-      if (local?.blob) {
-        const url = URL.createObjectURL(local.blob);
-        this.audioUrlCache.set(fname, url);
-        return url;
-      }
+    const local = await this.lookupAudioRecord(ref);
+    if (local?.blob) {
+      const { blob } = normalizeBlobForPlayback(local.blob, local.filename);
+      const url = URL.createObjectURL(blob);
+      this.audioUrlCache.set(local.filename, url);
+      if (fname) this.audioUrlCache.set(fname, url);
+      return url;
     }
 
     // Fall back to private Google Drive on-demand download (cached in IndexedDB for offline replay!)
@@ -748,16 +1247,17 @@ class LocalStudioStore {
     if (driveId) {
       const blob = await downloadDriveAudioBlob(driveId);
       const cacheKey = fname || `drive_${driveId}.webm`;
+      const { blob: normBlob, mimeType } = normalizeBlobForPlayback(blob, cacheKey);
       await idbPut(STORE_AUDIO, {
         filename: cacheKey,
-        blob,
-        mimeType: blob.type || 'audio/webm',
-        bytes: blob.size,
+        blob: normBlob,
+        mimeType,
+        bytes: normBlob.size,
         driveFileId: driveId,
         dirty: false,
         updatedAt: new Date().toISOString(),
       } satisfies LocalAudioRecord);
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(normBlob);
       this.audioUrlCache.set(cacheKey, url);
       return url;
     }
@@ -898,6 +1398,92 @@ class LocalStudioStore {
     };
   }
 
+  parseStagingImport(rawText: string, format: 'json' | 'yaml'): StagingCandidate[] {
+    const parsed = format === 'yaml' ? yaml.load(rawText) : JSON.parse(rawText);
+    const now = new Date().toISOString();
+    let arr: unknown[] = [];
+    if (Array.isArray(parsed)) {
+      arr = parsed;
+    } else if (parsed && typeof parsed === 'object') {
+      const obj = parsed as Record<string, unknown>;
+      arr = (
+        Array.isArray(obj.staging)
+          ? obj.staging
+          : Array.isArray(obj.candidates)
+            ? obj.candidates
+            : Array.isArray(obj.items)
+              ? obj.items
+              : Array.isArray(obj.pending)
+                ? obj.pending
+                : Array.isArray(obj.words)
+                  ? obj.words
+                  : []
+      ) as unknown[];
+    }
+    const out: StagingCandidate[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const item = arr[i];
+      if (!item || typeof item !== 'object') continue;
+      const o = item as Record<string, unknown>;
+      const rawWord = String(o.word || o.headword || o.root || o.lishan_didan || '').trim();
+      if (!rawWord) continue;
+      const word = normalizeOrthography(rawWord);
+      const meaningsArr = Array.isArray(o.meanings) ? (o.meanings as Array<Record<string, unknown>>) : [];
+      const mEn = String(o.meaning_en || o.en || meaningsArr[0]?.meaning_en || '').trim() || undefined;
+      const mHe = String(o.meaning_he || o.he || meaningsArr[0]?.meaning_he || '').trim() || undefined;
+      const formsObj = o.forms && typeof o.forms === 'object' ? (o.forms as Record<string, unknown>) : undefined;
+      const rawPl = o.plural ?? formsObj?.plural;
+      const plural = Array.isArray(rawPl) ? String(rawPl[0] || '') : rawPl ? String(rawPl) : undefined;
+      const ctx = Array.isArray(o.context)
+        ? o.context.map(String)
+        : o.source_quote
+          ? [String(o.source_quote)]
+          : undefined;
+      out.push({
+        id: String(o.id || `stg_imp_${Date.now()}_${i}`),
+        word,
+        normalizedWord: foldForSearch(word),
+        entryType: o.entryType === 'root' || (!o.word && Boolean(o.root)) ? 'root' : 'word',
+        pos: o.pos ? String(o.pos) : undefined,
+        gender: o.gender ? String(o.gender) : undefined,
+        plural: plural?.trim() || undefined,
+        meaning_en: mEn,
+        meaning_he: mHe,
+        rootGuess: o.rootGuess ? String(o.rootGuess) : typeof o.root === 'string' ? o.root : undefined,
+        notes: o.notes ? String(o.notes) : undefined,
+        source: (['whatsapp', 'transcript', 'manual', 'elicitation'].includes(String(o.source))
+          ? String(o.source)
+          : 'manual') as StagingCandidate['source'],
+        sourceMeta: o.sourceMeta ? String(o.sourceMeta) : 'Imported staging',
+        context: ctx,
+        confidence: typeof o.confidence === 'number' ? o.confidence : undefined,
+        status: o.status === 'approved' || o.status === 'dismissed' ? o.status : 'pending',
+        createdAt: o.createdAt ? String(o.createdAt) : now,
+      });
+    }
+    return out;
+  }
+
+  async importStagingFile(rawText: string, filename: string): Promise<{ added: number; total: number; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const isYaml = /\.ya?ml$/i.test(filename);
+    const parsed = this.parseStagingImport(rawText, isYaml ? 'yaml' : 'json');
+    const seen = new Set(this.state.staging.map((s) => foldForSearch(s.word)));
+    let added = 0;
+    for (const c of parsed) {
+      const k = foldForSearch(c.word);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      this.state.staging.unshift(c);
+      added++;
+    }
+    if (added > 0) {
+      this.state.dirtyCount++;
+      await this.persist();
+    }
+    return { added, total: parsed.length, meta: this.getMeta() };
+  }
+
   async importDataPack(payload: {
     wordsYaml?: string;
     rootsYaml?: string;
@@ -908,12 +1494,20 @@ class LocalStudioStore {
     igtJson?: string;
     entryMetaJson?: string;
     archiveJson?: string;
+    stagingJson?: string;
+    stagedYaml?: string;
+    whatsappText?: string;
+    audioFiles?: File[];
+    onProgress?: (done: number, total: number) => void;
   }) {
     await this.ensureLoaded();
     this.pushUndo('Import local Data Pack');
     let importedWords = 0;
     let importedRoots = 0;
     let importedTranscripts = 0;
+    let importedStaging = 0;
+    let matchedAudio = 0;
+    let createdAudio = 0;
 
     if (payload.archiveJson) {
       const archive = JSON.parse(payload.archiveJson) as Partial<WorkspaceState>;
@@ -988,16 +1582,64 @@ class LocalStudioStore {
       }
     }
 
+    if (payload.stagingJson) {
+      const parsed = this.parseStagingImport(payload.stagingJson, 'json');
+      const seen = new Set(this.state.staging.map((s) => foldForSearch(s.word)));
+      for (const c of parsed) {
+        const k = foldForSearch(c.word);
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        this.state.staging.unshift(c);
+        importedStaging++;
+      }
+    }
+    if (payload.stagedYaml) {
+      const parsed = this.parseStagingImport(payload.stagedYaml, 'yaml');
+      const seen = new Set(this.state.staging.map((s) => foldForSearch(s.word)));
+      for (const c of parsed) {
+        const k = foldForSearch(c.word);
+        if (!k || seen.has(k)) continue;
+        seen.add(k);
+        this.state.staging.unshift(c);
+        importedStaging++;
+      }
+    }
+
     assignCanonicalIds(this.state.roots, this.state.words);
     this.syncSpeakersFromCorpus();
     this.state.dirtyCount++;
     await this.persist();
+
+    // If WhatsApp text +/or audio files were included in the migration folder, link & persist them immediately
+    if (payload.whatsappText) {
+      const waRes = await this.importWhatsAppFolder({
+        text: payload.whatsappText,
+        audioFiles: payload.audioFiles || [],
+        minYear: 2000,
+        saveToStaging: true,
+        importVoiceNotes: true,
+        onProgress: payload.onProgress,
+      });
+      importedStaging += waRes.candidatesAdded;
+      matchedAudio += waRes.voiceNotesLinkedToChat;
+      createdAudio += waRes.voiceNotesImported;
+    } else if (payload.audioFiles && payload.audioFiles.length > 0) {
+      const audRes = await this.importAudioFiles(payload.audioFiles, {
+        createUnmatched: true,
+        onProgress: payload.onProgress,
+      });
+      matchedAudio = audRes.matched;
+      createdAudio = audRes.created;
+    }
 
     return {
       ok: true,
       importedWords,
       importedRoots,
       importedTranscripts,
+      importedStaging,
+      matchedAudio,
+      createdAudio,
       meta: this.getMeta(),
     };
   }
@@ -1586,12 +2228,12 @@ class LocalStudioStore {
     const LAT_RE = /[A-Za-zčšṣžġəāēīōū]/;
 
     const lines = (payload.text || '').replace(/\r\n/g, '\n').split('\n');
-    const msgs: Array<{ date: string; year: number; sender: string; text: string }> = [];
+    const msgs: Array<{ date: string; year: number; time: string; sender: string; text: string }> = [];
     for (const line of lines) {
       const m = MSG_RE.exec(line);
       if (m) {
         const rawY = parseInt((m[1].split(/[./-]/)[2] || '0'), 10);
-        msgs.push({ date: m[1], year: rawY < 100 ? 2000 + rawY : rawY, sender: m[3].trim(), text: m[4].trim() });
+        msgs.push({ date: m[1], year: rawY < 100 ? 2000 + rawY : rawY, time: m[2], sender: m[3].trim(), text: m[4].trim() });
       } else if (msgs.length > 0 && line.trim()) {
         msgs[msgs.length - 1].text += '\n' + line.trim();
       }
@@ -1608,6 +2250,7 @@ class LocalStudioStore {
     const push = (rawWord: string, he: string, en: string, idx: number, conf: number) => {
       const word = normalizeOrthography(rawWord).replace(/^["'״׳\-–—•*\s]+|["'״׳\-–—•*\s.,!?;:]+$/g, '').trim();
       if (!word || word.length < 2 || word.length > 48 || /^https?:\/\//i.test(word) || /^\d+$/.test(word)) return;
+      if (/\.(opus|ogg|mp3|m4a|jpg|jpeg|png|webp|mp4|pdf|vcf)$/i.test(word)) return;
       const folded = foldForSearch(word);
       if (!folded || folded.length < 2) return;
       if (existing.has(folded)) {
@@ -1638,6 +2281,7 @@ class LocalStudioStore {
 
     for (let i = 0; i < filtered.length; i++) {
       for (const ln of filtered[i].text.split('\n').map((s) => s.trim()).filter(Boolean)) {
+        if (/(file attached|<attached:|מצורף קובץ)/i.test(ln)) continue;
         const pair = /^([^=\-–—:]{2,42})\s*(?:=|:|\s[-–—]\s)\s*(.{1,80})$/.exec(ln);
         if (pair) {
           const [left, right] = [pair[1].trim(), pair[2].trim()];
@@ -1666,6 +2310,196 @@ class LocalStudioStore {
       filteredMessages: filtered.length,
       candidates,
       skippedExisting,
+      meta: this.getMeta(),
+    };
+  }
+
+  async importWhatsAppFolder(payload: {
+    text?: string;
+    audioFiles?: File[];
+    minYear?: number;
+    includeHebrewOnly?: boolean;
+    saveToStaging?: boolean;
+    importVoiceNotes?: boolean;
+    onProgress?: (done: number, total: number) => void;
+  }) {
+    await this.ensureLoaded();
+    const minYear = payload.minYear ?? 2025;
+    const MSG_RE = /^[\u200e\u200f]*\[?(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}),?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]?\s*[-–]?\s*([^:]+):\s*(.*)$/i;
+    const ATTACH_AUDIO_RE = /([A-Za-z0-9_\u0590-\u05ff .()-]+\.(?:opus|ogg|mp3|m4a|wav|webm|aac|flac|wma))/gi;
+
+    // 1. Parse text chat -> Staging candidates + attachment metadata map
+    let totalMessages = 0;
+    let filteredMessages = 0;
+    let candidatesAdded = 0;
+    let skippedExisting = 0;
+    const chatAudioMeta = new Map<string, { sender: string; date: string; year: number; time: string; context: string }>();
+
+    if (payload.text && payload.text.trim()) {
+      const textRes = await this.extractWhatsApp({
+        text: payload.text,
+        minYear,
+        includeHebrewOnly: payload.includeHebrewOnly,
+        saveToStaging: payload.saveToStaging !== false,
+      });
+      totalMessages = textRes.totalMessages;
+      filteredMessages = textRes.filteredMessages;
+      candidatesAdded = textRes.candidates.length;
+      skippedExisting = textRes.skippedExisting;
+
+      const lines = payload.text.replace(/\r\n/g, '\n').split('\n');
+      const msgs: Array<{ date: string; year: number; time: string; sender: string; text: string }> = [];
+      for (const line of lines) {
+        const m = MSG_RE.exec(line);
+        if (m) {
+          const rawY = parseInt((m[1].split(/[./-]/)[2] || '0'), 10);
+          msgs.push({ date: m[1], year: rawY < 100 ? 2000 + rawY : rawY, time: m[2], sender: m[3].trim(), text: m[4].trim() });
+        } else if (msgs.length > 0 && line.trim()) {
+          msgs[msgs.length - 1].text += '\n' + line.trim();
+        }
+      }
+
+      for (let i = 0; i < msgs.length; i++) {
+        const msg = msgs[i];
+        const matches = [...msg.text.matchAll(ATTACH_AUDIO_RE)];
+        if (!matches.length) continue;
+        const ctxLines: string[] = [];
+        for (let k = Math.max(0, i - 2); k <= Math.min(msgs.length - 1, i + 2); k++) {
+          if (k === i) continue;
+          const t = msgs[k].text.replace(/\s+/g, ' ').trim();
+          if (!t || /\.(opus|ogg|jpg|webp|mp4)\b/i.test(t) || t.includes('<Media omitted>')) continue;
+          ctxLines.push(`${msgs[k].sender}: ${t.slice(0, 160)}`);
+        }
+        const metaObj = {
+          sender: msg.sender,
+          date: msg.date,
+          year: msg.year,
+          time: msg.time,
+          context: ctxLines.join('\n'),
+        };
+        for (const mt of matches) {
+          const fn = basenameOf(mt[1]).trim();
+          if (!fn) continue;
+          chatAudioMeta.set(fn.toLowerCase(), metaObj);
+          const waTok = extractWaMediaToken(fn);
+          if (waTok) chatAudioMeta.set(`wa:${waTok}`, metaObj);
+          const norm = normalizeAudioKey(fn);
+          if (norm) chatAudioMeta.set(`stem:${norm}`, metaObj);
+        }
+      }
+    }
+
+    // 2. Import voice notes & audio files from the folder into IndexedDB + TranscriptRecording
+    const rawFiles = payload.audioFiles || [];
+    const audioOnly = rawFiles.filter((f) => isAudioFilename(f.name));
+    const ignoredFiles = rawFiles.length - audioOnly.length;
+    let voiceNotesImported = 0;
+    let voiceNotesLinkedToChat = 0;
+
+    if (payload.importVoiceNotes !== false && audioOnly.length > 0) {
+      // Filter by minYear if filename or chat message has a year
+      const selectedFiles = audioOnly.filter((f) => {
+        const base = basenameOf(f.name);
+        const waTok = extractWaMediaToken(base);
+        const meta =
+          chatAudioMeta.get(base.toLowerCase()) ||
+          (waTok ? chatAudioMeta.get(`wa:${waTok}`) : undefined) ||
+          chatAudioMeta.get(`stem:${normalizeAudioKey(base)}`);
+        if (meta && meta.year) return meta.year >= minYear;
+        const yrMatch = /(?:PTT|AUD)-(\d{4})\d{4}-WA/i.exec(base);
+        if (yrMatch) return parseInt(yrMatch[1], 10) >= minYear;
+        return true;
+      });
+
+      const existingKeys = new Set(await idbGetAllKeys(STORE_AUDIO));
+      const now = new Date().toISOString();
+      const batch: LocalAudioRecord[] = [];
+      let done = 0;
+
+      const flush = async () => {
+        if (!batch.length) return;
+        await idbPutBatch(STORE_AUDIO, batch.splice(0, batch.length));
+      };
+
+      for (const file of selectedFiles) {
+        const filename = basenameOf(file.name);
+        if (!filename) continue;
+        if (!existingKeys.has(filename)) {
+          const { blob, mimeType } = normalizeBlobForPlayback(file, filename);
+          batch.push({
+            filename,
+            blob,
+            mimeType,
+            bytes: blob.size,
+            dirty: true,
+            updatedAt: now,
+          });
+          existingKeys.add(filename);
+        }
+
+        const waTok = extractWaMediaToken(filename);
+        const meta =
+          chatAudioMeta.get(filename.toLowerCase()) ||
+          (waTok ? chatAudioMeta.get(`wa:${waTok}`) : undefined) ||
+          chatAudioMeta.get(`stem:${normalizeAudioKey(filename)}`);
+        if (meta) voiceNotesLinkedToChat++;
+
+        const existingIdx = this.findMatchingTranscriptIndex(filename);
+        const stem = stemOf(filename);
+        const waDate = /(?:PTT|AUD)-(\d{4})(\d{2})(\d{2})-WA/i.exec(filename);
+        const dateLabel = meta?.date || (waDate ? `${waDate[1]}-${waDate[2]}-${waDate[3]}` : '');
+        const niceTitle = [dateLabel, meta?.sender, stem].filter(Boolean).join(' · ');
+
+        if (existingIdx >= 0) {
+          const prev = this.state.transcripts[existingIdx];
+          this.state.transcripts[existingIdx] = {
+            ...prev,
+            title: prev.title || niceTitle,
+            speaker: prev.speaker || meta?.sender || '',
+            notes: prev.notes || meta?.context || undefined,
+            source: prev.source || 'whatsapp',
+            local_filename: filename,
+            audio_url: `local_audio:${filename}`,
+          };
+        } else {
+          const recId = waTok
+            ? `wa_${waTok.toLowerCase()}`
+            : `wa_${stem.toLowerCase().replace(/[^a-z0-9\u0590-\u05ff]+/g, '_').slice(0, 56)}`;
+          this.state.transcripts.push({
+            id: recId,
+            title: niceTitle || stem,
+            source: 'whatsapp',
+            speaker: meta?.sender || '',
+            notes: meta?.context || undefined,
+            local_filename: filename,
+            audio_url: `local_audio:${filename}`,
+            segments: [],
+          });
+          voiceNotesImported++;
+        }
+
+        done++;
+        if (batch.length >= 25) {
+          await flush();
+          payload.onProgress?.(done, selectedFiles.length);
+        }
+      }
+
+      await flush();
+      payload.onProgress?.(selectedFiles.length, selectedFiles.length);
+      this.syncSpeakersFromCorpus();
+      this.state.dirtyCount++;
+      await this.persist();
+    }
+
+    return {
+      totalMessages,
+      filteredMessages,
+      candidatesAdded,
+      skippedExisting,
+      voiceNotesImported,
+      voiceNotesLinkedToChat,
+      ignoredFiles,
       meta: this.getMeta(),
     };
   }

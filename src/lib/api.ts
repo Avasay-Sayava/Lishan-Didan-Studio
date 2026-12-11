@@ -113,6 +113,7 @@ export interface BootstrapPayload {
   igt: IgtGloss[];
   entryMeta: EntryAcademicMeta[];
   coverage: CoverageReport;
+  aiEnabled: boolean;
   ai: { providers: AIProviderStatus[]; settings: AISettings };
   jobs: BatchJobStatus[];
 }
@@ -160,32 +161,46 @@ export const api = {
     igtJson?: string;
     entryMetaJson?: string;
     archiveJson?: string;
+    stagingJson?: string;
+    stagedYaml?: string;
+    whatsappText?: string;
+    audioFiles?: File[];
+    onProgress?: (done: number, total: number) => void;
   }) => localStore.importDataPack(payload),
 
   // ---- Bootstrap / Meta / Undo ----
   bootstrap: async (): Promise<BootstrapPayload> => {
     await localStore.ensureLoaded();
     const st = localStore.getState();
-    let ai: { providers: AIProviderStatus[]; settings: AISettings };
+    const defaultSettings: AISettings = {
+      providerOrder: ['gemini', 'groq', 'zai', 'siliconflow', 'modelscope', 'kilo'],
+      audioProvider: 'gemini',
+      audioModel: 'gemini-3.5-transcribe',
+      providers: {
+        gemini: { enabled: true, model: 'gemini-4-hydrogen' },
+        groq: { enabled: true, model: 'llama-3.3-70b-versatile' },
+        zai: { enabled: true, model: 'glm-4.7-flash' },
+        siliconflow: { enabled: false, model: 'Qwen/Qwen3-8B' },
+        modelscope: { enabled: false, model: 'Qwen/Qwen3.5-35B-A3B' },
+        kilo: { enabled: false, model: 'kilo-auto/free' },
+      },
+    };
+    let aiEnabled = false;
+    let ai: { providers: AIProviderStatus[]; settings: AISettings } = {
+      providers: [],
+      settings: defaultSettings,
+    };
     try {
-      ai = await jsonFetch<{ providers: AIProviderStatus[]; settings: AISettings }>('/api/ai/providers');
-    } catch {
+      const res = await jsonFetch<{ aiEnabled?: boolean; providers?: AIProviderStatus[]; settings?: AISettings | null }>(
+        '/api/ai/providers',
+      );
+      aiEnabled = res.aiEnabled !== false && Array.isArray(res.providers) && res.providers.length > 0;
       ai = {
-        providers: [],
-        settings: {
-          providerOrder: ['gemini', 'groq', 'zai', 'siliconflow', 'modelscope', 'kilo'],
-          audioProvider: 'gemini',
-          audioModel: 'gemini-3.5-transcribe',
-          providers: {
-            gemini: { enabled: true, model: 'gemini-4-hydrogen' },
-            groq: { enabled: true, model: 'llama-3.3-70b-versatile' },
-            zai: { enabled: true, model: 'glm-4.7-flash' },
-            siliconflow: { enabled: false, model: 'Qwen/Qwen3-8B' },
-            modelscope: { enabled: false, model: 'Qwen/Qwen3.5-35B-A3B' },
-            kilo: { enabled: false, model: 'kilo-auto/free' },
-          },
-        },
+        providers: res.providers || [],
+        settings: res.settings || defaultSettings,
       };
+    } catch {
+      aiEnabled = false;
     }
 
     return {
@@ -199,6 +214,7 @@ export const api = {
       igt: st.igt,
       entryMeta: st.entryMeta,
       coverage: localStore.computeCoverage(),
+      aiEnabled,
       ai,
       jobs: [...clientJobs.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, 20),
     };
@@ -231,6 +247,7 @@ export const api = {
   },
   saveSpeaker: (profile: Partial<SpeakerProfile> & { name: string }) => localStore.saveSpeaker(profile),
   deleteSpeaker: (id: string) => localStore.deleteSpeaker(id),
+  cleanSpeakers: () => localStore.cleanAndDedupeSpeakers(),
 
   igtList: async (recordingId?: string) => {
     await localStore.ensureLoaded();
@@ -278,6 +295,20 @@ export const api = {
   },
 
   uploadAudio: (file: File | Blob, filename: string) => localStore.saveAudioBlob(file, filename),
+  importAudioFiles: (
+    files: File[],
+    options?: {
+      createUnmatched?: boolean;
+      source?: string;
+      speaker?: string;
+      onProgress?: (done: number, total: number) => void;
+    },
+  ) => localStore.importAudioFiles(files, options),
+  linkAudioFileToRecording: (recordingId: string, file: File) =>
+    localStore.linkAudioFileToRecording(recordingId, file),
+  getAudioFilenameSet: () => localStore.getAudioFilenameSet(),
+  getAudioBlobByRef: (ref: { audioUrl?: string; filename?: string; driveFileId?: string }) =>
+    localStore.getAudioBlobByRef(ref),
 
   saveTranscript: (rec: TranscriptRecording) => localStore.saveTranscript(rec),
   createTranscript: (rec: TranscriptRecording) => localStore.saveTranscript(rec),
@@ -286,12 +317,22 @@ export const api = {
   saveStaging: (item: Partial<StagingCandidate> & { word: string }) => localStore.saveStaging(item),
   deleteStaging: (id: string) => localStore.deleteStaging(id),
   clearStaging: () => localStore.clearStaging(),
+  importStagingFile: (rawText: string, filename: string) => localStore.importStagingFile(rawText, filename),
   extractWhatsApp: (payload: {
     text: string;
     minYear?: number;
     includeHebrewOnly?: boolean;
     saveToStaging?: boolean;
   }) => localStore.extractWhatsApp(payload),
+  importWhatsAppFolder: (payload: {
+    text?: string;
+    audioFiles?: File[];
+    minYear?: number;
+    includeHebrewOnly?: boolean;
+    saveToStaging?: boolean;
+    importVoiceNotes?: boolean;
+    onProgress?: (done: number, total: number) => void;
+  }) => localStore.importWhatsAppFolder(payload),
 
   detectors: () => localStore.runDetectors(),
   dismissedList: async () => {
@@ -544,6 +585,115 @@ export const api = {
           emitJobs();
         }
         job.status = 'completed';
+        emitJobs();
+      })();
+    }
+
+    return job;
+  },
+
+  startTranscribeWhatsAppJob: async (
+    recordingIds: string[],
+    provider: 'gemini' | 'groq' = 'gemini',
+    autoStageWords = true,
+  ): Promise<BatchJobStatus> => {
+    await localStore.ensureLoaded();
+    const idSet = new Set(recordingIds);
+    const targets = localStore
+      .getState()
+      .transcripts.filter((t) => (idSet.size ? idSet.has(t.id) : t.source === 'whatsapp') && (t.segments || []).length === 0);
+    const now = new Date().toISOString();
+    const job: BatchJobStatus = {
+      id: `job_wa_tr_${Date.now()}`,
+      kind: 'transcribe_whatsapp',
+      status: targets.length === 0 ? 'completed' : 'running',
+      total: targets.length,
+      completed: 0,
+      failed: 0,
+      currentLabel: targets[0]?.title || 'All selected clips already transcribed',
+      startedAt: now,
+      updatedAt: now,
+    };
+    clientJobs.set(job.id, job);
+    jobControl.set(job.id, { paused: false, cancelled: false });
+    emitJobs();
+
+    if (targets.length > 0) {
+      void (async () => {
+        const seenStaged = new Set(localStore.getState().staging.map((s) => (s.normalizedWord || s.word).toLowerCase()));
+        for (const rec of targets) {
+          const ok = await waitWhilePaused(job.id);
+          if (!ok) {
+            job.status = 'cancelled';
+            emitJobs();
+            return;
+          }
+          job.currentLabel = rec.title;
+          job.updatedAt = new Date().toISOString();
+          emitJobs();
+          try {
+            const audio = await localStore.getAudioBlobByRef({
+              audioUrl: rec.audio_url,
+              filename: rec.local_filename,
+              driveFileId: rec.driveFileId,
+            });
+            if (!audio) {
+              throw new Error('Audio blob not found locally');
+            }
+            const res = await api.aiTranscribe({
+              file: audio.blob,
+              filename: audio.filename,
+              referenceText: rec.notes,
+              provider,
+            });
+            const endSec = res.words?.length ? res.words[res.words.length - 1].end : 8;
+            const latest = localStore.getState().transcripts.find((t) => t.id === rec.id) || rec;
+            await localStore.saveTranscript({
+              ...latest,
+              segments: [
+                {
+                  id: `seg_${Date.now()}`,
+                  start: 0,
+                  end: Number(endSec.toFixed(2)),
+                  sender: latest.speaker || 'WhatsApp',
+                  ld: res.ld || '',
+                  en: res.en || '',
+                  he: res.he || '',
+                  words: res.words || [],
+                },
+              ],
+            });
+            if (autoStageWords && res.ld) {
+              const tokens = res.ld
+                .split(/[\s,.;:!?()\[\]"'״׳—–\-]+/)
+                .map((t) => t.trim())
+                .filter((t) => t.length >= 3 && /[A-Za-zčšṣžġəāēīōū]/.test(t));
+              for (const tok of tokens) {
+                const lower = tok.toLowerCase();
+                if (seenStaged.has(lower)) continue;
+                const hits = localStore.lookupSurface(tok);
+                if (hits.length > 0) continue;
+                seenStaged.add(lower);
+                await localStore.saveStaging({
+                  word: tok,
+                  entryType: 'word',
+                  source: 'whatsapp',
+                  sourceMeta: rec.title,
+                  context: [res.ld, res.he ? `HE: ${res.he}` : '', res.en ? `EN: ${res.en}` : ''].filter(Boolean),
+                  status: 'pending',
+                });
+              }
+            }
+            job.completed++;
+          } catch (err) {
+            job.failed++;
+            job.error = `${rec.title}: ${err instanceof Error ? err.message : String(err)}`;
+          }
+          job.updatedAt = new Date().toISOString();
+          emitJobs();
+        }
+        job.status = 'completed';
+        job.updatedAt = new Date().toISOString();
         emitJobs();
       })();
     }

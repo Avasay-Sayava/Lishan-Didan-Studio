@@ -106,6 +106,7 @@ interface GlossaryViewProps {
   entryMetaMap: Map<string, EntryAcademicMeta>;
   globalSearch: string;
   selectedEntry: { type: 'word' | 'root'; id: string } | null;
+  aiEnabled?: boolean;
   onSelectEntry: (sel: { type: 'word' | 'root'; id: string } | null) => void;
   onWordSaved: (w: WordEntry) => void;
   onRootSaved: (r: RootEntry) => void;
@@ -124,6 +125,7 @@ export function GlossaryView({
   entryMetaMap,
   globalSearch,
   selectedEntry,
+  aiEnabled = true,
   onSelectEntry,
   onWordSaved,
   onRootSaved,
@@ -860,15 +862,17 @@ export function GlossaryView({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleAiAutofill}
-              disabled={aiBusy}
-              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8]" />
-              {aiBusy ? 'Filling…' : 'AI Auto-Fill'}
-            </button>
+            {aiEnabled && (
+              <button
+                type="button"
+                onClick={handleAiAutofill}
+                disabled={aiBusy}
+                className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8]" />
+                {aiBusy ? 'Filling…' : 'AI Auto-Fill'}
+              </button>
+            )}
             <button
               type="button"
               onClick={handleSave}
