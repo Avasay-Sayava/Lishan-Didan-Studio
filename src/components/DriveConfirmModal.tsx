@@ -156,8 +156,7 @@ export function DriveConfirmModal({
           <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-400">
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
             <span>
-              Files are written directly from your browser to your private Google Drive — never stored on the shared
-              public tool server.
+              Runs in the background directly from your browser to your private Google Drive — you can keep working while files upload.
             </span>
           </div>
 
@@ -172,9 +171,8 @@ export function DriveConfirmModal({
         <div className="px-4 py-2.5 border-t border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] flex items-center justify-end gap-2">
           <button
             type="button"
-            disabled={busy}
             onClick={onCancel}
-            className="h-8 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs font-medium disabled:opacity-45 cursor-pointer"
+            className="h-8 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs font-medium cursor-pointer"
           >
             Cancel
           </button>
@@ -185,7 +183,7 @@ export function DriveConfirmModal({
             className="h-8 px-3.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
           >
             <CloudUpload className="w-3.5 h-3.5" />
-            {busy ? 'Syncing to Drive…' : 'Sync to Google Drive'}
+            {busy ? 'Syncing in Background…' : 'Sync in Background'}
           </button>
         </div>
       </div>

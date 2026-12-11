@@ -19,6 +19,7 @@ import type {
   TargetSlot,
   TranscriptRecording,
   TranscriptSegment,
+  WhatsAppMessage,
   WordEntry,
 } from '../../shared/types';
 import {
@@ -124,6 +125,77 @@ export function formatMonthTitle(monthKey: string): string {
   return monthKey && monthKey !== 'undated' ? `WhatsApp · ${monthKey}` : 'WhatsApp · Undated';
 }
 
+const BIDI_MARKS_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const WA_MSG_LINE_RE =
+  /^\[?(\d{1,4}[./-]\d{1,2}[./-]\d{2,4}),?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]?\s*(?:[-–—]\s*)?([^:]{1,80}):\s*(.*)$/i;
+const WA_ATTACH_AUDIO_RE =
+  /([A-Za-z0-9_\u0590-\u05ff .()-]+\.(?:opus|ogg|mp3|m4a|wav|webm|aac|flac|wma))/gi;
+
+export function isWhatsAppChatText(rawText: string): boolean {
+  const sample = (rawText || '').slice(0, 6000).replace(BIDI_MARKS_RE, '');
+  const lines = sample.split(/\r?\n/).slice(0, 40);
+  let hits = 0;
+  for (const ln of lines) {
+    if (WA_MSG_LINE_RE.test(ln.trim())) {
+      hits++;
+      if (hits >= 2) return true;
+    }
+  }
+  return hits >= 1;
+}
+
+export function parseWhatsAppChatMessages(rawText: string): WhatsAppMessage[] {
+  const lines = (rawText || '').replace(/\r\n/g, '\n').split('\n');
+  const parsed: WhatsAppMessage[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(BIDI_MARKS_RE, '');
+    const trimmed = line.trim();
+    const m = WA_MSG_LINE_RE.exec(trimmed);
+    if (m) {
+      const dateStr = m[1];
+      const timeStr = m[2];
+      const sender = m[3].trim();
+      const body = m[4].trim();
+      const parts = dateStr.split(/[./-]/).map((n) => parseInt(n, 10));
+      let year = 0;
+      if (parts[0] >= 1900) year = parts[0];
+      else if (parts[2] !== undefined) year = parts[2] < 100 ? 2000 + parts[2] : parts[2];
+
+      const month = extractMonthKey('', dateStr);
+      parsed.push({
+        id: `wam_${parsed.length + 1}_${dateStr.replace(/\D/g, '')}_${timeStr.replace(/\D/g, '')}`,
+        index: parsed.length,
+        date: dateStr,
+        month,
+        year,
+        time: timeStr,
+        sender,
+        text: body,
+      });
+    } else if (parsed.length > 0 && trimmed) {
+      parsed[parsed.length - 1].text += '\n' + trimmed;
+    }
+  }
+
+  for (const msg of parsed) {
+    WA_ATTACH_AUDIO_RE.lastIndex = 0;
+    const match = WA_ATTACH_AUDIO_RE.exec(msg.text);
+    if (match) {
+      msg.audioFilename = basenameOf(match[1]);
+      if (msg.month === 'undated') {
+        msg.month = extractMonthKey(msg.audioFilename, msg.date);
+      }
+      if (!msg.year) {
+        const ym = /(?:PTT|AUD)-(\d{4})\d{4}-WA/i.exec(msg.audioFilename);
+        if (ym) msg.year = parseInt(ym[1], 10);
+      }
+    }
+  }
+
+  return parsed;
+}
+
 export function getSegmentAudioCandidates(seg: TranscriptSegment): string[] {
   const raw = seg as TranscriptSegment & { filename?: string; file?: string; audio?: string };
   const out: string[] = [];
@@ -212,6 +284,7 @@ export interface WorkspaceState {
   entryMeta: EntryAcademicMeta[];
   staging: StagingCandidate[];
   dismissed: Array<{ key: string; category: string; created_at: string }>;
+  whatsappMessages: WhatsAppMessage[];
   dirtyCount: number;
   lastDriveSyncAt?: string;
   driveFolderId?: string;
@@ -240,6 +313,7 @@ function emptyWorkspace(): WorkspaceState {
     entryMeta: [],
     staging: [],
     dismissed: [],
+    whatsappMessages: [],
     dirtyCount: 0,
     driveAudioIndex: {},
     githubRepo: '',
@@ -406,6 +480,7 @@ class LocalStudioStore {
       transcriptCount: this.state.transcripts.length,
       attestationCount: this.state.attestations.length,
       stagingPendingCount: pendingStaging,
+      whatsappMessageCount: this.state.whatsappMessages.length,
       canUndo: this.undoStack.length > 0,
       canRedo: this.redoStack.length > 0,
       undoLabel: this.undoStack[this.undoStack.length - 1]?.action,
@@ -897,11 +972,52 @@ class LocalStudioStore {
       ...rec,
       id: rec.id || `rec_${Date.now()}`,
     };
-    this.state.transcripts = [...this.state.transcripts.filter((t) => t.id !== record.id), record];
+    const idx = this.state.transcripts.findIndex((t) => t.id === record.id);
+    if (idx >= 0) {
+      this.state.transcripts = this.state.transcripts.map((t, i) => (i === idx ? record : t));
+    } else {
+      this.pushUndo(`Add recording "${record.title || record.id}"`);
+      this.state.transcripts = [record, ...this.state.transcripts];
+    }
     this.syncSpeakersFromCorpus();
     this.state.dirtyCount++;
     await this.persist();
     return { transcript: record, meta: this.getMeta() };
+  }
+
+  async renameTranscript(
+    id: string,
+    patch: { title?: string; speaker?: string; notes?: string; month?: string },
+  ): Promise<{ transcript: TranscriptRecording; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const idx = this.state.transcripts.findIndex((t) => t.id === id);
+    if (idx < 0) throw new Error(`Recording "${id}" not found`);
+    const existing = this.state.transcripts[idx];
+    this.pushUndo(`Rename "${existing.title}"`);
+    const updated: TranscriptRecording = {
+      ...existing,
+      title: patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
+      speaker: patch.speaker !== undefined ? patch.speaker.trim() || undefined : existing.speaker,
+      notes: patch.notes !== undefined ? patch.notes.trim() || undefined : existing.notes,
+      month: patch.month !== undefined ? patch.month.trim() || undefined : existing.month,
+    };
+    this.state.transcripts = this.state.transcripts.map((t, i) => (i === idx ? updated : t));
+    this.syncSpeakersFromCorpus();
+    this.state.dirtyCount++;
+    await this.persist();
+    return { transcript: updated, meta: this.getMeta() };
+  }
+
+  async deleteTranscript(id: string): Promise<{ ok: boolean; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const existing = this.state.transcripts.find((t) => t.id === id);
+    if (!existing) throw new Error(`Recording "${id}" not found`);
+    this.pushUndo(`Delete "${existing.title}"`);
+    this.state.transcripts = this.state.transcripts.filter((t) => t.id !== id);
+    this.state.igt = this.state.igt.filter((g) => g.recordingId !== id);
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, meta: this.getMeta() };
   }
 
   async saveAttestation(att: Omit<Attestation, 'id' | 'createdAt'> & { id?: string }): Promise<{ attestation: Attestation; meta: StudioMeta }> {
@@ -1335,6 +1451,7 @@ class LocalStudioStore {
 
     await flushBatch();
     options?.onProgress?.(audioFiles.length, audioFiles.length);
+    this.relinkWhatsAppMessagesToTranscripts();
     this.syncSpeakersFromCorpus();
     this.state.dirtyCount++;
     await this.persist();
@@ -1666,6 +1783,7 @@ class LocalStudioStore {
       entryMeta: this.state.entryMeta,
       staging: this.state.staging,
       dismissed: this.state.dismissed,
+      whatsappMessages: this.state.whatsappMessages,
       pendingAudio,
     };
   }
@@ -1720,11 +1838,13 @@ class LocalStudioStore {
     if (res.entryMeta) this.state.entryMeta = res.entryMeta;
     if (res.staging) this.state.staging = res.staging;
     if (res.dismissed) this.state.dismissed = res.dismissed;
+    if (res.whatsappMessages) this.state.whatsappMessages = res.whatsappMessages;
     this.state.driveFolderId = res.folderId;
     this.state.driveFolderUrl = res.folderUrl;
     this.state.driveAudioIndex = res.audioIndex || {};
     this.state.lastDriveSyncAt = new Date().toISOString();
     this.state.dirtyCount = 0;
+    this.relinkWhatsAppMessagesToTranscripts();
     this.syncSpeakersFromCorpus();
     await this.persist();
   }
@@ -1766,78 +1886,215 @@ class LocalStudioStore {
   parseStagingImport(rawText: string, format: 'json' | 'yaml'): StagingCandidate[] {
     const parsed = format === 'yaml' ? yaml.load(rawText) : JSON.parse(rawText);
     const now = new Date().toISOString();
-    let arr: unknown[] = [];
+    const rawItems: Array<{ item: unknown; forcedType?: 'word' | 'root' }> = [];
+
     if (Array.isArray(parsed)) {
-      arr = parsed;
+      for (const item of parsed) rawItems.push({ item });
     } else if (parsed && typeof parsed === 'object') {
       const obj = parsed as Record<string, unknown>;
-      arr = (
-        Array.isArray(obj.staging)
-          ? obj.staging
-          : Array.isArray(obj.candidates)
-            ? obj.candidates
-            : Array.isArray(obj.items)
-              ? obj.items
-              : Array.isArray(obj.pending)
-                ? obj.pending
-                : Array.isArray(obj.words)
-                  ? obj.words
-                  : []
-      ) as unknown[];
+      const listKeys: Array<[string, 'word' | 'root' | undefined]> = [
+        ['staging', undefined],
+        ['candidates', undefined],
+        ['items', undefined],
+        ['pending', undefined],
+        ['queue', undefined],
+        ['staged_words', 'word'],
+        ['words', 'word'],
+        ['staged_roots', 'root'],
+        ['roots', 'root'],
+      ];
+      let matchedContainer = false;
+      for (const [k, ft] of listKeys) {
+        if (Array.isArray(obj[k])) {
+          matchedContainer = true;
+          for (const item of obj[k] as unknown[]) rawItems.push({ item, forcedType: ft });
+        }
+      }
+      if (!matchedContainer) {
+        // Handle key-value map format: { "bēsa": { meaning_en: "house", ... } }
+        for (const [k, v] of Object.entries(obj)) {
+          if (v && typeof v === 'object' && !Array.isArray(v)) {
+            rawItems.push({ item: { word: k, ...(v as Record<string, unknown>) } });
+          } else if (typeof v === 'string' && v.trim()) {
+            rawItems.push({ item: { word: k, meaning_en: v.trim() } });
+          }
+        }
+      }
     }
+
     const out: StagingCandidate[] = [];
-    for (let i = 0; i < arr.length; i++) {
-      const item = arr[i];
+    for (let i = 0; i < rawItems.length; i++) {
+      const { item, forcedType } = rawItems[i];
+      if (typeof item === 'string' && item.trim()) {
+        const word = normalizeOrthography(item.trim());
+        out.push({
+          id: `stg_imp_${Date.now()}_${i}`,
+          word,
+          normalizedWord: foldForSearch(word),
+          entryType: forcedType || 'word',
+          source: 'manual',
+          sourceMeta: 'Imported staging',
+          status: 'pending',
+          createdAt: now,
+        });
+        continue;
+      }
       if (!item || typeof item !== 'object') continue;
       const o = item as Record<string, unknown>;
-      const rawWord = String(o.word || o.headword || o.root || o.lishan_didan || '').trim();
+      const rawWord = String(
+        o.word || o.headword || o.lemma || o.root || o.lishan_didan || o.ld || o.term || '',
+      ).trim();
       if (!rawWord) continue;
       const word = normalizeOrthography(rawWord);
       const meaningsArr = Array.isArray(o.meanings) ? (o.meanings as Array<Record<string, unknown>>) : [];
-      const mEn = String(o.meaning_en || o.en || meaningsArr[0]?.meaning_en || '').trim() || undefined;
-      const mHe = String(o.meaning_he || o.he || meaningsArr[0]?.meaning_he || '').trim() || undefined;
+      const stemsArr = Array.isArray(o.stems) ? (o.stems as Array<Record<string, unknown>>) : [];
+      const stemMeanings = Array.isArray(stemsArr[0]?.meanings)
+        ? (stemsArr[0].meanings as Array<Record<string, unknown>>)
+        : [];
+      const mEn =
+        String(
+          o.meaning_en ||
+            o.en ||
+            o.gloss_en ||
+            o.english ||
+            meaningsArr[0]?.meaning_en ||
+            stemMeanings[0]?.meaning_en ||
+            '',
+        ).trim() || undefined;
+      const mHe =
+        String(
+          o.meaning_he ||
+            o.he ||
+            o.gloss_he ||
+            o.hebrew ||
+            meaningsArr[0]?.meaning_he ||
+            stemMeanings[0]?.meaning_he ||
+            '',
+        ).trim() || undefined;
       const formsObj = o.forms && typeof o.forms === 'object' ? (o.forms as Record<string, unknown>) : undefined;
       const rawPl = o.plural ?? formsObj?.plural;
       const plural = Array.isArray(rawPl) ? String(rawPl[0] || '') : rawPl ? String(rawPl) : undefined;
       const ctx = Array.isArray(o.context)
         ? o.context.map(String)
-        : o.source_quote
-          ? [String(o.source_quote)]
+        : o.source_quote || o.quote || o.context
+          ? [String(o.source_quote || o.quote || o.context)]
           : undefined;
+      const inferredType: 'word' | 'root' =
+        forcedType ||
+        (o.entryType === 'root' || o.type === 'root' || (!o.word && Boolean(o.root)) ? 'root' : 'word');
       out.push({
         id: String(o.id || `stg_imp_${Date.now()}_${i}`),
         word,
         normalizedWord: foldForSearch(word),
-        entryType: o.entryType === 'root' || (!o.word && Boolean(o.root)) ? 'root' : 'word',
+        entryType: inferredType,
         pos: o.pos ? String(o.pos) : undefined,
         gender: o.gender ? String(o.gender) : undefined,
         plural: plural?.trim() || undefined,
         meaning_en: mEn,
         meaning_he: mHe,
-        rootGuess: o.rootGuess ? String(o.rootGuess) : typeof o.root === 'string' ? o.root : undefined,
-        notes: o.notes ? String(o.notes) : undefined,
+        rootGuess: o.rootGuess
+          ? String(o.rootGuess)
+          : o.root_guess
+            ? String(o.root_guess)
+            : typeof o.root === 'string' && inferredType === 'word'
+              ? o.root
+              : undefined,
+        notes: o.notes ? String(o.notes) : o.note ? String(o.note) : undefined,
         source: (['whatsapp', 'transcript', 'manual', 'elicitation'].includes(String(o.source))
           ? String(o.source)
           : 'manual') as StagingCandidate['source'],
-        sourceMeta: o.sourceMeta ? String(o.sourceMeta) : 'Imported staging',
+        sourceMeta: o.sourceMeta ? String(o.sourceMeta) : o.source_meta ? String(o.source_meta) : 'Imported staging',
         context: ctx,
         confidence: typeof o.confidence === 'number' ? o.confidence : undefined,
         status: o.status === 'approved' || o.status === 'dismissed' ? o.status : 'pending',
-        createdAt: o.createdAt ? String(o.createdAt) : now,
+        createdAt: o.createdAt ? String(o.createdAt) : o.created_at ? String(o.created_at) : now,
       });
     }
     return out;
+  }
+
+  parseDismissedImport(
+    rawText: string,
+    format: 'json' | 'yaml',
+  ): Array<{ key: string; category: string; created_at: string }> {
+    const raw = format === 'yaml' ? yaml.load(rawText) : JSON.parse(rawText);
+    const now = new Date().toISOString();
+    const out: Array<{ key: string; category: string; created_at: string }> = [];
+
+    const pushEntry = (val: unknown, fallbackCat: string) => {
+      if (typeof val === 'string' && val.trim()) {
+        const rawKey = val.trim();
+        const key = rawKey.includes(':') || fallbackCat === 'imported' ? rawKey : `${fallbackCat}:${rawKey}`;
+        out.push({ key, category: fallbackCat, created_at: now });
+      } else if (val && typeof val === 'object') {
+        const o = val as Record<string, unknown>;
+        const k = String(o.key || o.id || '').trim();
+        if (!k) return;
+        out.push({
+          key: k,
+          category: String(o.category || fallbackCat || 'imported'),
+          created_at: String(o.created_at || o.createdAt || now),
+        });
+      }
+    };
+
+    if (Array.isArray(raw)) {
+      for (const d of raw) pushEntry(d, 'imported');
+    } else if (raw && typeof raw === 'object') {
+      const obj = raw as Record<string, unknown>;
+      if (Array.isArray(obj.dismissed)) {
+        for (const d of obj.dismissed) pushEntry(d, 'imported');
+      } else if (Array.isArray(obj.items)) {
+        for (const d of obj.items) pushEntry(d, 'imported');
+      } else {
+        for (const [cat, vals] of Object.entries(obj)) {
+          if (Array.isArray(vals)) {
+            for (const v of vals) pushEntry(v, cat);
+          } else if (vals && typeof vals === 'object') {
+            for (const [subK, subV] of Object.entries(vals as Record<string, unknown>)) {
+              if (subV) pushEntry(subK, cat);
+            }
+          } else if (typeof vals === 'string' || vals === true) {
+            pushEntry(typeof vals === 'string' ? vals : cat, 'imported');
+          }
+        }
+      }
+    }
+
+    return out;
+  }
+
+  async importDismissedFile(
+    rawText: string,
+    filename: string,
+  ): Promise<{ added: number; total: number; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const isYaml = /\.ya?ml$/i.test(filename);
+    const parsed = this.parseDismissedImport(rawText, isYaml ? 'yaml' : 'json');
+    const seen = new Set(this.state.dismissed.map((d) => d.key));
+    let added = 0;
+    for (const d of parsed) {
+      if (!d.key || seen.has(d.key)) continue;
+      seen.add(d.key);
+      this.state.dismissed.unshift(d);
+      added++;
+    }
+    if (added > 0) {
+      this.state.dirtyCount++;
+      await this.persist();
+    }
+    return { added, total: parsed.length, meta: this.getMeta() };
   }
 
   async importStagingFile(rawText: string, filename: string): Promise<{ added: number; total: number; meta: StudioMeta }> {
     await this.ensureLoaded();
     const isYaml = /\.ya?ml$/i.test(filename);
     const parsed = this.parseStagingImport(rawText, isYaml ? 'yaml' : 'json');
-    const seen = new Set(this.state.staging.map((s) => foldForSearch(s.word)));
+    const seen = new Set(this.state.staging.map((s) => `${s.entryType}:${foldForSearch(s.word)}`));
     let added = 0;
     for (const c of parsed) {
-      const k = foldForSearch(c.word);
-      if (!k || seen.has(k)) continue;
+      const k = `${c.entryType}:${foldForSearch(c.word)}`;
+      if (!foldForSearch(c.word) || seen.has(k)) continue;
       seen.add(k);
       this.state.staging.unshift(c);
       added++;
@@ -1849,11 +2106,113 @@ class LocalStudioStore {
     return { added, total: parsed.length, meta: this.getMeta() };
   }
 
+  relinkWhatsAppMessagesToTranscripts(): number {
+    if (!this.state.whatsappMessages.length) return 0;
+    let linked = 0;
+    for (let i = 0; i < this.state.whatsappMessages.length; i++) {
+      const msg = this.state.whatsappMessages[i];
+      if (!msg.audioFilename) continue;
+      const segHit = this.findMatchingSegment(msg.audioFilename);
+      if (segHit) {
+        const rec = this.state.transcripts[segHit.recIdx];
+        const seg = rec.segments[segHit.segIdx];
+        msg.recordingId = rec.id;
+        msg.segmentId = seg.id;
+        // Backfill sender/date/chat context onto the segment if missing
+        if (!seg.sender && msg.sender) seg.sender = msg.sender;
+        if (!seg.date && msg.date) seg.date = `${msg.date} ${msg.time}`.trim();
+        linked++;
+      } else {
+        const recIdx = this.findMatchingTranscriptIndex(msg.audioFilename);
+        if (recIdx >= 0) {
+          msg.recordingId = this.state.transcripts[recIdx].id;
+          msg.segmentId = this.state.transcripts[recIdx].segments[0]?.id;
+          linked++;
+        }
+      }
+    }
+    return linked;
+  }
+
+  private mergeWhatsAppMessages(incoming: WhatsAppMessage[]): number {
+    if (!incoming.length) return 0;
+    const sig = (m: Pick<WhatsAppMessage, 'date' | 'time' | 'sender' | 'text'>) =>
+      `${m.date}|${m.time}|${m.sender.toLowerCase()}|${m.text.slice(0, 120)}`;
+    const existingBySig = new Map<string, WhatsAppMessage>();
+    for (const m of this.state.whatsappMessages) existingBySig.set(sig(m), m);
+
+    let added = 0;
+    for (const m of incoming) {
+      const s = sig(m);
+      const prev = existingBySig.get(s);
+      if (prev) {
+        if (!prev.audioFilename && m.audioFilename) prev.audioFilename = m.audioFilename;
+        if (prev.month === 'undated' && m.month !== 'undated') prev.month = m.month;
+        continue;
+      }
+      const nextMsg: WhatsAppMessage = {
+        ...m,
+        id: m.id || `wam_${Date.now()}_${added}`,
+        index: this.state.whatsappMessages.length,
+      };
+      this.state.whatsappMessages.push(nextMsg);
+      existingBySig.set(s, nextMsg);
+      added++;
+    }
+    // Keep sequential indices
+    this.state.whatsappMessages.forEach((m, idx) => {
+      m.index = idx;
+    });
+    return added;
+  }
+
+  async markWhatsAppMessagesAnalyzed(ids: string[], analyzed = true): Promise<void> {
+    await this.ensureLoaded();
+    if (!ids.length) return;
+    const set = new Set(ids);
+    let changed = false;
+    for (const m of this.state.whatsappMessages) {
+      if (set.has(m.id) && Boolean(m.analyzed) !== analyzed) {
+        m.analyzed = analyzed;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.state.dirtyCount++;
+      await this.persist();
+    }
+  }
+
+  async resetWhatsAppAnalysis(month?: string): Promise<void> {
+    await this.ensureLoaded();
+    let changed = false;
+    for (const m of this.state.whatsappMessages) {
+      if ((!month || month === 'all' || m.month === month) && m.analyzed) {
+        m.analyzed = false;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.state.dirtyCount++;
+      await this.persist();
+    }
+  }
+
+  async clearWhatsAppChat(): Promise<{ cleared: number; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const cleared = this.state.whatsappMessages.length;
+    this.state.whatsappMessages = [];
+    this.state.dirtyCount++;
+    await this.persist();
+    return { cleared, meta: this.getMeta() };
+  }
+
   async importDataPack(payload: {
     wordsYaml?: string;
     rootsYaml?: string;
     transcriptsJson?: string;
     dismissedJson?: string;
+    dismissedFiles?: Array<{ name: string; text: string }>;
     attestationsJson?: string;
     speakersJson?: string;
     igtJson?: string;
@@ -1861,6 +2220,8 @@ class LocalStudioStore {
     archiveJson?: string;
     stagingJson?: string;
     stagedYaml?: string;
+    stagingFiles?: Array<{ name: string; text: string }>;
+    whatsappChatJson?: string;
     whatsappText?: string;
     audioFiles?: File[];
     onProgress?: (done: number, total: number) => void;
@@ -1871,6 +2232,8 @@ class LocalStudioStore {
     let importedRoots = 0;
     let importedTranscripts = 0;
     let importedStaging = 0;
+    let importedDismissed = 0;
+    let importedChatMessages = 0;
     let matchedAudio = 0;
     let createdAudio = 0;
 
@@ -1892,6 +2255,9 @@ class LocalStudioStore {
       if (Array.isArray(archive.speakers)) this.state.speakers = archive.speakers;
       if (Array.isArray(archive.igt)) this.state.igt = archive.igt;
       if (Array.isArray(archive.entryMeta)) this.state.entryMeta = archive.entryMeta;
+      if (Array.isArray(archive.whatsappMessages)) {
+        importedChatMessages += this.mergeWhatsAppMessages(archive.whatsappMessages);
+      }
     }
 
     if (payload.wordsYaml || payload.rootsYaml) {
@@ -1927,55 +2293,61 @@ class LocalStudioStore {
       const parsed = JSON.parse(payload.entryMetaJson);
       if (Array.isArray(parsed)) this.state.entryMeta = parsed;
     }
-    if (payload.dismissedJson) {
-      const raw = JSON.parse(payload.dismissedJson);
-      const now = new Date().toISOString();
-      if (Array.isArray(raw)) {
-        this.state.dismissed = raw.map((d) => ({
-          key: String(d.key || d),
-          category: String(d.category || 'imported'),
-          created_at: String(d.created_at || now),
-        }));
-      } else if (raw && typeof raw === 'object') {
-        const list: Array<{ key: string; category: string; created_at: string }> = [];
-        for (const [cat, vals] of Object.entries(raw as Record<string, unknown>)) {
-          if (Array.isArray(vals)) {
-            for (const v of vals) list.push({ key: `${cat}:${String(v)}`, category: cat, created_at: now });
-          }
+
+    // Dismissed (single string or multiple files, merged cleanly)
+    const dismissedSources: Array<{ name: string; text: string }> = [
+      ...(payload.dismissedFiles || []),
+      ...(payload.dismissedJson ? [{ name: 'dismissed.json', text: payload.dismissedJson }] : []),
+    ];
+    if (dismissedSources.length > 0) {
+      const seenDism = new Set(this.state.dismissed.map((d) => d.key));
+      for (const ds of dismissedSources) {
+        const isYaml = /\.ya?ml$/i.test(ds.name);
+        const list = this.parseDismissedImport(ds.text, isYaml ? 'yaml' : 'json');
+        for (const d of list) {
+          if (!d.key || seenDism.has(d.key)) continue;
+          seenDism.add(d.key);
+          this.state.dismissed.unshift(d);
+          importedDismissed++;
         }
-        this.state.dismissed = list;
       }
     }
 
-    if (payload.stagingJson) {
-      const parsed = this.parseStagingImport(payload.stagingJson, 'json');
-      const seen = new Set(this.state.staging.map((s) => foldForSearch(s.word)));
-      for (const c of parsed) {
-        const k = foldForSearch(c.word);
-        if (!k || seen.has(k)) continue;
-        seen.add(k);
-        this.state.staging.unshift(c);
-        importedStaging++;
+    // Staging (supports multiple JSON/YAML files + words/roots wrappers + dicts)
+    const stagingSources: Array<{ name: string; text: string }> = [
+      ...(payload.stagingFiles || []),
+      ...(payload.stagingJson ? [{ name: 'staging.json', text: payload.stagingJson }] : []),
+      ...(payload.stagedYaml ? [{ name: 'staged.yaml', text: payload.stagedYaml }] : []),
+    ];
+    if (stagingSources.length > 0) {
+      const seenStg = new Set(this.state.staging.map((s) => `${s.entryType}:${foldForSearch(s.word)}`));
+      for (const ss of stagingSources) {
+        const isYaml = /\.ya?ml$/i.test(ss.name);
+        const parsed = this.parseStagingImport(ss.text, isYaml ? 'yaml' : 'json');
+        for (const c of parsed) {
+          const k = `${c.entryType}:${foldForSearch(c.word)}`;
+          if (!foldForSearch(c.word) || seenStg.has(k)) continue;
+          seenStg.add(k);
+          this.state.staging.unshift(c);
+          importedStaging++;
+        }
       }
     }
-    if (payload.stagedYaml) {
-      const parsed = this.parseStagingImport(payload.stagedYaml, 'yaml');
-      const seen = new Set(this.state.staging.map((s) => foldForSearch(s.word)));
-      for (const c of parsed) {
-        const k = foldForSearch(c.word);
-        if (!k || seen.has(k)) continue;
-        seen.add(k);
-        this.state.staging.unshift(c);
-        importedStaging++;
+
+    if (payload.whatsappChatJson) {
+      const parsedChat = JSON.parse(payload.whatsappChatJson);
+      if (Array.isArray(parsedChat)) {
+        importedChatMessages += this.mergeWhatsAppMessages(parsedChat as WhatsAppMessage[]);
       }
     }
 
     assignCanonicalIds(this.state.roots, this.state.words);
+    this.relinkWhatsAppMessagesToTranscripts();
     this.syncSpeakersFromCorpus();
     this.state.dirtyCount++;
     await this.persist();
 
-    // If WhatsApp text +/or audio files were included in the migration folder, link & persist them immediately
+    // If WhatsApp text +/or audio files were included in the migration folder, store chat + link & persist audio immediately
     if (payload.whatsappText) {
       const waRes = await this.importWhatsAppFolder({
         text: payload.whatsappText,
@@ -1986,6 +2358,7 @@ class LocalStudioStore {
         onProgress: payload.onProgress,
       });
       importedStaging += waRes.candidatesAdded;
+      importedChatMessages += waRes.chatMessagesImported;
       matchedAudio += waRes.voiceNotesLinkedToChat;
       createdAudio += waRes.voiceNotesImported;
     } else if (payload.audioFiles && payload.audioFiles.length > 0) {
@@ -2003,6 +2376,8 @@ class LocalStudioStore {
       importedRoots,
       importedTranscripts,
       importedStaging,
+      importedDismissed,
+      importedChatMessages,
       matchedAudio,
       createdAudio,
       meta: this.getMeta(),
@@ -2593,25 +2968,29 @@ class LocalStudioStore {
     return items;
   }
 
-  async extractWhatsApp(payload: { text: string; minYear?: number; includeHebrewOnly?: boolean; saveToStaging?: boolean }) {
+  async extractWhatsApp(payload: {
+    text?: string;
+    messages?: WhatsAppMessage[];
+    minYear?: number;
+    month?: string;
+    includeHebrewOnly?: boolean;
+    saveToStaging?: boolean;
+  }) {
     await this.ensureLoaded();
-    const minYear = payload.minYear ?? 2025;
-    const MSG_RE = /^[\u200e\u200f]*\[?(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}),?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]?\s*[-–]?\s*([^:]+):\s*(.*)$/i;
+    const minYear = payload.minYear ?? 2000;
     const HEB_RE = /[\u0590-\u05FF]/;
     const LAT_RE = /[A-Za-zčšṣžġəāēīōū]/;
 
-    const lines = (payload.text || '').replace(/\r\n/g, '\n').split('\n');
-    const msgs: Array<{ date: string; year: number; time: string; sender: string; text: string }> = [];
-    for (const line of lines) {
-      const m = MSG_RE.exec(line);
-      if (m) {
-        const rawY = parseInt((m[1].split(/[./-]/)[2] || '0'), 10);
-        msgs.push({ date: m[1], year: rawY < 100 ? 2000 + rawY : rawY, time: m[2], sender: m[3].trim(), text: m[4].trim() });
-      } else if (msgs.length > 0 && line.trim()) {
-        msgs[msgs.length - 1].text += '\n' + line.trim();
-      }
-    }
-    const filtered = msgs.filter((m) => m.year >= minYear && !m.text.includes('<Media omitted>'));
+    const msgs: WhatsAppMessage[] = payload.messages
+      ? payload.messages
+      : parseWhatsAppChatMessages(payload.text || '');
+
+    const filtered = msgs.filter((m) => {
+      if (payload.month && payload.month !== 'all' && m.month !== payload.month) return false;
+      if (m.year && m.year < minYear) return false;
+      return !m.text.includes('<Media omitted>');
+    });
+
     const existing = new Set<string>();
     for (const w of this.state.words) existing.add(foldForSearch(w.word));
     for (const r of this.state.roots) existing.add(foldForSearch(r.root));
@@ -2621,7 +3000,9 @@ class LocalStudioStore {
     let skippedExisting = 0;
 
     const push = (rawWord: string, he: string, en: string, idx: number, conf: number) => {
-      const word = normalizeOrthography(rawWord).replace(/^["'״׳\-–—•*\s]+|["'״׳\-–—•*\s.,!?;:]+$/g, '').trim();
+      const word = normalizeOrthography(rawWord)
+        .replace(/^["'״׳\-–—•*\s]+|["'״׳\-–—•*\s.,!?;:]+$/g, '')
+        .trim();
       if (!word || word.length < 2 || word.length > 48 || /^https?:\/\//i.test(word) || /^\d+$/.test(word)) return;
       if (/\.(opus|ogg|mp3|m4a|jpg|jpeg|png|webp|mp4|pdf|vcf)$/i.test(word)) return;
       const folded = foldForSearch(word);
@@ -2697,51 +3078,44 @@ class LocalStudioStore {
     onProgress?: (done: number, total: number) => void;
   }) {
     await this.ensureLoaded();
-    const minYear = payload.minYear ?? 2025;
-    const MSG_RE = /^[\u200e\u200f]*\[?(\d{1,2}[./-]\d{1,2}[./-]\d{2,4}),?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]?\s*[-–]?\s*([^:]+):\s*(.*)$/i;
-    const ATTACH_AUDIO_RE = /([A-Za-z0-9_\u0590-\u05ff .()-]+\.(?:opus|ogg|mp3|m4a|wav|webm|aac|flac|wma))/gi;
+    const minYear = payload.minYear ?? 2000;
 
-    // 1. Parse text chat -> Staging candidates + attachment metadata map
+    // 1. Parse and PERSIST all chat messages so the full conversation (+ inline recordings) is visible & analyzable
     let totalMessages = 0;
     let filteredMessages = 0;
+    let chatMessagesImported = 0;
     let candidatesAdded = 0;
     let skippedExisting = 0;
     const chatAudioMeta = new Map<string, { sender: string; date: string; year: number; time: string; context: string }>();
 
     if (payload.text && payload.text.trim()) {
-      const textRes = await this.extractWhatsApp({
-        text: payload.text,
-        minYear,
-        includeHebrewOnly: payload.includeHebrewOnly,
-        saveToStaging: payload.saveToStaging !== false,
-      });
-      totalMessages = textRes.totalMessages;
-      filteredMessages = textRes.filteredMessages;
-      candidatesAdded = textRes.candidates.length;
-      skippedExisting = textRes.skippedExisting;
+      const parsedMsgs = parseWhatsAppChatMessages(payload.text);
+      totalMessages = parsedMsgs.length;
+      chatMessagesImported = this.mergeWhatsAppMessages(parsedMsgs);
 
-      const lines = payload.text.replace(/\r\n/g, '\n').split('\n');
-      const msgs: Array<{ date: string; year: number; time: string; sender: string; text: string }> = [];
-      for (const line of lines) {
-        const m = MSG_RE.exec(line);
-        if (m) {
-          const rawY = parseInt((m[1].split(/[./-]/)[2] || '0'), 10);
-          msgs.push({ date: m[1], year: rawY < 100 ? 2000 + rawY : rawY, time: m[2], sender: m[3].trim(), text: m[4].trim() });
-        } else if (msgs.length > 0 && line.trim()) {
-          msgs[msgs.length - 1].text += '\n' + line.trim();
-        }
+      if (payload.saveToStaging !== false) {
+        const textRes = await this.extractWhatsApp({
+          messages: parsedMsgs,
+          minYear,
+          includeHebrewOnly: payload.includeHebrewOnly,
+          saveToStaging: true,
+        });
+        filteredMessages = textRes.filteredMessages;
+        candidatesAdded = textRes.candidates.length;
+        skippedExisting = textRes.skippedExisting;
+      } else {
+        filteredMessages = parsedMsgs.filter((m) => !m.year || m.year >= minYear).length;
       }
 
-      for (let i = 0; i < msgs.length; i++) {
-        const msg = msgs[i];
-        const matches = [...msg.text.matchAll(ATTACH_AUDIO_RE)];
-        if (!matches.length) continue;
+      for (let i = 0; i < parsedMsgs.length; i++) {
+        const msg = parsedMsgs[i];
+        if (!msg.audioFilename) continue;
         const ctxLines: string[] = [];
-        for (let k = Math.max(0, i - 2); k <= Math.min(msgs.length - 1, i + 2); k++) {
+        for (let k = Math.max(0, i - 2); k <= Math.min(parsedMsgs.length - 1, i + 2); k++) {
           if (k === i) continue;
-          const t = msgs[k].text.replace(/\s+/g, ' ').trim();
+          const t = parsedMsgs[k].text.replace(/\s+/g, ' ').trim();
           if (!t || /\.(opus|ogg|jpg|webp|mp4)\b/i.test(t) || t.includes('<Media omitted>')) continue;
-          ctxLines.push(`${msgs[k].sender}: ${t.slice(0, 160)}`);
+          ctxLines.push(`${parsedMsgs[k].sender}: ${t.slice(0, 160)}`);
         }
         const metaObj = {
           sender: msg.sender,
@@ -2750,19 +3124,16 @@ class LocalStudioStore {
           time: msg.time,
           context: ctxLines.join('\n'),
         };
-        for (const mt of matches) {
-          const fn = basenameOf(mt[1]).trim();
-          if (!fn) continue;
-          chatAudioMeta.set(fn.toLowerCase(), metaObj);
-          const waTok = extractWaMediaToken(fn);
-          if (waTok) chatAudioMeta.set(`wa:${waTok}`, metaObj);
-          const norm = normalizeAudioKey(fn);
-          if (norm) chatAudioMeta.set(`stem:${norm}`, metaObj);
-        }
+        const fn = msg.audioFilename;
+        chatAudioMeta.set(fn.toLowerCase(), metaObj);
+        const waTok = extractWaMediaToken(fn);
+        if (waTok) chatAudioMeta.set(`wa:${waTok}`, metaObj);
+        const norm = normalizeAudioKey(fn);
+        if (norm) chatAudioMeta.set(`stem:${norm}`, metaObj);
       }
     }
 
-    // 2. Import voice notes & audio files from the folder into IndexedDB + TranscriptRecording
+    // 2. Import voice notes & audio files from the folder into IndexedDB + monthly TranscriptRecording
     const rawFiles = payload.audioFiles || [];
     const audioOnly = rawFiles.filter((f) => isAudioFilename(f.name));
     const ignoredFiles = rawFiles.length - audioOnly.length;
@@ -2770,7 +3141,6 @@ class LocalStudioStore {
     let voiceNotesLinkedToChat = 0;
 
     if (payload.importVoiceNotes !== false && audioOnly.length > 0) {
-      // Filter by minYear if filename or chat message has a year
       const selectedFiles = audioOnly.filter((f) => {
         const base = basenameOf(f.name);
         const waTok = extractWaMediaToken(base);
@@ -2822,7 +3192,6 @@ class LocalStudioStore {
         const waDate = /(?:PTT|AUD)-(\d{4})(\d{2})(\d{2})-WA/i.exec(filename);
         const dateLabel = meta ? `${meta.date} ${meta.time}`.trim() : waDate ? `${waDate[1]}-${waDate[2]}-${waDate[3]}` : '';
 
-        // 1. If an existing monthly/multi-clip segment already references this audio file, attach audio + chat context directly to it
         const segHit = this.findMatchingSegment(filename);
         if (segHit) {
           const rec = this.state.transcripts[segHit.recIdx];
@@ -2838,7 +3207,6 @@ class LocalStudioStore {
           };
           touchedMonths.add(rec);
         } else {
-          // 2. Otherwise group into the monthly WhatsApp recording (e.g. "WhatsApp · 2025-03")
           const monthKey = extractMonthKey(filename, meta?.date);
           const monthRec = this.ensureMonthlyWhatsAppRecording(monthKey);
           const segId = waTok || stem;
@@ -2866,17 +3234,19 @@ class LocalStudioStore {
       }
 
       for (const r of touchedMonths) this.sortMonthlySegments(r);
-
       await flush();
       payload.onProgress?.(selectedFiles.length, selectedFiles.length);
-      this.syncSpeakersFromCorpus();
-      this.state.dirtyCount++;
-      await this.persist();
     }
+
+    this.relinkWhatsAppMessagesToTranscripts();
+    this.syncSpeakersFromCorpus();
+    this.state.dirtyCount++;
+    await this.persist();
 
     return {
       totalMessages,
       filteredMessages,
+      chatMessagesImported,
       candidatesAdded,
       skippedExisting,
       voiceNotesImported,

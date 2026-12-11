@@ -230,6 +230,21 @@ export interface StagingCandidate {
   createdAt: string;
 }
 
+export interface WhatsAppMessage {
+  id: string;
+  index: number;
+  date: string;
+  month: string; // YYYY-MM or 'undated'
+  year: number;
+  time: string;
+  sender: string;
+  text: string;
+  audioFilename?: string;
+  recordingId?: string;
+  segmentId?: string;
+  analyzed?: boolean;
+}
+
 export type AIProviderId = 'gemini' | 'groq' | 'zai' | 'siliconflow' | 'modelscope' | 'kilo';
 
 export interface AIProviderStatus {
@@ -263,7 +278,13 @@ export interface AISettings {
 
 export interface BatchJobStatus {
   id: string;
-  kind: 'translate_segments' | 'enrich_staging' | 'fill_incomplete' | 'transcribe_clip' | 'transcribe_whatsapp';
+  kind:
+    | 'translate_segments'
+    | 'enrich_staging'
+    | 'fill_incomplete'
+    | 'transcribe_clip'
+    | 'transcribe_whatsapp'
+    | 'analyze_chat';
   status: 'running' | 'paused' | 'completed' | 'cancelled' | 'error';
   total: number;
   completed: number;
@@ -372,6 +393,7 @@ export interface StudioMeta {
   transcriptCount: number;
   attestationCount: number;
   stagingPendingCount: number;
+  whatsappMessageCount?: number;
   canUndo: boolean;
   canRedo: boolean;
   undoLabel?: string;
@@ -435,6 +457,7 @@ export interface PrivacyStatus {
     speakerCount: number;
     igtCount: number;
     stagingCount: number;
+    whatsappMessageCount?: number;
     audioFileCount: number;
     audioBytes: number;
   };
@@ -530,3 +553,24 @@ export interface EntityRef {
   broken?: boolean;
 }
 
+export interface DriveSyncFileItem {
+  key: string;
+  label: string;
+  group: 'audio' | 'curated' | 'cldf' | 'workbench';
+  bytes?: number;
+  status: 'pending' | 'uploading' | 'done' | 'error';
+  error?: string;
+}
+
+export interface AILogEntry {
+  id: string;
+  ts: string;
+  task: string;
+  provider: AIProviderId | string;
+  model?: string;
+  keySlot?: string;
+  label?: string;
+  status: 'ok' | 'retry' | 'error';
+  durationMs?: number;
+  detail?: string;
+}

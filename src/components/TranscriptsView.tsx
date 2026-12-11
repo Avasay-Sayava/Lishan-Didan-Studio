@@ -7,12 +7,14 @@ import {
   FolderOpen,
   Languages,
   Pause,
+  Pencil,
   Play,
   Plus,
   Repeat,
   RotateCcw,
   Sparkles,
   Timer,
+  Trash2,
   Upload,
   Wand2,
   X,
@@ -42,6 +44,7 @@ interface TranscriptsViewProps {
   focusTarget: { recordingId: string; segmentId?: string; startSec?: number } | null;
   jobs: BatchJobStatus[];
   onTranscriptSaved: (rec: TranscriptRecording) => void;
+  onTranscriptDeleted?: (id: string) => void;
   onIgtSaved: (igt: IgtGloss) => void;
   onAttestationSaved: (att: Attestation) => void;
   onOpenEntry: (type: 'word' | 'root', id: string) => void;
@@ -111,6 +114,7 @@ export function TranscriptsView({
   focusTarget,
   jobs,
   onTranscriptSaved,
+  onTranscriptDeleted,
   onIgtSaved,
   onAttestationSaved,
   onOpenEntry,
@@ -127,6 +131,19 @@ export function TranscriptsView({
   const [audioKeys, setAudioKeys] = useState<Set<string>>(() => new Set());
   const [audioImportProg, setAudioImportProg] = useState<string>('');
   const [audioRevision, setAudioRevision] = useState(0);
+
+  // Explicit Create / Rename / Delete state for recordings & segments
+  const [showNewRec, setShowNewRec] = useState(false);
+  const [newRecTitle, setNewRecTitle] = useState('');
+  const [newRecSpeaker, setNewRecSpeaker] = useState('');
+  const [renamingRec, setRenamingRec] = useState(false);
+  const [renameDraft, setRenameDraft] = useState<{ title: string; speaker: string; notes: string }>({
+    title: '',
+    speaker: '',
+    notes: '',
+  });
+  const [confirmDeleteRecId, setConfirmDeleteRecId] = useState<string | null>(null);
+  const [confirmDeleteSegId, setConfirmDeleteSegId] = useState<string | null>(null);
 
   // Audio deck state
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -550,6 +567,119 @@ export function TranscriptsView({
     }
   };
 
+  const handleCreateRecording = async () => {
+    const title = newRecTitle.trim();
+    if (!title) return;
+    try {
+      const { transcript } = await api.createTranscript({
+        id: `rec_${Date.now()}`,
+        title,
+        speaker: newRecSpeaker.trim() || undefined,
+        segments: [],
+      });
+      onTranscriptSaved(transcript);
+      setSelectedId(transcript.id);
+      setNewRecTitle('');
+      setNewRecSpeaker('');
+      setShowNewRec(false);
+      setMobileListOpen(false);
+      onNotify(`Created "${transcript.title}"`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not create recording', 'error');
+    }
+  };
+
+  const handleStartRenameRecording = () => {
+    if (!selectedRec) return;
+    setRenameDraft({
+      title: selectedRec.title || '',
+      speaker: selectedRec.speaker || '',
+      notes: selectedRec.notes || '',
+    });
+    setRenamingRec(true);
+    setConfirmDeleteRecId(null);
+  };
+
+  const handleSaveRenameRecording = async () => {
+    if (!selectedRec || !renameDraft.title.trim()) return;
+    try {
+      const { transcript } = await api.renameTranscript(selectedRec.id, renameDraft);
+      onTranscriptSaved(transcript);
+      setRenamingRec(false);
+      onNotify(`Renamed to "${transcript.title}"`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Rename failed', 'error');
+    }
+  };
+
+  const handleDeleteRecording = async (id: string, title: string) => {
+    try {
+      await api.deleteTranscript(id);
+      setConfirmDeleteRecId(null);
+      setRenamingRec(false);
+      setEditingSegId(null);
+      setEditDraft(null);
+      const remaining = transcripts.filter((t) => t.id !== id);
+      setSelectedId(remaining[0]?.id || '');
+      onTranscriptDeleted?.(id);
+      onRefreshBootstrap();
+      onNotify(`Deleted "${title}" (⌘Z to undo)`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Delete recording failed', 'error');
+    }
+  };
+
+  const handleAddSegment = async () => {
+    if (!selectedRec) return;
+    setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const lastSeg = selectedRec.segments[selectedRec.segments.length - 1];
+    const startSec = Number.isFinite(lastSeg?.end) ? Number(lastSeg.end) : Number(curTime.toFixed(1)) || 0;
+    const newSeg: TranscriptSegment = {
+      id: `seg_${selectedRec.segments.length + 1}_${Date.now().toString(36).slice(-3)}`,
+      start: startSec,
+      end: Number((startSec + 5).toFixed(1)),
+      sender: selectedRec.speaker || undefined,
+      ld: '',
+      en: '',
+      he: '',
+    };
+    const nextRec: TranscriptRecording = {
+      ...selectedRec,
+      segments: [...selectedRec.segments, newSeg],
+    };
+    try {
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      setVisibleSegs((n) => Math.max(n, transcript.segments.length));
+      setEditingSegId(newSeg.id);
+      setEditDraft(structuredClone(newSeg));
+      onNotify('Added new segment');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not add segment', 'error');
+    }
+  };
+
+  const handleDeleteSegment = async (segId: string) => {
+    if (!selectedRec) return;
+    setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const nextRec: TranscriptRecording = {
+      ...selectedRec,
+      segments: selectedRec.segments.filter((s) => s.id !== segId),
+    };
+    try {
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      setConfirmDeleteSegId(null);
+      if (editingSegId === segId) {
+        setEditingSegId(null);
+        setEditDraft(null);
+      }
+      onNotify(`Deleted segment ${segId}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Delete segment failed', 'error');
+    }
+  };
+
   const saveManualWordTimings = async () => {
     if (!selectedRec || !timingSegId) return;
     setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
@@ -809,6 +939,15 @@ export function TranscriptsView({
               Audio <span className="font-mono font-normal opacity-70">{transcripts.length}</span>
             </span>
             <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setShowNewRec((v) => !v)}
+                className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-[11px] font-medium inline-flex items-center gap-0.5 cursor-pointer whitespace-nowrap"
+                title="Create new recording"
+              >
+                <Plus className="w-3 h-3" />
+                New
+              </button>
               <label className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap">
                 <Upload className="w-3 h-3" />
                 Files
@@ -839,6 +978,45 @@ export function TranscriptsView({
               </label>
             </div>
           </div>
+
+          {showNewRec && (
+            <div className="p-2 rounded border border-[#0F5C6E]/40 bg-white dark:bg-[#111315] space-y-1.5 text-xs">
+              <input
+                value={newRecTitle}
+                onChange={(e) => setNewRecTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleCreateRecording();
+                  if (e.key === 'Escape') setShowNewRec(false);
+                }}
+                placeholder="Recording title…"
+                autoFocus
+                className="w-full h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent"
+              />
+              <div className="flex items-center gap-1">
+                <input
+                  value={newRecSpeaker}
+                  onChange={(e) => setNewRecSpeaker(e.target.value)}
+                  placeholder="Speaker (optional)"
+                  className="flex-1 min-w-0 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent"
+                />
+                <button
+                  type="button"
+                  disabled={!newRecTitle.trim()}
+                  onClick={() => void handleCreateRecording()}
+                  className="h-7 px-2.5 rounded bg-[#0F5C6E] disabled:opacity-45 text-white font-medium cursor-pointer"
+                >
+                  Create
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowNewRec(false)}
+                  className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
 
           <input
             value={clipQuery}
@@ -890,6 +1068,8 @@ export function TranscriptsView({
                   setMobileListOpen(false);
                   setLoopSeg(null);
                   setTimingSegId(null);
+                  setRenamingRec(false);
+                  setConfirmDeleteRecId(null);
                 }}
                 className={`w-full text-left px-2.5 py-1.5 transition-colors cursor-pointer ${
                   active ? 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12' : 'hover:bg-[#EFECE3]/60 dark:hover:bg-[#1C2026]'
@@ -974,6 +1154,49 @@ export function TranscriptsView({
                     className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs inline-flex items-center gap-1 cursor-pointer"
                   >
                     <RotateCcw className="w-3 h-3" /> Undo
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleStartRenameRecording}
+                  className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Pencil className="w-3 h-3" /> Rename
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleAddSegment()}
+                  className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Segment
+                </button>
+
+                {confirmDeleteRecId === selectedRec.id ? (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteRecording(selectedRec.id, selectedRec.title)}
+                      className="h-7 px-2 rounded bg-red-600 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+                    >
+                      Confirm Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteRecId(null)}
+                      className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteRecId(selectedRec.id)}
+                    className="h-7 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" /> Delete
                   </button>
                 )}
 
@@ -1087,7 +1310,52 @@ export function TranscriptsView({
               </div>
             </div>
 
-            {selectedRec.notes && (
+            {renamingRec && (
+              <div className="p-2 rounded border border-[#0F5C6E]/45 bg-white dark:bg-[#111315] grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center text-xs">
+                <input
+                  value={renameDraft.title}
+                  onChange={(e) => setRenameDraft((p) => ({ ...p, title: e.target.value }))}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleSaveRenameRecording();
+                    if (e.key === 'Escape') setRenamingRec(false);
+                  }}
+                  placeholder="Recording title"
+                  autoFocus
+                  className="sm:col-span-4 h-7 px-2 font-medium rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent"
+                />
+                <input
+                  value={renameDraft.speaker}
+                  onChange={(e) => setRenameDraft((p) => ({ ...p, speaker: e.target.value }))}
+                  placeholder="Speaker"
+                  className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent"
+                />
+                <input
+                  value={renameDraft.notes}
+                  onChange={(e) => setRenameDraft((p) => ({ ...p, notes: e.target.value }))}
+                  placeholder="Notes"
+                  className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent"
+                />
+                <div className="sm:col-span-2 flex items-center justify-end gap-1">
+                  <button
+                    type="button"
+                    disabled={!renameDraft.title.trim()}
+                    onClick={() => void handleSaveRenameRecording()}
+                    className="h-7 px-2.5 rounded bg-[#0F5C6E] disabled:opacity-45 text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Check className="w-3 h-3" /> Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRenamingRec(false)}
+                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!renamingRec && selectedRec.notes && (
               <div className="px-2 py-1 rounded bg-white dark:bg-[#111315] border border-[#ECEAE2] dark:border-[#232830] text-[11px] text-[#57544C] dark:text-[#9CA3AF] truncate">
                 {selectedRec.notes.replace(/\n/g, ' · ')}
               </div>
@@ -1250,14 +1518,20 @@ export function TranscriptsView({
             }}
           >
             {selectedRec && selectedRec.segments.length === 0 && (
-              <div className="p-8 text-center space-y-2">
+              <div className="p-8 text-center space-y-2.5">
                 <AudioLines className="w-8 h-8 mx-auto text-[#8A867C]" />
                 <p className="text-sm font-medium text-[#171614] dark:text-white">
                   {selectedRec.title} has no transcript segments yet
                 </p>
-                <p className="text-xs text-[#6C6960] dark:text-[#8E959E]">
-                  Use <strong>AI Transcribe / Align</strong> above with Gemini or Groq Whisper to generate Naghada segments & word timings automatically.
-                </p>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleAddSegment()}
+                    className="h-7 px-3 rounded bg-[#0F5C6E] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Segment
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1341,11 +1615,13 @@ export function TranscriptsView({
                         type="button"
                         onClick={() => setLoopSeg(loopSeg?.id === seg.id ? null : seg)}
                         title="Loop this segment"
-                        className={`p-1 rounded hover:bg-[#EFECE3] dark:hover:bg-[#1E2228] cursor-pointer ${
-                          loopSeg?.id === seg.id ? 'text-[#0F5C6E] dark:text-[#38BDF8]' : ''
+                        className={`h-5 px-1.5 rounded border text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer ${
+                          loopSeg?.id === seg.id
+                            ? 'border-[#0F5C6E] text-[#0F5C6E] dark:text-[#38BDF8] bg-[#0F5C6E]/10'
+                            : 'border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E]'
                         }`}
                       >
-                        <Repeat className="w-3.5 h-3.5" />
+                        <Repeat className="w-2.5 h-2.5" /> Loop
                       </button>
                       <button
                         type="button"
@@ -1368,22 +1644,50 @@ export function TranscriptsView({
                           setTimingCaptured([]);
                           void playSegment(seg);
                         }}
-                        title="Tap M-key to stamp exact word timings (splits hyphenated clitics like əm-rēši)"
-                        className="p-1 rounded hover:bg-[#EFECE3] dark:hover:bg-[#1E2228] cursor-pointer"
+                        title="Tap M-key to stamp exact word timings"
+                        className="h-5 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer"
                       >
-                        <Timer className="w-3.5 h-3.5" />
+                        <Timer className="w-2.5 h-2.5" /> Time
                       </button>
                       <button
                         type="button"
                         onClick={() => {
                           setEditingSegId(seg.id);
                           setEditDraft(structuredClone(seg));
+                          setConfirmDeleteSegId(null);
                         }}
-                        title="Edit segment"
-                        className="p-1 rounded hover:bg-[#EFECE3] dark:hover:bg-[#1E2228] cursor-pointer"
+                        title="Edit segment text, speaker, timestamps"
+                        className="h-5 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer"
                       >
-                        <Edit3 className="w-3.5 h-3.5" />
+                        <Edit3 className="w-2.5 h-2.5" /> Edit
                       </button>
+                      {confirmDeleteSegId === seg.id ? (
+                        <span className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteSegment(seg.id)}
+                            className="h-5 px-1.5 rounded bg-red-600 text-white text-[10px] font-medium cursor-pointer"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteSegId(null)}
+                            className="h-5 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[10px] cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSegId(seg.id)}
+                          title="Delete segment"
+                          className="h-5 px-1.5 rounded border border-red-300/80 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-2.5 h-2.5" /> Delete
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -1401,7 +1705,7 @@ export function TranscriptsView({
 
                   {isEditing ? (
                     <div className="space-y-2 pt-1">
-                      <div className="flex items-center gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span className="text-[#6C6960] dark:text-[#8E959E]">Speaker:</span>
                         {speakers.length > 0 && (
                           <select
@@ -1423,13 +1727,38 @@ export function TranscriptsView({
                           value={editDraft.sender || ''}
                           onChange={(e) => setEditDraft({ ...editDraft, sender: e.target.value })}
                           placeholder="Speaker name"
-                          className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] flex-1 max-w-xs"
+                          className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] flex-1 min-w-[140px] max-w-xs"
                         />
+                        {!segAudioRef.isSegmentOwn && (
+                          <div className="inline-flex items-center gap-1 font-mono text-[11px]">
+                            <input
+                              type="number"
+                              step="0.1"
+                              min={0}
+                              value={Number.isFinite(editDraft.start) ? editDraft.start : 0}
+                              onChange={(e) => setEditDraft({ ...editDraft, start: Number(e.target.value) || 0 })}
+                              title="Start (sec)"
+                              className="w-16 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                            />
+                            <span>–</span>
+                            <input
+                              type="number"
+                              step="0.1"
+                              min={0}
+                              value={Number.isFinite(editDraft.end) ? editDraft.end : 0}
+                              onChange={(e) => setEditDraft({ ...editDraft, end: Number(e.target.value) || 0 })}
+                              title="End (sec)"
+                              className="w-16 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                            />
+                            <span className="text-[#8A867C]">s</span>
+                          </div>
+                        )}
                       </div>
                       <textarea
                         rows={3}
                         value={editDraft.ld}
                         onChange={(e) => setEditDraft({ ...editDraft, ld: e.target.value })}
+                        placeholder="Naghada Lishan Didan transcript…"
                         className="w-full p-2 text-xs rounded border border-[#0F5C6E] bg-white dark:bg-[#171A1E]"
                       />
                       <textarea
@@ -1446,6 +1775,12 @@ export function TranscriptsView({
                         onChange={(e) => setEditDraft({ ...editDraft, he: e.target.value })}
                         placeholder="תרגום עברי…"
                         className="w-full p-2 text-xs font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                      />
+                      <input
+                        value={editDraft.notes || ''}
+                        onChange={(e) => setEditDraft({ ...editDraft, notes: e.target.value })}
+                        placeholder="Segment note / context…"
+                        className="w-full h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
                       />
                       <div className="flex items-center gap-2">
                         <button

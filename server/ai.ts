@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type {
+  AILogEntry,
   AIProviderId,
   AIProviderStatus,
   AISettings,
@@ -133,6 +134,29 @@ const keyCursor: Record<string, number> = {};
 const keyCooldownUntil = new Map<string, number>();
 const modelCache = new Map<AIProviderId, { fetchedAt: number; models: string[] }>();
 
+// In-memory circular AI activity log (strictly stateless RAM, never logs API keys)
+const MAX_AI_LOGS = 150;
+const aiLogs: AILogEntry[] = [];
+
+export function recordAILog(entry: Omit<AILogEntry, 'id' | 'ts'>): AILogEntry {
+  const rec: AILogEntry = {
+    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    ts: new Date().toISOString(),
+    ...entry,
+  };
+  aiLogs.unshift(rec);
+  if (aiLogs.length > MAX_AI_LOGS) aiLogs.length = MAX_AI_LOGS;
+  return rec;
+}
+
+export function getAILogs(): AILogEntry[] {
+  return [...aiLogs];
+}
+
+export function clearAILogs(): void {
+  aiLogs.length = 0;
+}
+
 function splitKeyValues(raw: string): string[] {
   return raw
     .split(/[,;\r\n]+/)
@@ -212,25 +236,91 @@ async function runWithKeyPool<T>(
   provider: AIProviderId,
   fn: (apiKey: string) => Promise<T>,
   allowAnonymous = false,
+  logMeta?: { task?: string; model?: string; label?: string },
 ): Promise<T> {
+  const allKeys = getEnvKeys(PROVIDERS[provider].envVar);
   const keys = getOrderedKeysForAttempt(provider);
+  const task = logMeta?.task || 'ai_call';
   if (keys.length === 0) {
-    if (allowAnonymous) return fn('');
-    throw new Error(`${PROVIDERS[provider].label} (${PROVIDERS[provider].envVar}) is not configured`);
+    if (allowAnonymous) {
+      const started = Date.now();
+      try {
+        const res = await fn('');
+        recordAILog({
+          task,
+          provider,
+          model: logMeta?.model,
+          keySlot: 'anon',
+          label: logMeta?.label,
+          status: 'ok',
+          durationMs: Date.now() - started,
+        });
+        return res;
+      } catch (err) {
+        recordAILog({
+          task,
+          provider,
+          model: logMeta?.model,
+          keySlot: 'anon',
+          label: logMeta?.label,
+          status: 'error',
+          durationMs: Date.now() - started,
+          detail: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
+        });
+        throw err;
+      }
+    }
+    const errMsg = `${PROVIDERS[provider].label} (${PROVIDERS[provider].envVar}) is not configured`;
+    recordAILog({
+      task,
+      provider,
+      model: logMeta?.model,
+      label: logMeta?.label,
+      status: 'error',
+      detail: errMsg,
+    });
+    throw new Error(errMsg);
   }
 
   let lastErr: unknown;
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
+    const origIdx = allKeys.indexOf(key);
+    const keySlot = `key ${origIdx >= 0 ? origIdx + 1 : i + 1}/${allKeys.length}`;
+    const started = Date.now();
     try {
-      return await fn(key);
+      const result = await fn(key);
+      recordAILog({
+        task,
+        provider,
+        model: logMeta?.model,
+        keySlot,
+        label: logMeta?.label,
+        status: 'ok',
+        durationMs: Date.now() - started,
+      });
+      return result;
     } catch (err) {
       lastErr = err;
+      const errMsg = err instanceof Error ? err.message : String(err);
       const { retry, cooldownMs } = isKeyRetryableError(err);
       if (cooldownMs > 0) {
         keyCooldownUntil.set(`${provider}:${key}`, Date.now() + cooldownMs);
       }
-      if (!retry || i === keys.length - 1) {
+      const willRetryNextKey = retry && i < keys.length - 1;
+      recordAILog({
+        task,
+        provider,
+        model: logMeta?.model,
+        keySlot,
+        label: logMeta?.label,
+        status: willRetryNextKey ? 'retry' : 'error',
+        durationMs: Date.now() - started,
+        detail: willRetryNextKey
+          ? `Rotating key (${Math.round(cooldownMs / 1000)}s cooldown): ${errMsg.slice(0, 140)}`
+          : errMsg.slice(0, 200),
+      });
+      if (!willRetryNextKey) {
         throw err;
       }
     }
@@ -361,30 +451,36 @@ async function callGeminiText(
   model: string,
   expectJson: boolean,
   fewShotContext?: string,
+  logMeta?: { task?: string; label?: string },
 ): Promise<string> {
-  return runWithKeyPool('gemini', async (apiKey) => {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
+  return runWithKeyPool(
+    'gemini',
+    async (apiKey) => {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
 
-    const config: Record<string, unknown> = {
-      systemInstruction: buildNaghadaContextPrompt(fewShotContext),
-    };
-    if (expectJson) {
-      config.responseMimeType = 'application/json';
-    }
-    if (model === 'gemini-4-hydrogen') {
-      config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-    }
+      const config: Record<string, unknown> = {
+        systemInstruction: buildNaghadaContextPrompt(fewShotContext),
+      };
+      if (expectJson) {
+        config.responseMimeType = 'application/json';
+      }
+      if (model === 'gemini-4-hydrogen') {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
 
-    const resp = await ai.models.generateContent({
-      model,
-      contents: prompt,
-      config,
-    });
-    return resp.text || '';
-  });
+      const resp = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config,
+      });
+      return resp.text || '';
+    },
+    false,
+    { task: logMeta?.task, model, label: logMeta?.label },
+  );
 }
 
 async function callOpenAICompatible(
@@ -394,6 +490,7 @@ async function callOpenAICompatible(
   expectJson: boolean,
   settings: AISettings,
   fewShotContext?: string,
+  logMeta?: { task?: string; label?: string },
 ): Promise<string> {
   const meta = PROVIDERS[providerId];
   const canAnon = Boolean(meta.anonymousAllowed && settings.providers[providerId]?.anonymousEnabled);
@@ -438,6 +535,7 @@ async function callOpenAICompatible(
       return content;
     },
     canAnon,
+    { task: logMeta?.task, model, label: logMeta?.label },
   );
 }
 
@@ -446,6 +544,8 @@ export async function runAITextTask<T = unknown>(options: {
   expectJson?: boolean;
   preferredProvider?: AIProviderId;
   fewShotContext?: string;
+  task?: string;
+  label?: string;
 }): Promise<{ data: T; provider: AIProviderId; model: string }> {
   const { providers, settings } = getProviderStatuses();
   const ordered = options.preferredProvider
@@ -459,13 +559,14 @@ export async function runAITextTask<T = unknown>(options: {
     throw new Error('No AI providers are enabled and configured. Check Secrets or Provider Settings.');
   }
 
+  const logMeta = { task: options.task || 'text_task', label: options.label };
   const errors: string[] = [];
   for (const p of ordered) {
     const model = settings.providers[p.id]?.model || p.defaultModel;
     try {
       const raw =
         p.id === 'gemini'
-          ? await callGeminiText(options.prompt, model, Boolean(options.expectJson), options.fewShotContext)
+          ? await callGeminiText(options.prompt, model, Boolean(options.expectJson), options.fewShotContext, logMeta)
           : await callOpenAICompatible(
               p.id,
               options.prompt,
@@ -473,6 +574,7 @@ export async function runAITextTask<T = unknown>(options: {
               Boolean(options.expectJson),
               settings,
               options.fewShotContext,
+              logMeta,
             );
 
       const data = options.expectJson ? extractJsonFromText<T>(raw) : (raw as unknown as T);
@@ -548,47 +650,52 @@ export async function transcribeOrAlignAudio(options: {
 
   if (provider === 'groq') {
     const model = options.model || 'whisper-large-v3';
-    return runWithKeyPool('groq', async (key) => {
-      const form = new FormData();
-      const blob = new Blob([new Uint8Array(options.audioBuffer)], { type: options.mimeType || 'audio/mpeg' });
-      form.append('file', blob, options.filename || 'clip.mp3');
-      form.append('model', model);
-      form.append('response_format', 'verbose_json');
-      form.append('timestamp_granularities[]', 'word');
-      if (options.referenceText) {
-        form.append('prompt', options.referenceText.slice(0, 400));
-      }
+    return runWithKeyPool(
+      'groq',
+      async (key) => {
+        const form = new FormData();
+        const blob = new Blob([new Uint8Array(options.audioBuffer)], { type: options.mimeType || 'audio/mpeg' });
+        form.append('file', blob, options.filename || 'clip.mp3');
+        form.append('model', model);
+        form.append('response_format', 'verbose_json');
+        form.append('timestamp_granularities[]', 'word');
+        if (options.referenceText) {
+          form.append('prompt', options.referenceText.slice(0, 400));
+        }
 
-      const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${key}` },
-        body: form,
-        signal: AbortSignal.timeout(90000),
-      });
-      if (!res.ok) {
-        const txt = await res.text().catch(() => '');
-        throw new Error(`Groq Whisper HTTP ${res.status}: ${txt.slice(0, 220)}`);
-      }
-      const json = (await res.json()) as {
-        text?: string;
-        words?: Array<{ word: string; start: number; end: number }>;
-      };
-      const rawWords: WordTiming[] = (json.words || []).map((w) => ({
-        word: w.word,
-        start: Number(w.start || 0),
-        end: Number(w.end || 0),
-      }));
-      const aligned = options.referenceText
-        ? alignWordsToReference(rawWords, options.referenceText)
-        : rawWords;
+        const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${key}` },
+          body: form,
+          signal: AbortSignal.timeout(90000),
+        });
+        if (!res.ok) {
+          const txt = await res.text().catch(() => '');
+          throw new Error(`Groq Whisper HTTP ${res.status}: ${txt.slice(0, 220)}`);
+        }
+        const json = (await res.json()) as {
+          text?: string;
+          words?: Array<{ word: string; start: number; end: number }>;
+        };
+        const rawWords: WordTiming[] = (json.words || []).map((w) => ({
+          word: w.word,
+          start: Number(w.start || 0),
+          end: Number(w.end || 0),
+        }));
+        const aligned = options.referenceText
+          ? alignWordsToReference(rawWords, options.referenceText)
+          : rawWords;
 
-      return {
-        provider: 'groq',
-        model,
-        ld: options.referenceText || json.text || '',
-        words: aligned,
-      };
-    });
+        return {
+          provider: 'groq',
+          model,
+          ld: options.referenceText || json.text || '',
+          words: aligned,
+        };
+      },
+      false,
+      { task: 'transcribe', model, label: options.filename || 'clip.mp3' },
+    );
   }
 
   // Gemini audio transcription / alignment with automatic key-pool failover
@@ -626,40 +733,45 @@ Return ONLY valid JSON:
     config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
   }
 
-  return runWithKeyPool('gemini', async (apiKey) => {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
+  return runWithKeyPool(
+    'gemini',
+    async (apiKey) => {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
 
-    const resp = await ai.models.generateContent({
-      model,
-      contents: [
-        {
-          inlineData: {
-            mimeType: options.mimeType || 'audio/mpeg',
-            data: base64Audio,
+      const resp = await ai.models.generateContent({
+        model,
+        contents: [
+          {
+            inlineData: {
+              mimeType: options.mimeType || 'audio/mpeg',
+              data: base64Audio,
+            },
           },
-        },
-        prompt,
-      ],
-      config,
-    });
+          prompt,
+        ],
+        config,
+      });
 
-    const parsed = extractJsonFromText<{
-      ld?: string;
-      en?: string;
-      he?: string;
-      words?: WordTiming[];
-    }>(resp.text || '{}');
+      const parsed = extractJsonFromText<{
+        ld?: string;
+        en?: string;
+        he?: string;
+        words?: WordTiming[];
+      }>(resp.text || '{}');
 
-    return {
-      provider: 'gemini',
-      model,
-      ld: parsed.ld || options.referenceText || '',
-      en: parsed.en,
-      he: parsed.he,
-      words: Array.isArray(parsed.words) ? parsed.words : [],
-    };
-  });
+      return {
+        provider: 'gemini',
+        model,
+        ld: parsed.ld || options.referenceText || '',
+        en: parsed.en,
+        he: parsed.he,
+        words: Array.isArray(parsed.words) ? parsed.words : [],
+      };
+    },
+    false,
+    { task: 'transcribe', model, label: options.filename || 'clip.mp3' },
+  );
 }

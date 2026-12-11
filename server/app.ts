@@ -9,7 +9,9 @@ import type {
   IgtToken,
 } from '../shared/types.js';
 import {
+  clearAILogs,
   fetchProviderModels,
+  getAILogs,
   getProviderStatuses,
   runAITextTask,
   saveAISettings,
@@ -166,9 +168,18 @@ export function createApiApp(): Express {
     res.json({ aiEnabled: true, localOnly: true, ...getProviderStatuses(saved), settings: saved });
   });
 
+  app.get('/api/ai/logs', (_req, res) => {
+    res.json({ logs: getAILogs() });
+  });
+
+  app.delete('/api/ai/logs', (_req, res) => {
+    clearAILogs();
+    res.json({ ok: true, logs: [] });
+  });
+
   app.get('/api/ai/models/:provider', async (req, res) => {
     try {
-      const provider = req.params.provider as AIProviderId;
+      const provider = String(req.params.provider) as AIProviderId;
       const refresh = req.query.refresh === '1';
       const models = await fetchProviderModels(provider, refresh);
       res.json({ provider, models });
@@ -200,6 +211,8 @@ export function createApiApp(): Express {
         expectJson: true,
         preferredProvider,
         fewShotContext,
+        task: 'gloss_token',
+        label: token,
         prompt: `Analyze this Naghada Jewish Neo-Aramaic (Lishan Didan) token in context:
 Token: "${token}"
 Sentence (LD): "${contextLd || ''}"
@@ -245,6 +258,8 @@ Return JSON:
         expectJson: true,
         preferredProvider,
         fewShotContext,
+        task: 'gloss_igt',
+        label: (ld || '').slice(0, 40),
         prompt: `Produce a Leipzig Glossing Rules 4-tier interlinear morpheme-by-morpheme gloss (IGT) for this Naghada Jewish Neo-Aramaic (Lishán Didán) utterance.
 Sentence (LD): "${ld || ''}"
 Existing English translation (if any): "${en || ''}"
@@ -309,7 +324,14 @@ Return JSON:
   "meaning_en": "English gloss starting with 'to ...'",
   "meaning_he": "Hebrew infinitive gloss"
 }`;
-      const result = await runAITextTask({ expectJson: true, preferredProvider, fewShotContext, prompt });
+      const result = await runAITextTask({
+        expectJson: true,
+        preferredProvider,
+        fewShotContext,
+        task: 'autofill',
+        label: String(draft?.word || draft?.root || entryType),
+        prompt,
+      });
       res.json(result);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
@@ -329,6 +351,8 @@ Return JSON:
         expectJson: true,
         preferredProvider,
         fewShotContext,
+        task: 'translate',
+        label: (ld || '').slice(0, 40),
         prompt: `Translate this Naghada Jewish Neo-Aramaic (Lishan Didan) transcript segment naturally into English and Hebrew.
 Naghada LD: "${ld || ''}"
 Existing English (if any): "${en || ''}"
@@ -364,6 +388,8 @@ Return JSON ONLY:
         expectJson: true,
         preferredProvider,
         fewShotContext,
+        task: 'enrich',
+        label: word,
         prompt: `Clean and classify this Naghada Jewish Neo-Aramaic candidate extracted from a family chat or field note.
 Word/Phrase: "${word || ''}"
 Existing EN: "${meaning_en || ''}"
@@ -380,6 +406,112 @@ Return JSON ONLY:
   "notes": "optional brief etymology or usage note"
 }`,
       });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Full WhatsApp chat + linked voice-note transcript linguistic analyzer -> Staging candidates
+  app.post('/api/ai/analyze-chat-chunk', async (req, res) => {
+    try {
+      const { messages, existingHeadwords, monthLabel, preferredProvider, fewShotContext } = (req.body || {}) as {
+        messages: Array<{
+          id: string;
+          date: string;
+          time: string;
+          sender: string;
+          text: string;
+          audioFilename?: string;
+          transcriptLd?: string;
+          transcriptEn?: string;
+          transcriptHe?: string;
+        }>;
+        existingHeadwords?: string[];
+        monthLabel?: string;
+        preferredProvider?: AIProviderId;
+        fewShotContext?: string;
+      };
+
+      if (!Array.isArray(messages) || messages.length === 0) {
+        res.status(400).json({ error: 'Provide at least one chat message to analyze.' });
+        return;
+      }
+
+      const formattedChat = messages
+        .map((m) => {
+          const parts = [`[${m.id}] ${m.date} ${m.time} · ${m.sender}: ${m.text || ''}`];
+          if (m.transcriptLd) {
+            parts.push(
+              `  ↳ Voice note (${m.audioFilename || 'audio'}) LD: ${m.transcriptLd}${
+                m.transcriptHe ? ` | HE: ${m.transcriptHe}` : ''
+              }${m.transcriptEn ? ` | EN: ${m.transcriptEn}` : ''}`,
+            );
+          } else if (m.audioFilename) {
+            parts.push(`  ↳ Voice note attached: ${m.audioFilename} (untranscribed)`);
+          }
+          return parts.join('\n');
+        })
+        .join('\n');
+
+      const knownList = Array.isArray(existingHeadwords) ? existingHeadwords.slice(0, 250).join(', ') : '';
+
+      const result = await runAITextTask<{
+        candidates: Array<{
+          word: string;
+          entryType?: 'word' | 'root';
+          pos?: string;
+          gender?: string;
+          plural?: string;
+          rootGuess?: string;
+          meaning_en?: string;
+          meaning_he?: string;
+          notes?: string;
+          quote?: string;
+          confidence?: number;
+          messageId?: string;
+        }>;
+      }>({
+        expectJson: true,
+        preferredProvider,
+        fewShotContext,
+        task: 'analyze_chat',
+        label: monthLabel || `${messages.length} msgs`,
+        prompt: `Analyze this family WhatsApp fieldwork conversation (including any attached voice-note transcripts) about Naghada Jewish Neo-Aramaic (Lishan Didan).
+Extract EVERY genuine Naghada Lishan Didan lexical item, verb/root, plural/inflected form, idiom, or expression discussed, elicited, translated, or attested in these messages.
+
+Rules:
+- Read multi-message Q&A threads carefully (e.g. someone asks in Hebrew "איך אומרים...?" and another message or voice note gives the Naghada Lishan Didan word/phrase).
+- Also extract Naghada Lishan Didan words appearing inside Hebrew/English sentences or voice-note transcripts.
+- Normalize spelling to Naghada Latin orthography (+ for emphatic, ə for schwa, ā ē ī ū ō, š č ž ṣ ṭ ġ/γ ḥ ʿ ʾ) whenever clear; if only written in Hebrew script in the chat, transliterate to Naghada Latin in "word" and keep the Hebrew spelling in "notes".
+- DO NOT extract pure Modern Hebrew / English chatter words that are not Naghada Lishan Didan, and DO NOT extract filenames, URLs, emojis, or people's names.
+- Prefer skipping headwords already in this sample of the glossary unless a distinct new sense or form is discussed: ${knownList || '(none)'}
+- Return an empty "candidates" array if no Naghada linguistic items appear in this chunk.
+
+Conversation window (${monthLabel || 'WhatsApp'}):
+${formattedChat}
+
+Return ONLY valid JSON:
+{
+  "candidates": [
+    {
+      "word": "Naghada Latin headword or consonantal root (e.g. bēsa or k-t-b)",
+      "entryType": "word",
+      "pos": "noun|verb|adjective|adverb|preposition|pronoun|particle|conjunction|numeral|interjection|expression",
+      "gender": "masculine|feminine|common or empty",
+      "plural": "plural form if mentioned else empty",
+      "rootGuess": "consonantal root e.g. k-t-b if applicable else empty",
+      "meaning_en": "concise English gloss",
+      "meaning_he": "concise Hebrew gloss",
+      "notes": "brief linguistic/speaker/dialect note",
+      "quote": "short exact excerpt from the message(s)",
+      "confidence": 0.9,
+      "messageId": "the [id] of the primary message"
+    }
+  ]
+}`,
+      });
+
       res.json(result);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });

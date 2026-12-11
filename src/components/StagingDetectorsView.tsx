@@ -7,6 +7,8 @@ import {
   FolderOpen,
   GitMerge,
   Link2,
+  MessageSquare,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -14,7 +16,6 @@ import {
   Sparkles,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react';
 import type {
   BatchJobStatus,
@@ -39,6 +40,7 @@ interface StagingDetectorsViewProps {
   aiEnabled: boolean;
   onOpenEntry: (type: 'word' | 'root', id: string) => void;
   onOpenRecording: (recordingId: string) => void;
+  onOpenChat?: () => void;
   onRefreshBootstrap: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -68,6 +70,7 @@ export function StagingDetectorsView({
   aiEnabled,
   onOpenEntry,
   onOpenRecording,
+  onOpenChat,
   onRefreshBootstrap,
   onNotify,
 }: StagingDetectorsViewProps) {
@@ -108,6 +111,9 @@ export function StagingDetectorsView({
   const [waVoiceFilter, setWaVoiceFilter] = useState<'untranscribed' | 'all'>('untranscribed');
   const [waProvider, setWaProvider] = useState<'gemini' | 'groq'>('gemini');
   const [autoStageOnTranscribe, setAutoStageOnTranscribe] = useState(true);
+  const [renamingWaId, setRenamingWaId] = useState<string | null>(null);
+  const [renameWaTitle, setRenameWaTitle] = useState('');
+  const [confirmDeleteWaId, setConfirmDeleteWaId] = useState<string | null>(null);
 
   const loadDetectors = async () => {
     setLoadingDetectors(true);
@@ -256,15 +262,43 @@ export function StagingDetectorsView({
   const handleImportStagingFile = async (files: FileList) => {
     try {
       let totalAdded = 0;
+      let totalParsed = 0;
       for (const f of Array.from(files)) {
         const text = await f.text();
         const res = await api.importStagingFile(text, f.name);
         totalAdded += res.added;
+        totalParsed += res.total;
       }
       onRefreshBootstrap();
-      onNotify(`Imported ${totalAdded} staging item(s)`);
+      onNotify(
+        `Imported ${totalAdded} staging item(s)${
+          totalParsed > totalAdded ? ` (${totalParsed - totalAdded} already in queue)` : ''
+        }`,
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Staging import failed', 'error');
+    }
+  };
+
+  const handleImportDismissedFile = async (files: FileList) => {
+    try {
+      let totalAdded = 0;
+      let totalParsed = 0;
+      for (const f of Array.from(files)) {
+        const text = await f.text();
+        const res = await api.importDismissedFile(text, f.name);
+        totalAdded += res.added;
+        totalParsed += res.total;
+      }
+      onRefreshBootstrap();
+      await loadDetectors();
+      onNotify(
+        `Imported ${totalAdded} dismissed flag(s)${
+          totalParsed > totalAdded ? ` (${totalParsed - totalAdded} already dismissed)` : ''
+        }`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Dismissed import failed', 'error');
     }
   };
 
@@ -484,15 +518,39 @@ export function StagingDetectorsView({
               )}
             </>
           )}
-          {subTab === 'detectors' && (
+          {subTab === 'whatsapp' && onOpenChat && (
             <button
               type="button"
-              onClick={() => void loadDetectors()}
-              disabled={loadingDetectors}
-              className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] inline-flex items-center gap-1 cursor-pointer"
+              onClick={onOpenChat}
+              className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white font-medium inline-flex items-center gap-1 cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingDetectors ? 'animate-spin' : ''}`} /> Rescan
+              <MessageSquare className="w-3.5 h-3.5" /> Open Full Chat &amp; AI Analyzer
             </button>
+          )}
+          {subTab === 'detectors' && (
+            <>
+              <label className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" /> Import Dismissed
+                <input
+                  type="file"
+                  accept=".json,.yaml,.yml"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) void handleImportDismissedFile(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => void loadDetectors()}
+                disabled={loadingDetectors}
+                className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingDetectors ? 'animate-spin' : ''}`} /> Rescan
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -625,14 +683,6 @@ export function StagingDetectorsView({
                   <div key={item.id} className="px-2.5 py-2 space-y-1.5 text-xs">
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
                       <div className="sm:col-span-3 flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setExpandedId(isExpanded ? null : item.id)}
-                          className="p-0.5 text-[#6C6960] hover:text-[#171614] dark:hover:text-white cursor-pointer shrink-0"
-                          title="Edit plural, root, gender, notes"
-                        >
-                          {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-                        </button>
                         <input
                           value={item.word}
                           onChange={(e) => void api.saveStaging({ ...item, word: e.target.value }).then(onRefreshBootstrap)}
@@ -668,7 +718,7 @@ export function StagingDetectorsView({
                           void api.saveStaging({ ...item, meaning_en: e.target.value }).then(onRefreshBootstrap)
                         }
                         placeholder="English"
-                        className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                        className="sm:col-span-2 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
                       />
                       <input
                         dir="rtl"
@@ -679,7 +729,16 @@ export function StagingDetectorsView({
                         placeholder="עברית"
                         className="sm:col-span-2 h-7 px-2 font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
                       />
-                      <div className="sm:col-span-2 flex items-center justify-end gap-1">
+                      <div className="sm:col-span-3 flex flex-wrap items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedId(isExpanded ? null : item.id)}
+                          className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-0.5 cursor-pointer"
+                          title="Edit plural, root, gender, notes"
+                        >
+                          {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                          More
+                        </button>
                         <button
                           type="button"
                           onClick={() => void handlePromoteStaging(item)}
@@ -690,10 +749,10 @@ export function StagingDetectorsView({
                         <button
                           type="button"
                           onClick={() => void api.deleteStaging(item.id).then(onRefreshBootstrap)}
-                          className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[#8A867C] hover:text-red-600 cursor-pointer"
-                          title="Delete"
+                          className="h-7 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-1 cursor-pointer"
+                          title="Delete candidate"
                         >
-                          <X className="w-3.5 h-3.5" />
+                          <Trash2 className="w-3 h-3" /> Delete
                         </button>
                       </div>
                     </div>
@@ -954,18 +1013,61 @@ export function StagingDetectorsView({
                   const total = countClipsInRec(rec);
                   const pending = countUntranscribedInRec(rec);
                   const transcribed = total - pending;
+                  const isRenaming = renamingWaId === rec.id;
                   return (
                     <div
                       key={rec.id}
-                      className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs hover:bg-[#FAF9F5] dark:hover:bg-[#1C2026]"
+                      className="px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs hover:bg-[#FAF9F5] dark:hover:bg-[#1C2026]"
                     >
-                      <div className="min-w-0">
-                        <div className="font-medium truncate text-[#171614] dark:text-white">{rec.title}</div>
-                        <div className="text-[11px] font-mono text-[#6C6960] dark:text-[#8E959E] tabular-nums">
-                          {transcribed}/{total} transcribed{pending > 0 ? ` · ${pending} pending` : ' · done'}
-                        </div>
+                      <div className="min-w-0 flex-1">
+                        {isRenaming ? (
+                          <div className="flex items-center gap-1.5 max-w-md">
+                            <input
+                              value={renameWaTitle}
+                              onChange={(e) => setRenameWaTitle(e.target.value)}
+                              onKeyDown={async (e) => {
+                                if (e.key === 'Enter' && renameWaTitle.trim()) {
+                                  await api.renameTranscript(rec.id, { title: renameWaTitle });
+                                  setRenamingWaId(null);
+                                  onRefreshBootstrap();
+                                  onNotify(`Renamed to "${renameWaTitle.trim()}"`);
+                                }
+                                if (e.key === 'Escape') setRenamingWaId(null);
+                              }}
+                              autoFocus
+                              className="flex-1 h-6 px-2 rounded border border-[#0F5C6E] bg-white dark:bg-[#111315] text-xs font-medium"
+                            />
+                            <button
+                              type="button"
+                              disabled={!renameWaTitle.trim()}
+                              onClick={async () => {
+                                await api.renameTranscript(rec.id, { title: renameWaTitle });
+                                setRenamingWaId(null);
+                                onRefreshBootstrap();
+                                onNotify(`Renamed to "${renameWaTitle.trim()}"`);
+                              }}
+                              className="h-6 px-2 rounded bg-[#0F5C6E] text-white font-medium cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRenamingWaId(null)}
+                              className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="font-medium truncate text-[#171614] dark:text-white">{rec.title}</div>
+                            <div className="text-[11px] font-mono text-[#6C6960] dark:text-[#8E959E] tabular-nums">
+                              {transcribed}/{total} transcribed{pending > 0 ? ` · ${pending} pending` : ' · done'}
+                            </div>
+                          </>
+                        )}
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                         {aiEnabled && pending > 0 && (
                           <button
                             type="button"
@@ -986,6 +1088,48 @@ export function StagingDetectorsView({
                         >
                           <Play className="w-3 h-3" /> Open
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenamingWaId(rec.id);
+                            setRenameWaTitle(rec.title);
+                            setConfirmDeleteWaId(null);
+                          }}
+                          className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer hover:border-[#0F5C6E]"
+                        >
+                          <Pencil className="w-3 h-3" /> Rename
+                        </button>
+                        {confirmDeleteWaId === rec.id ? (
+                          <span className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await api.deleteTranscript(rec.id);
+                                setConfirmDeleteWaId(null);
+                                onRefreshBootstrap();
+                                onNotify(`Deleted "${rec.title}" (⌘Z to undo)`);
+                              }}
+                              className="h-6 px-2 rounded bg-red-600 text-white font-medium cursor-pointer"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteWaId(null)}
+                              className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteWaId(rec.id)}
+                            className="h-6 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" /> Delete
+                          </button>
+                        )}
                       </div>
                     </div>
                   );

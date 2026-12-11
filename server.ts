@@ -19,7 +19,7 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('*', (req, res) => {
+    app.use((req, res) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ error: 'API route not found' });
         return;

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, RefreshCw, X } from 'lucide-react';
-import type { AIProviderId, AIProviderStatus, AISettings } from '../../shared/types';
+import { ArrowDown, ArrowUp, RefreshCw, Terminal, Trash2, X } from 'lucide-react';
+import type { AILogEntry, AIProviderId, AIProviderStatus, AISettings, BatchJobStatus } from '../../shared/types';
 import { api } from '../lib/api';
 
 interface AIProvidersDrawerProps {
@@ -8,6 +8,7 @@ interface AIProvidersDrawerProps {
   onClose: () => void;
   providers: AIProviderStatus[];
   settings: AISettings;
+  jobs?: BatchJobStatus[];
   onUpdated: (data: { providers: AIProviderStatus[]; settings: AISettings }) => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
@@ -17,17 +18,40 @@ export function AIProvidersDrawer({
   onClose,
   providers,
   settings,
+  jobs = [],
   onUpdated,
   onNotify,
 }: AIProvidersDrawerProps) {
+  const [drawerTab, setDrawerTab] = useState<'providers' | 'logs'>('providers');
   const [draft, setDraft] = useState<AISettings>(settings);
   const [modelsByProvider, setModelsByProvider] = useState<Record<string, string[]>>({});
   const [loadingModels, setLoadingModels] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [logs, setLogs] = useState<AILogEntry[]>([]);
+  const [logsBusy, setLogsBusy] = useState(false);
+
+  const fetchLogs = async (silent = false) => {
+    if (!silent) setLogsBusy(true);
+    try {
+      const res = await api.aiLogs();
+      setLogs(res.logs || []);
+    } catch {
+      // ignore
+    } finally {
+      if (!silent) setLogsBusy(false);
+    }
+  };
 
   useEffect(() => {
     setDraft(settings);
   }, [settings, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    void fetchLogs(true);
+    const t = window.setInterval(() => void fetchLogs(true), 2000);
+    return () => window.clearInterval(t);
+  }, [open]);
 
   if (!open) return null;
 
@@ -69,21 +93,147 @@ export function AIProvidersDrawer({
   return (
     <div className="fixed inset-0 z-50 bg-black/45 flex justify-end">
       <div className="w-full max-w-lg h-full bg-white dark:bg-[#15181C] border-l border-[#D8D4C8] dark:border-[#2C323B] flex flex-col shadow-xl">
-        <div className="px-4 py-3 border-b border-[#E4E1D8] dark:border-[#252A30] flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-semibold">Local AI Providers &amp; Key Rotation</h2>
+        <div className="px-4 py-2.5 border-b border-[#E4E1D8] dark:border-[#252A30] space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Local AI Providers &amp; Logs</h2>
+            <button type="button" onClick={onClose} className="p-1 cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden text-xs">
+              <button
+                type="button"
+                onClick={() => setDrawerTab('providers')}
+                className={`px-3 py-1 font-medium cursor-pointer ${
+                  drawerTab === 'providers' ? 'bg-[#0F5C6E] text-white' : 'text-[#57544C] dark:text-[#9CA3AF]'
+                }`}
+              >
+                Providers
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerTab('logs');
+                  void fetchLogs();
+                }}
+                className={`px-3 py-1 font-medium inline-flex items-center gap-1 cursor-pointer ${
+                  drawerTab === 'logs' ? 'bg-[#0F5C6E] text-white' : 'text-[#57544C] dark:text-[#9CA3AF]'
+                }`}
+              >
+                <Terminal className="w-3 h-3" />
+                Logs <span className="font-mono text-[10.5px] opacity-80">{logs.length}</span>
+              </button>
+            </div>
+            {drawerTab === 'logs' && (
+              <div className="flex items-center gap-1 text-xs">
+                <button
+                  type="button"
+                  disabled={logsBusy}
+                  onClick={() => void fetchLogs()}
+                  className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${logsBusy ? 'animate-spin' : ''}`} /> Refresh
+                </button>
+                <button
+                  type="button"
+                  disabled={logs.length === 0}
+                  onClick={async () => {
+                    await api.clearAiLogs();
+                    setLogs([]);
+                  }}
+                  className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" /> Clear
+                </button>
+              </div>
+            )}
+          </div>
+          {drawerTab === 'providers' && (
             <p className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">
               Keys live in local <code className="font-mono">.env</code>. Add multiple keys per source via{' '}
               <code className="font-mono">KEY=k1,k2</code> or <code className="font-mono">KEY_1</code>,{' '}
               <code className="font-mono">KEY_2</code> for automatic rotation &amp; 429 failover.
             </p>
-          </div>
-          <button type="button" onClick={onClose} className="p-1 cursor-pointer">
-            <X className="w-4 h-4" />
-          </button>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
+          {drawerTab === 'logs' ? (
+            <div className="space-y-3 text-xs">
+              {jobs.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="font-semibold text-[11px] uppercase tracking-wider text-[#6C6960]">Batch Jobs</div>
+                  {jobs.slice(0, 6).map((job) => (
+                    <div
+                      key={job.id}
+                      className="p-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] font-mono text-[11px] space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-semibold">{job.kind}</span>
+                        <span>
+                          {job.status} · {job.completed}/{job.total}
+                          {job.failed ? ` (${job.failed} err)` : ''}
+                        </span>
+                      </div>
+                      {job.currentLabel && <div className="text-[#6C6960] truncate">{job.currentLabel}</div>}
+                      {job.error && <div className="text-red-600 break-words">{job.error}</div>}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <div className="font-semibold text-[11px] uppercase tracking-wider text-[#6C6960]">
+                  Live AI Requests ({logs.length})
+                </div>
+                {logs.length === 0 ? (
+                  <div className="p-6 text-center text-[#8A867C] border border-dashed border-[#D8D4C8] dark:border-[#2C323B] rounded">
+                    No AI calls logged yet.
+                  </div>
+                ) : (
+                  <div className="rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] divide-y divide-[#ECEAE2] dark:divide-[#1F242B] font-mono text-[11px]">
+                    {logs.map((log) => (
+                      <div key={log.id} className="p-2 space-y-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`px-1 rounded text-[10px] font-semibold uppercase ${
+                                log.status === 'ok'
+                                  ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-400'
+                                  : log.status === 'retry'
+                                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                    : 'bg-red-600/15 text-red-700 dark:text-red-400'
+                              }`}
+                            >
+                              {log.status}
+                            </span>
+                            <span className="font-semibold text-[#171614] dark:text-white">{log.task}</span>
+                            <span className="text-[#0F5C6E] dark:text-[#38BDF8] truncate">
+                              {log.provider}
+                              {log.model ? `/${log.model}` : ''}
+                            </span>
+                          </div>
+                          <span className="text-[#8A867C] shrink-0 tabular-nums">
+                            {new Date(log.ts).toLocaleTimeString([], { hour12: false })}
+                            {log.durationMs !== undefined ? ` · ${(log.durationMs / 1000).toFixed(2)}s` : ''}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
+                          {log.keySlot && <span>[{log.keySlot}]</span>}
+                          {log.label && <span className="truncate">{log.label}</span>}
+                        </div>
+                        {log.detail && (
+                          <div className="text-[10.5px] text-red-700 dark:text-red-400 break-words">{log.detail}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
           {/* Audio Transcription Provider */}
           <div className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] space-y-1.5 text-xs">
             <div className="font-semibold">Default Audio Transcription & Alignment Engine</div>
@@ -232,6 +382,8 @@ export function AIProvidersDrawer({
               </div>
             );
           })}
+            </>
+          )}
         </div>
 
         <div className="px-4 py-3 border-t border-[#E4E1D8] dark:border-[#252A30] flex items-center justify-end gap-2">
@@ -240,16 +392,18 @@ export function AIProvidersDrawer({
             onClick={onClose}
             className="h-8 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer"
           >
-            Cancel
+            {drawerTab === 'logs' ? 'Close' : 'Cancel'}
           </button>
-          <button
-            type="button"
-            onClick={save}
-            disabled={saving}
-            className="h-8 px-3.5 rounded bg-[#0F5C6E] text-white text-xs font-medium cursor-pointer"
-          >
-            {saving ? 'Saving…' : 'Save Settings'}
-          </button>
+          {drawerTab === 'providers' && (
+            <button
+              type="button"
+              onClick={save}
+              disabled={saving}
+              className="h-8 px-3.5 rounded bg-[#0F5C6E] text-white text-xs font-medium cursor-pointer"
+            >
+              {saving ? 'Saving…' : 'Save Settings'}
+            </button>
+          )}
         </div>
       </div>
     </div>

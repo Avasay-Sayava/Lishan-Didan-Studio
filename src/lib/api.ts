@@ -1,4 +1,5 @@
 import type {
+  AILogEntry,
   AIProviderId,
   AIProviderStatus,
   AISettings,
@@ -17,8 +18,10 @@ import type {
   StudioMeta,
   SurfaceMatch,
   TranscriptRecording,
+  WhatsAppMessage,
   WordEntry,
 } from '../../shared/types';
+import { foldForSearch } from '../../server/yaml';
 import { getSegmentAudioRef, localStore } from './localStore';
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -109,6 +112,7 @@ export interface BootstrapPayload {
   transcripts: TranscriptRecording[];
   attestations: Attestation[];
   staging: StagingCandidate[];
+  whatsappMessages: WhatsAppMessage[];
   speakers: SpeakerProfile[];
   igt: IgtGloss[];
   entryMeta: EntryAcademicMeta[];
@@ -143,6 +147,7 @@ export const api = {
         speakerCount: st.speakers.length,
         igtCount: st.igt.length,
         stagingCount: st.staging.length,
+        whatsappMessageCount: st.whatsappMessages.length,
         audioFileCount: audioStats.count,
         audioBytes: audioStats.bytes,
       },
@@ -156,6 +161,7 @@ export const api = {
     rootsYaml?: string;
     transcriptsJson?: string;
     dismissedJson?: string;
+    dismissedFiles?: Array<{ name: string; text: string }>;
     attestationsJson?: string;
     speakersJson?: string;
     igtJson?: string;
@@ -163,6 +169,8 @@ export const api = {
     archiveJson?: string;
     stagingJson?: string;
     stagedYaml?: string;
+    stagingFiles?: Array<{ name: string; text: string }>;
+    whatsappChatJson?: string;
     whatsappText?: string;
     audioFiles?: File[];
     onProgress?: (done: number, total: number) => void;
@@ -210,6 +218,7 @@ export const api = {
       transcripts: st.transcripts,
       attestations: st.attestations,
       staging: st.staging,
+      whatsappMessages: st.whatsappMessages,
       speakers: st.speakers,
       igt: st.igt,
       entryMeta: st.entryMeta,
@@ -315,18 +324,37 @@ export const api = {
 
   saveTranscript: (rec: TranscriptRecording) => localStore.saveTranscript(rec),
   createTranscript: (rec: TranscriptRecording) => localStore.saveTranscript(rec),
+  renameTranscript: (id: string, patch: { title?: string; speaker?: string; notes?: string; month?: string }) =>
+    localStore.renameTranscript(id, patch),
+  deleteTranscript: (id: string) => localStore.deleteTranscript(id),
 
-  // ---- Private Cross-Device Workbench (Staging & Dismissed) ----
+  // ---- Private Cross-Device Workbench (Staging, Dismissed & WhatsApp Chat) ----
   saveStaging: (item: Partial<StagingCandidate> & { word: string }) => localStore.saveStaging(item),
   deleteStaging: (id: string) => localStore.deleteStaging(id),
   clearStaging: () => localStore.clearStaging(),
   importStagingFile: (rawText: string, filename: string) => localStore.importStagingFile(rawText, filename),
+  importDismissedFile: (rawText: string, filename: string) => localStore.importDismissedFile(rawText, filename),
+  clearWhatsAppChat: () => localStore.clearWhatsAppChat(),
+  resetWhatsAppAnalysis: (month?: string) => localStore.resetWhatsAppAnalysis(month),
   extractWhatsApp: (payload: {
-    text: string;
+    text?: string;
+    messages?: WhatsAppMessage[];
     minYear?: number;
+    month?: string;
     includeHebrewOnly?: boolean;
     saveToStaging?: boolean;
   }) => localStore.extractWhatsApp(payload),
+  runOfflineChatScan: async (options?: { month?: string }) => {
+    await localStore.ensureLoaded();
+    const st = localStore.getState();
+    const res = await localStore.extractWhatsApp({
+      messages: st.whatsappMessages,
+      month: options?.month,
+      minYear: 2000,
+      saveToStaging: true,
+    });
+    return res;
+  },
   importWhatsAppFolder: (payload: {
     text?: string;
     audioFiles?: File[];
@@ -352,6 +380,8 @@ export const api = {
 
   // ---- Stateless Multi-Provider AI Routes (Server Proxy) ----
   aiProviders: () => jsonFetch<{ providers: AIProviderStatus[]; settings: AISettings }>('/api/ai/providers'),
+  aiLogs: () => jsonFetch<{ logs: AILogEntry[] }>('/api/ai/logs'),
+  clearAiLogs: () => jsonFetch<{ ok: boolean; logs: AILogEntry[] }>('/api/ai/logs', { method: 'DELETE' }),
   saveAISettings: (settings: AISettings) =>
     jsonFetch<{ providers: AIProviderStatus[]; settings: AISettings }>('/api/ai/settings', {
       method: 'PUT',
@@ -754,6 +784,244 @@ export const api = {
           emitJobs();
         }
         job.status = 'completed';
+        job.updatedAt = new Date().toISOString();
+        emitJobs();
+      })();
+    }
+
+    return job;
+  },
+
+  transcribeSingleWhatsAppSegment: async (
+    recordingId: string,
+    segmentId: string,
+    provider: 'gemini' | 'groq' = 'gemini',
+  ) => {
+    await localStore.ensureLoaded();
+    const rec = localStore.getState().transcripts.find((t) => t.id === recordingId);
+    if (!rec) throw new Error('Recording not found');
+    const seg = rec.segments.find((s) => s.id === segmentId);
+    if (!seg) throw new Error('Audio segment not found');
+    const ref = getSegmentAudioRef(seg, rec);
+    const audio = await localStore.getAudioBlobByRef(ref);
+    if (!audio) throw new Error('Audio file not found locally — attach audio folder first.');
+    const res = await api.aiTranscribe({
+      file: audio.blob,
+      filename: audio.filename,
+      referenceText: seg.notes || rec.notes,
+      provider,
+    });
+    const endSec = res.words?.length ? res.words[res.words.length - 1].end : 8;
+    const latest = localStore.getState().transcripts.find((t) => t.id === recordingId) || rec;
+    const saved = await localStore.saveTranscript({
+      ...latest,
+      segments: latest.segments.map((s) =>
+        s.id === segmentId
+          ? {
+              ...s,
+              end: s.end > 0 ? s.end : Number(endSec.toFixed(2)),
+              ld: res.ld || '',
+              en: res.en || s.en || '',
+              he: res.he || s.he || '',
+              words: res.words || s.words || [],
+            }
+          : s,
+      ),
+    });
+    return { transcript: saved.transcript, result: res };
+  },
+
+  startAnalyzeChatJob: async (options?: {
+    month?: string;
+    onlyUnanalyzed?: boolean;
+    includeVoiceTranscripts?: boolean;
+    preferredProvider?: AIProviderId;
+  }): Promise<BatchJobStatus> => {
+    await localStore.ensureLoaded();
+    const st = localStore.getState();
+    const onlyUnanalyzed = options?.onlyUnanalyzed !== false;
+    const includeVoice = options?.includeVoiceTranscripts !== false;
+
+    const targetMessages = st.whatsappMessages.filter((m) => {
+      if (options?.month && options.month !== 'all' && m.month !== options.month) return false;
+      if (onlyUnanalyzed && m.analyzed) return false;
+      // Keep messages that have real text OR an attached audio file
+      const cleanText = (m.text || '').replace(/<Media omitted>/gi, '').trim();
+      return Boolean(cleanText || m.audioFilename);
+    });
+
+    // Build overlapping conversation windows (35 msgs per chunk, 4-msg overlap so Q&A threads across borders aren't split)
+    const CHUNK_SIZE = 35;
+    const OVERLAP = 4;
+    const chunks: WhatsAppMessage[][] = [];
+    if (targetMessages.length > 0) {
+      let start = 0;
+      while (start < targetMessages.length) {
+        const end = Math.min(targetMessages.length, start + CHUNK_SIZE);
+        chunks.push(targetMessages.slice(start, end));
+        if (end >= targetMessages.length) break;
+        start = Math.max(start + 1, end - OVERLAP);
+      }
+    }
+
+    const now = new Date().toISOString();
+    const job: BatchJobStatus = {
+      id: `job_chat_${Date.now()}`,
+      kind: 'analyze_chat',
+      status: chunks.length === 0 ? 'completed' : 'running',
+      total: chunks.length,
+      completed: 0,
+      failed: 0,
+      currentLabel:
+        chunks.length === 0
+          ? 'No unanalyzed chat messages in scope'
+          : `Chunk 1/${chunks.length} (${targetMessages.length} msgs)`,
+      startedAt: now,
+      updatedAt: now,
+    };
+    clientJobs.set(job.id, job);
+    jobControl.set(job.id, { paused: false, cancelled: false });
+    emitJobs();
+
+    if (chunks.length > 0) {
+      void (async () => {
+        // Build lookup for transcripts by recordingId/segmentId
+        const getSegForMsg = (m: WhatsAppMessage) => {
+          if (!m.recordingId) return undefined;
+          const rec = localStore.getState().transcripts.find((t) => t.id === m.recordingId);
+          if (!rec) return undefined;
+          return m.segmentId ? rec.segments.find((s) => s.id === m.segmentId) : rec.segments[0];
+        };
+
+        const existingKeys = new Set<string>();
+        const curState = localStore.getState();
+        for (const w of curState.words) {
+          existingKeys.add(foldForSearch(w.word));
+          if (w.forms) {
+            for (const val of Object.values(w.forms)) {
+              for (const v of Array.isArray(val) ? val : val ? [val] : []) {
+                existingKeys.add(foldForSearch(v));
+              }
+            }
+          }
+        }
+        for (const r of curState.roots) existingKeys.add(foldForSearch(r.root));
+        for (const s of curState.staging) existingKeys.add(foldForSearch(s.word));
+        const dismissedKeys = new Set(curState.dismissed.map((d) => d.key));
+        const existingHeadwordsSample = [
+          ...curState.words.slice(0, 180).map((w) => w.word),
+          ...curState.roots.slice(0, 70).map((r) => r.root),
+        ];
+
+        let totalAdded = 0;
+
+        for (let ci = 0; ci < chunks.length; ci++) {
+          const ok = await waitWhilePaused(job.id);
+          if (!ok) {
+            job.status = 'cancelled';
+            job.updatedAt = new Date().toISOString();
+            emitJobs();
+            return;
+          }
+
+          const chunk = chunks[ci];
+          const monthSet = Array.from(new Set(chunk.map((m) => m.month))).join(', ');
+          job.currentLabel = `Chunk ${ci + 1}/${chunks.length} (${monthSet}) · +${totalAdded} staged`;
+          job.updatedAt = new Date().toISOString();
+          emitJobs();
+
+          try {
+            const payloadMsgs = chunk.map((m) => {
+              const seg = includeVoice ? getSegForMsg(m) : undefined;
+              return {
+                id: m.id,
+                date: m.date,
+                time: m.time,
+                sender: m.sender,
+                text: m.text,
+                audioFilename: m.audioFilename,
+                transcriptLd: seg?.ld?.trim() || undefined,
+                transcriptEn: seg?.en?.trim() || undefined,
+                transcriptHe: seg?.he?.trim() || undefined,
+              };
+            });
+
+            const res = await jsonFetch<{
+              data: {
+                candidates?: Array<{
+                  word: string;
+                  entryType?: 'word' | 'root';
+                  pos?: string;
+                  gender?: string;
+                  plural?: string;
+                  rootGuess?: string;
+                  meaning_en?: string;
+                  meaning_he?: string;
+                  notes?: string;
+                  quote?: string;
+                  confidence?: number;
+                  messageId?: string;
+                }>;
+              };
+              provider: AIProviderId;
+              model: string;
+            }>('/api/ai/analyze-chat-chunk', {
+              method: 'POST',
+              body: JSON.stringify({
+                messages: payloadMsgs,
+                existingHeadwords: existingHeadwordsSample,
+                monthLabel: `${monthSet} (${ci + 1}/${chunks.length})`,
+                preferredProvider: options?.preferredProvider,
+                fewShotContext: buildFewShotContext(),
+              }),
+            });
+
+            const msgById = new Map(chunk.map((m) => [m.id, m]));
+            const candidates = Array.isArray(res.data?.candidates) ? res.data.candidates : [];
+
+            for (const c of candidates) {
+              const rawWord = String(c.word || '').trim();
+              if (!rawWord || rawWord.length < 2) continue;
+              const folded = foldForSearch(rawWord);
+              if (!folded || existingKeys.has(folded) || dismissedKeys.has(`unindexed:${folded}`)) continue;
+              existingKeys.add(folded);
+
+              const srcMsg = (c.messageId && msgById.get(c.messageId)) || chunk[0];
+              await localStore.saveStaging({
+                word: rawWord,
+                entryType: c.entryType === 'root' ? 'root' : 'word',
+                pos: c.pos || undefined,
+                gender: c.gender || undefined,
+                plural: c.plural || undefined,
+                rootGuess: c.rootGuess || undefined,
+                meaning_en: c.meaning_en || undefined,
+                meaning_he: c.meaning_he || undefined,
+                notes: c.notes || undefined,
+                source: 'whatsapp',
+                sourceMeta: srcMsg ? `${srcMsg.date} · ${srcMsg.sender} (AI)` : `WhatsApp ${monthSet} (AI)`,
+                context: c.quote ? [c.quote] : srcMsg ? [`${srcMsg.sender}: ${srcMsg.text.slice(0, 180)}`] : undefined,
+                confidence: typeof c.confidence === 'number' ? c.confidence : 0.85,
+                status: 'pending',
+              });
+              totalAdded++;
+            }
+
+            await localStore.markWhatsAppMessagesAnalyzed(
+              chunk.map((m) => m.id),
+              true,
+            );
+            job.completed++;
+            job.currentLabel = `Chunk ${ci + 1}/${chunks.length} done · +${totalAdded} staged`;
+          } catch (err) {
+            job.failed++;
+            job.error = `Chunk ${ci + 1}: ${err instanceof Error ? err.message : String(err)}`;
+          }
+          job.updatedAt = new Date().toISOString();
+          emitJobs();
+        }
+
+        job.status = 'completed';
+        job.currentLabel = `Done · +${totalAdded} candidate(s) added to Staging`;
         job.updatedAt = new Date().toISOString();
         emitJobs();
       })();

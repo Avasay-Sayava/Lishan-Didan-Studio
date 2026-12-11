@@ -152,6 +152,7 @@ export function GlossaryView({
   const [newFormVal, setNewFormVal] = useState('');
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [showRawRootInput, setShowRawRootInput] = useState(false);
+  const [confirmDeleteEntry, setConfirmDeleteEntry] = useState(false);
 
   // Academic entry metadata draft (IPA override, dialect tags, stratum, SIL RWC domains)
   const [metaDraft, setMetaDraft] = useState<Omit<EntryAcademicMeta, 'entryId' | 'updatedAt'>>({
@@ -469,12 +470,14 @@ export function GlossaryView({
         await api.deleteWord(draftWord.id);
         onEntryDeleted('word', draftWord.id);
         setDirty(false);
+        setConfirmDeleteEntry(false);
         setMobileDetailOpen(false);
         onNotify(`Deleted ${draftWord.word} (⌘Z to undo)`);
       } else if (mode === 'root' && draftRoot?.id) {
         await api.deleteRoot(draftRoot.id);
         onEntryDeleted('root', draftRoot.id);
         setDirty(false);
+        setConfirmDeleteEntry(false);
         setMobileDetailOpen(false);
         onNotify(`Deleted ${draftRoot.root} (⌘Z to undo)`);
       }
@@ -599,6 +602,9 @@ export function GlossaryView({
 
   const activeList = mode === 'word' ? filteredWords : filteredRoots;
   const activeEntryId = mode === 'word' ? draftWord?.id : draftRoot?.id;
+  useEffect(() => {
+    setConfirmDeleteEntry(false);
+  }, [activeEntryId]);
   const entryAttestations = activeEntryId ? attestationsByEntry.get(activeEntryId) || [] : [];
   const entryBacklinks = activeEntryId ? backlinks.get(activeEntryId) || [] : [];
 
@@ -882,16 +888,35 @@ export function GlossaryView({
               <Save className="w-3.5 h-3.5" />
               {saving ? 'Saving…' : 'Save'}
             </button>
-            {((mode === 'word' && draftWord?.id) || (mode === 'root' && draftRoot?.id)) && (
-              <button
-                type="button"
-                onClick={handleDelete}
-                title="Delete entry (undoable)"
-                className="h-7 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-            )}
+            {((mode === 'word' && draftWord?.id) || (mode === 'root' && draftRoot?.id)) &&
+              (confirmDeleteEntry ? (
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={handleDelete}
+                    className="h-7 px-2.5 rounded bg-red-600 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    Confirm Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteEntry(false)}
+                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteEntry(true)}
+                  title="Delete entry (undoable with ⌘Z)"
+                  className="h-7 px-2.5 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete
+                </button>
+              ))}
           </div>
         </div>
 

@@ -1,10 +1,14 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   Archive,
   BookMarked,
   Check,
+  CheckCircle2,
+  Circle,
   CloudDownload,
   CloudUpload,
+  Cpu,
   Download,
   ExternalLink,
   FileCode2,
@@ -16,6 +20,7 @@ import {
   Printer,
   RefreshCw,
   Sparkles,
+  Terminal,
   Trash2,
   Upload,
   Users,
@@ -23,6 +28,9 @@ import {
 } from 'lucide-react';
 import type {
   AccessTier,
+  AILogEntry,
+  BatchJobStatus,
+  DriveSyncFileItem,
   DriveUserInfo,
   DriveVaultInfo,
   PrivacyStatus,
@@ -32,7 +40,7 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { DRIVE_VAULT_FOLDER_NAME, inspectDriveVault } from '../lib/googleDrive';
-import { isAudioFilename, localStore } from '../lib/localStore';
+import { isAudioFilename, isWhatsAppChatText, localStore } from '../lib/localStore';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface SyncExportViewProps {
@@ -43,6 +51,13 @@ interface SyncExportViewProps {
   driveConnected: boolean;
   driveAuthBusy: boolean;
   drivePullBusy: boolean;
+  syncBusy?: boolean;
+  syncProgress?: string;
+  syncFiles?: DriveSyncFileItem[];
+  onClearSyncFiles?: () => void;
+  aiEnabled?: boolean;
+  jobs?: BatchJobStatus[];
+  onOpenAiDrawer?: () => void;
   includeWorkbenchSync: boolean;
   onToggleIncludeWorkbench: (next: boolean) => void;
   onConnectDrive: () => void;
@@ -67,6 +82,13 @@ export function SyncExportView({
   driveConnected,
   driveAuthBusy,
   drivePullBusy,
+  syncBusy = false,
+  syncProgress = '',
+  syncFiles = [],
+  onClearSyncFiles,
+  aiEnabled = false,
+  jobs = [],
+  onOpenAiDrawer,
   includeWorkbenchSync,
   onToggleIncludeWorkbench,
   onConnectDrive,
@@ -129,6 +151,34 @@ export function SyncExportView({
     notes: string;
   } | null>(null);
   const [cleaningSpeakers, setCleaningSpeakers] = useState(false);
+  const [confirmDeleteSpeakerId, setConfirmDeleteSpeakerId] = useState<string | null>(null);
+
+  // Sync file list filter & live AI logs
+  const [syncFileFilter, setSyncFileFilter] = useState<'all' | 'remaining' | 'done' | 'error'>('all');
+  const [aiLogs, setAiLogs] = useState<AILogEntry[]>([]);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [autoPollLogs, setAutoPollLogs] = useState(true);
+
+  const loadAiLogs = async (silent = false) => {
+    if (!aiEnabled) return;
+    if (!silent) setLogsLoading(true);
+    try {
+      const res = await api.aiLogs();
+      setAiLogs(res.logs || []);
+    } catch {
+      // ignore
+    } finally {
+      if (!silent) setLogsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!aiEnabled) return;
+    void loadAiLogs(true);
+    if (!autoPollLogs) return;
+    const t = window.setInterval(() => void loadAiLogs(true), 2500);
+    return () => window.clearInterval(t);
+  }, [aiEnabled, autoPollLogs]);
 
   const speakersNeedCleanup = (() => {
     const seen = new Set<string>();
@@ -200,7 +250,9 @@ export function SyncExportView({
     try {
       const payload: Parameters<typeof api.importDataPack>[0] = {};
       const audioFiles: File[] = [];
-      let whatsappTextParts: string[] = [];
+      const stagingFiles: Array<{ name: string; text: string }> = [];
+      const dismissedFiles: Array<{ name: string; text: string }> = [];
+      const whatsappTextParts: string[] = [];
 
       for (const f of Array.from(fileList)) {
         const lower = f.name.toLowerCase();
@@ -208,21 +260,30 @@ export function SyncExportView({
           audioFiles.push(f);
           continue;
         }
-        if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png') || lower.endsWith('.webp') || lower.endsWith('.mp4') || lower.endsWith('.mov') || lower.endsWith('.vcf') || lower.endsWith('.pdf')) {
+        if (
+          lower.endsWith('.jpg') ||
+          lower.endsWith('.jpeg') ||
+          lower.endsWith('.png') ||
+          lower.endsWith('.webp') ||
+          lower.endsWith('.mp4') ||
+          lower.endsWith('.mov') ||
+          lower.endsWith('.vcf') ||
+          lower.endsWith('.pdf')
+        ) {
           continue;
         }
-        if (lower.includes('words') && (lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
+        if ((lower.includes('stag') || lower.includes('queue') || lower.includes('candidate')) && (lower.endsWith('.json') || lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
+          stagingFiles.push({ name: f.name, text: await f.text() });
+        } else if (lower.includes('dismiss') && (lower.endsWith('.json') || lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
+          dismissedFiles.push({ name: f.name, text: await f.text() });
+        } else if (lower.includes('words') && (lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
           payload.wordsYaml = await f.text();
         } else if (lower.includes('roots') && (lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
           payload.rootsYaml = await f.text();
-        } else if ((lower.includes('stag') || lower.includes('queue')) && lower.endsWith('.json')) {
-          payload.stagingJson = await f.text();
-        } else if ((lower.includes('stag') || lower.includes('queue')) && (lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
-          payload.stagedYaml = await f.text();
+        } else if (lower.includes('whatsapp_chat') && lower.endsWith('.json')) {
+          payload.whatsappChatJson = await f.text();
         } else if (lower.includes('transcript') && lower.endsWith('.json')) {
           payload.transcriptsJson = await f.text();
-        } else if (lower.includes('dismiss') && lower.endsWith('.json')) {
-          payload.dismissedJson = await f.text();
         } else if (lower.includes('attest') && lower.endsWith('.json')) {
           payload.attestationsJson = await f.text();
         } else if (lower.includes('speaker') && lower.endsWith('.json')) {
@@ -235,12 +296,14 @@ export function SyncExportView({
           payload.archiveJson = await f.text();
         } else if (lower.endsWith('.txt') && !lower.includes('tree')) {
           const text = await f.text();
-          if (/\d{1,2}\/\d{1,2}\/\d{2,4},\s*\d{1,2}:\d{2}/.test(text.slice(0, 4000)) || lower.includes('whatsapp') || lower.includes('chat')) {
+          if (isWhatsAppChatText(text) || lower.includes('whatsapp') || lower.includes('chat')) {
             whatsappTextParts.push(text);
           }
         }
       }
 
+      if (stagingFiles.length > 0) payload.stagingFiles = stagingFiles;
+      if (dismissedFiles.length > 0) payload.dismissedFiles = dismissedFiles;
       if (whatsappTextParts.length > 0) {
         payload.whatsappText = whatsappTextParts.join('\n');
       }
@@ -253,9 +316,9 @@ export function SyncExportView({
         payload.wordsYaml ||
         payload.rootsYaml ||
         payload.transcriptsJson ||
-        payload.stagingJson ||
-        payload.stagedYaml ||
-        payload.dismissedJson ||
+        stagingFiles.length > 0 ||
+        dismissedFiles.length > 0 ||
+        payload.whatsappChatJson ||
         payload.attestationsJson ||
         payload.speakersJson ||
         payload.igtJson ||
@@ -265,7 +328,7 @@ export function SyncExportView({
         (payload.audioFiles && payload.audioFiles.length > 0);
 
       if (!hasAny) {
-        onNotify('No recognized lexicon, staging, transcript, WhatsApp .txt, or audio files found.', 'error');
+        onNotify('No recognized lexicon, staging, dismissed, transcript, WhatsApp .txt, or audio files found.', 'error');
         return;
       }
 
@@ -277,7 +340,9 @@ export function SyncExportView({
       if (res.importedWords) parts.push(`${res.importedWords} words`);
       if (res.importedRoots) parts.push(`${res.importedRoots} roots`);
       if (res.importedTranscripts) parts.push(`${res.importedTranscripts} transcripts`);
+      if (res.importedChatMessages) parts.push(`${res.importedChatMessages} chat msgs`);
       if (res.importedStaging) parts.push(`${res.importedStaging} staged`);
+      if (res.importedDismissed) parts.push(`${res.importedDismissed} dismissed`);
       if (res.matchedAudio) parts.push(`${res.matchedAudio} audio matched`);
       if (res.createdAudio) parts.push(`${res.createdAudio} new audio clips`);
       const summary = parts.length > 0 ? `Imported: ${parts.join(' · ')}` : 'Import complete';
@@ -459,28 +524,166 @@ export function SyncExportView({
                     onClick={onRequestDriveSync}
                     className="h-7 px-2.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white font-medium inline-flex items-center gap-1 cursor-pointer"
                   >
-                    <CloudUpload className="w-3.5 h-3.5" />
-                    Sync{meta?.github.dirtyCount ? ` (${meta.github.dirtyCount})` : ''}
+                    {syncBusy ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <CloudUpload className="w-3.5 h-3.5" />
+                    )}
+                    {syncBusy ? 'Syncing…' : `Sync${meta?.github.dirtyCount ? ` (${meta.github.dirtyCount})` : ''}`}
                   </button>
                   <button
                     type="button"
                     disabled={vaultChecking}
                     onClick={() => void refreshDriveVault()}
                     title="Refresh Drive status"
-                    className="h-7 w-7 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center justify-center cursor-pointer"
+                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${vaultChecking ? 'animate-spin' : ''}`} />
+                    Refresh
                   </button>
                   <button
                     type="button"
                     onClick={onDisconnectDrive}
                     title="Sign out"
-                    className="h-7 w-7 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-red-500 hover:text-red-600 inline-flex items-center justify-center cursor-pointer"
+                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-red-500 hover:text-red-600 inline-flex items-center gap-1 cursor-pointer"
                   >
                     <LogOut className="w-3.5 h-3.5" />
+                    Sign out
                   </button>
                 </div>
               </div>
+
+              {syncBusy && syncFiles.length === 0 && (
+                <div className="px-2.5 py-1.5 rounded bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[11px] flex items-center gap-2">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span className="truncate">Background sync: {syncProgress || 'Uploading to Google Drive…'}</span>
+                </div>
+              )}
+
+              {syncFiles.length > 0 &&
+                (() => {
+                  const doneCount = syncFiles.filter((f) => f.status === 'done').length;
+                  const errCount = syncFiles.filter((f) => f.status === 'error').length;
+                  const activeCount = syncFiles.filter((f) => f.status === 'uploading').length;
+                  const pct = Math.round((doneCount / Math.max(1, syncFiles.length)) * 100);
+                  const visibleFiles = syncFiles.filter((f) => {
+                    if (syncFileFilter === 'remaining') return f.status === 'pending' || f.status === 'uploading';
+                    if (syncFileFilter === 'done') return f.status === 'done';
+                    if (syncFileFilter === 'error') return f.status === 'error';
+                    return true;
+                  });
+                  return (
+                    <div className="rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] overflow-hidden">
+                      <div className="px-2.5 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {syncBusy ? (
+                              <RefreshCw className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8] animate-spin shrink-0" />
+                            ) : errCount > 0 ? (
+                              <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                            ) : (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                            )}
+                            <span className="font-semibold text-[#171614] dark:text-white tabular-nums">
+                              {doneCount}/{syncFiles.length} files ({pct}%)
+                            </span>
+                            {activeCount > 0 && (
+                              <span className="text-[#0F5C6E] dark:text-[#38BDF8]">· {activeCount} uploading</span>
+                            )}
+                            {errCount > 0 && <span className="text-red-600">· {errCount} error</span>}
+                            {syncBusy && syncProgress && (
+                              <span className="text-[#6C6960] dark:text-[#8E959E] truncate hidden sm:inline">
+                                · {syncProgress}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1">
+                            {syncFiles.length > 8 && (
+                              <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden text-[10px]">
+                                {(
+                                  [
+                                    ['all', 'All'],
+                                    ['remaining', 'Left'],
+                                    ['done', 'Done'],
+                                    ['error', 'Err'],
+                                  ] as const
+                                ).map(([k, lbl]) => (
+                                  <button
+                                    key={k}
+                                    type="button"
+                                    onClick={() => setSyncFileFilter(k)}
+                                    className={`px-1.5 py-0.5 cursor-pointer ${
+                                      syncFileFilter === k ? 'bg-[#0F5C6E] text-white' : ''
+                                    }`}
+                                  >
+                                    {lbl}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            {!syncBusy && onClearSyncFiles && (
+                              <button
+                                type="button"
+                                onClick={onClearSyncFiles}
+                                className="h-5 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[10px] cursor-pointer"
+                              >
+                                Hide
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <div className="h-1.5 rounded-full bg-[#E4E1D8] dark:bg-[#252A30] overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-200 ${
+                              errCount > 0 ? 'bg-red-500' : 'bg-[#0F5C6E] dark:bg-[#38BDF8]'
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="max-h-52 overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#1F242B] font-mono text-[11px]">
+                        {visibleFiles.map((f) => (
+                          <div
+                            key={f.key}
+                            className={`px-2.5 py-1 flex items-center justify-between gap-2 ${
+                              f.status === 'uploading' ? 'bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/10' : ''
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {f.status === 'done' ? (
+                                <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                              ) : f.status === 'uploading' ? (
+                                <RefreshCw className="w-3 h-3 text-[#0F5C6E] dark:text-[#38BDF8] animate-spin shrink-0" />
+                              ) : f.status === 'error' ? (
+                                <AlertCircle className="w-3 h-3 text-red-600 shrink-0" />
+                              ) : (
+                                <Circle className="w-2.5 h-2.5 text-[#A8A399] shrink-0" />
+                              )}
+                              <span className="truncate text-[#171614] dark:text-[#ECEEEB]">{f.label}</span>
+                              {f.bytes ? (
+                                <span className="text-[10px] text-[#8A867C] shrink-0">{fmtBytes(f.bytes)}</span>
+                              ) : null}
+                            </div>
+                            <div className="shrink-0 text-[10px]">
+                              {f.status === 'done' ? (
+                                <span className="text-emerald-700 dark:text-emerald-400">Synced</span>
+                              ) : f.status === 'uploading' ? (
+                                <span className="text-[#0F5C6E] dark:text-[#38BDF8] font-medium">Uploading…</span>
+                              ) : f.status === 'error' ? (
+                                <span className="text-red-600 truncate max-w-[200px] inline-block" title={f.error}>
+                                  {f.error || 'Error'}
+                                </span>
+                              ) : (
+                                <span className="text-[#8A867C]">Queued</span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
 
               <label className="inline-flex items-center gap-1.5 text-[11px] text-[#57544C] dark:text-[#9CA3AF] cursor-pointer">
                 <input
@@ -489,7 +692,7 @@ export function SyncExportView({
                   onChange={(e) => onToggleIncludeWorkbench(e.target.checked)}
                   className="accent-[#0F5C6E]"
                 />
-                Include <code className="font-mono">workbench/</code> (staging &amp; dismissed)
+                Include <code className="font-mono">workbench/</code> (staging, dismissed &amp; chat)
               </label>
             </div>
           )}
@@ -895,22 +1098,43 @@ export function SyncExportView({
                       <button
                         type="button"
                         onClick={() => handleStartEditSpeaker(sp)}
-                        className="p-1 text-[#6C6960] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] cursor-pointer"
-                        title="Edit speaker"
+                        className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[#171614] dark:text-[#ECEEEB] inline-flex items-center gap-1 cursor-pointer"
+                        title="Rename or edit speaker"
                       >
-                        <Pencil className="w-3.5 h-3.5" />
+                        <Pencil className="w-3 h-3" /> Edit
                       </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await api.deleteSpeaker(sp.id);
-                          onRefreshBootstrap();
-                        }}
-                        className="p-1 text-[#8A867C] hover:text-red-600 cursor-pointer"
-                        title="Delete speaker"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {confirmDeleteSpeakerId === sp.id ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await api.deleteSpeaker(sp.id);
+                              setConfirmDeleteSpeakerId(null);
+                              onRefreshBootstrap();
+                              onNotify(`Deleted speaker "${sp.name}"`);
+                            }}
+                            className="h-6 px-2 rounded bg-red-600 text-white font-medium cursor-pointer"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteSpeakerId(null)}
+                            className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSpeakerId(sp.id)}
+                          className="h-6 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-1 cursor-pointer"
+                          title="Delete speaker"
+                        >
+                          <Trash2 className="w-3 h-3" /> Delete
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -963,6 +1187,158 @@ export function SyncExportView({
             </button>
           </div>
         </section>
+
+        {/* 5. AI & Batch Activity Logs */}
+        {(aiEnabled || jobs.length > 0) && (
+          <section className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Terminal className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8]" />
+                <h2 className="text-sm font-semibold">AI &amp; Batch Logs</h2>
+                <span className="font-mono text-[11px] text-[#6C6960] tabular-nums">{aiLogs.length} calls</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {aiEnabled && (
+                  <>
+                    <label className="inline-flex items-center gap-1 text-[11px] text-[#57544C] dark:text-[#9CA3AF] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoPollLogs}
+                        onChange={(e) => setAutoPollLogs(e.target.checked)}
+                        className="accent-[#0F5C6E]"
+                      />
+                      Live
+                    </label>
+                    <button
+                      type="button"
+                      disabled={logsLoading}
+                      onClick={() => void loadAiLogs()}
+                      className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${logsLoading ? 'animate-spin' : ''}`} /> Refresh
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiLogs.length === 0}
+                      onClick={async () => {
+                        await api.clearAiLogs();
+                        setAiLogs([]);
+                      }}
+                      className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] disabled:opacity-40 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                    {onOpenAiDrawer && (
+                      <button
+                        type="button"
+                        onClick={onOpenAiDrawer}
+                        className="h-6 px-2 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Cpu className="w-3 h-3" /> Providers
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+
+            {jobs.length > 0 && (
+              <div className="space-y-1">
+                {jobs.slice(0, 6).map((job) => {
+                  const pct = job.total > 0 ? Math.round(((job.completed + job.failed) / job.total) * 100) : 100;
+                  return (
+                    <div
+                      key={job.id}
+                      className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] space-y-1 font-mono text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="truncate">
+                          <strong>{job.kind}</strong> · {job.status} · {job.completed}/{job.total}
+                          {job.failed ? ` (${job.failed} failed)` : ''}
+                          {job.currentLabel ? ` · ${job.currentLabel}` : ''}
+                        </span>
+                        {(job.status === 'running' || job.status === 'paused') && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void api
+                                  .controlJob(job.id, job.status === 'running' ? 'pause' : 'resume')
+                                  .then(onRefreshBootstrap)
+                              }
+                              className="h-5 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
+                            >
+                              {job.status === 'running' ? 'Pause' : 'Resume'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void api.controlJob(job.id, 'cancel').then(onRefreshBootstrap)}
+                              className="h-5 px-1.5 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <div className="h-1 rounded-full bg-[#E4E1D8] dark:bg-[#252A30] overflow-hidden">
+                        <div className="h-full bg-[#0F5C6E] dark:bg-[#38BDF8]" style={{ width: `${pct}%` }} />
+                      </div>
+                      {job.error && <div className="text-[10.5px] text-red-600 truncate">{job.error}</div>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {aiEnabled && (
+              <div className="rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] max-h-60 overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#1F242B] font-mono text-[11px]">
+                {aiLogs.length === 0 ? (
+                  <div className="px-3 py-4 text-center text-[#8A867C]">
+                    No AI calls recorded yet. Transcribe, translate, gloss, or auto-fill to see live calls, key rotations, and errors here.
+                  </div>
+                ) : (
+                  aiLogs.map((log) => (
+                    <div key={log.id} className="px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="text-[#8A867C] tabular-nums">
+                          {new Date(log.ts).toLocaleTimeString([], { hour12: false })}
+                        </span>
+                        <span
+                          className={`px-1 rounded text-[10px] font-semibold uppercase ${
+                            log.status === 'ok'
+                              ? 'bg-emerald-600/15 text-emerald-700 dark:text-emerald-400'
+                              : log.status === 'retry'
+                                ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                : 'bg-red-600/15 text-red-700 dark:text-red-400'
+                          }`}
+                        >
+                          {log.status}
+                        </span>
+                        <span className="font-semibold text-[#171614] dark:text-white">{log.task}</span>
+                        <span className="text-[#0F5C6E] dark:text-[#38BDF8]">
+                          {log.provider}
+                          {log.model ? `/${log.model}` : ''}
+                        </span>
+                        {log.keySlot && <span className="text-[#6C6960] dark:text-[#8E959E]">[{log.keySlot}]</span>}
+                        {log.label && <span className="text-[#57544C] dark:text-[#CBD5E1] truncate max-w-[200px]">{log.label}</span>}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0 text-[10.5px]">
+                        {log.durationMs !== undefined && (
+                          <span className="text-[#8A867C] tabular-nums">{(log.durationMs / 1000).toFixed(2)}s</span>
+                        )}
+                      </div>
+                      {log.detail && (
+                        <div className="w-full text-[10.5px] text-red-700 dark:text-red-400 break-words">
+                          {log.detail}
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </section>
+        )}
       </div>
     </div>
   );

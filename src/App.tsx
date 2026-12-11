@@ -9,9 +9,11 @@ import {
   Inbox,
   Keyboard,
   LogOut,
+  MessageSquare,
   Mic,
   Moon,
   Redo2,
+  RefreshCw,
   Search,
   Sun,
   Undo2,
@@ -24,6 +26,7 @@ import type {
   Attestation,
   BatchJobStatus,
   CoverageReport,
+  DriveSyncFileItem,
   DriveSyncPlan,
   DriveUserInfo,
   EntryAcademicMeta,
@@ -33,10 +36,12 @@ import type {
   StagingCandidate,
   StudioMeta,
   TranscriptRecording,
+  WhatsAppMessage,
   WordEntry,
 } from '../shared/types';
 import { api, resolvePlayableAudio, subscribeClientJobs } from './lib/api';
 import {
+  buildDriveSyncFileList,
   buildDriveSyncPlan,
   executeDriveSync,
   getDriveAccessToken,
@@ -52,6 +57,7 @@ import { trackFocusElement } from './lib/diacritics';
 import { DiacriticBar } from './components/DiacriticBar';
 import { GlossaryView } from './components/GlossaryView';
 import { TranscriptsView } from './components/TranscriptsView';
+import { ChatView } from './components/ChatView';
 import { AskGrandmaView } from './components/AskGrandmaView';
 import { StagingDetectorsView } from './components/StagingDetectorsView';
 import { SyncExportView } from './components/SyncExportView';
@@ -62,7 +68,7 @@ import { DriveConfirmModal } from './components/DriveConfirmModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
-type TabId = 'glossary' | 'transcripts' | 'staging' | 'grandma' | 'sync';
+type TabId = 'glossary' | 'transcripts' | 'chat' | 'staging' | 'grandma' | 'sync';
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('glossary');
@@ -84,6 +90,7 @@ export default function App() {
   const [syncPlan, setSyncPlan] = useState<DriveSyncPlan | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncProgress, setSyncProgress] = useState('');
+  const [syncFiles, setSyncFiles] = useState<DriveSyncFileItem[]>([]);
 
   // Private Per-User Browser Workspace State (IndexedDB)
   const [loading, setLoading] = useState(true);
@@ -93,6 +100,7 @@ export default function App() {
   const [transcripts, setTranscripts] = useState<TranscriptRecording[]>([]);
   const [attestations, setAttestations] = useState<Attestation[]>([]);
   const [staging, setStaging] = useState<StagingCandidate[]>([]);
+  const [whatsappMessages, setWhatsappMessages] = useState<WhatsAppMessage[]>([]);
   const [speakers, setSpeakers] = useState<SpeakerProfile[]>([]);
   const [igtList, setIgtList] = useState<IgtGloss[]>([]);
   const [entryMeta, setEntryMeta] = useState<EntryAcademicMeta[]>([]);
@@ -135,6 +143,7 @@ export default function App() {
         setTranscripts(data.transcripts);
         setAttestations(data.attestations);
         setStaging(data.staging);
+        setWhatsappMessages(data.whatsappMessages || []);
         setSpeakers(data.speakers || []);
         setIgtList(data.igt || []);
         setEntryMeta(data.entryMeta || []);
@@ -221,6 +230,14 @@ export default function App() {
   };
 
   const handleRequestDriveSync = async () => {
+    if (syncBusy) {
+      if (tab !== 'sync') {
+        setTab('sync');
+      } else {
+        notify(syncProgress ? `Syncing in background: ${syncProgress}` : 'Google Drive sync is running in the background…');
+      }
+      return;
+    }
     if (!getDriveAccessToken()) {
       const ok = await handleConnectDrive();
       if (!ok) return;
@@ -230,7 +247,8 @@ export default function App() {
       snapshot.words.length === 0 &&
       snapshot.roots.length === 0 &&
       snapshot.transcripts.length === 0 &&
-      snapshot.staging.length === 0
+      snapshot.staging.length === 0 &&
+      snapshot.whatsappMessages.length === 0
     ) {
       notify('Workspace is empty — pull from Drive or import files first.', 'error');
       return;
@@ -242,29 +260,46 @@ export default function App() {
     setSyncModalOpen(true);
   };
 
-  const handleConfirmDriveSync = async () => {
-    if (!syncSnapshot) return;
+  const handleConfirmDriveSync = () => {
+    if (!syncSnapshot || syncBusy) return;
+    const snapshot = syncSnapshot;
+    const includeWb = includeWorkbenchSync;
+
+    // Immediately close modal, populate live per-file checklist, and run sync asynchronously in background
+    setSyncModalOpen(false);
+    setSyncSnapshot(null);
+    setSyncFiles(buildDriveSyncFileList(snapshot, includeWb));
     setSyncBusy(true);
     setSyncProgress('Connecting to Drive…');
-    try {
-      const result = await executeDriveSync(syncSnapshot, includeWorkbenchSync, (step: string) =>
-        setSyncProgress(step),
-      );
-      await localStore.markDriveSynced(result);
-      await loadBootstrap(true);
-      setSyncModalOpen(false);
-      const audioUploadedCount = Object.keys(result.uploadedAudio).length;
-      notify(
-        `Synced to Google Drive${
-          audioUploadedCount ? ` (+${audioUploadedCount} audio)` : ''
-        }`,
-      );
-    } catch (err) {
-      notify(err instanceof Error ? err.message : 'Google Drive sync failed', 'error');
-    } finally {
-      setSyncBusy(false);
-      setSyncProgress('');
-    }
+    notify('Syncing to Google Drive in background…');
+
+    void (async () => {
+      try {
+        const result = await executeDriveSync(
+          snapshot,
+          includeWb,
+          (step: string) => setSyncProgress(step),
+          (key, status, error) => {
+            setSyncFiles((prev) =>
+              prev.map((f) => (f.key === key ? { ...f, status, error } : f)),
+            );
+          },
+        );
+        await localStore.markDriveSynced(result);
+        await loadBootstrap(true);
+        const audioUploadedCount = Object.keys(result.uploadedAudio).length;
+        notify(
+          `Drive sync complete${
+            audioUploadedCount ? ` (+${audioUploadedCount} audio)` : ''
+          }`,
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Google Drive sync failed', 'error');
+      } finally {
+        setSyncBusy(false);
+        setSyncProgress('');
+      }
+    })();
   };
 
   useEffect(() => {
@@ -355,6 +390,12 @@ export default function App() {
     { id: 'glossary', label: 'Glossary', icon: BookOpen },
     { id: 'transcripts', label: 'Audio', icon: Headphones },
     {
+      id: 'chat',
+      label: 'Chat',
+      icon: MessageSquare,
+      badge: whatsappMessages.length || undefined,
+    },
+    {
       id: 'staging',
       label: 'Staging',
       icon: Inbox,
@@ -369,7 +410,13 @@ export default function App() {
     },
   ];
 
-  const isEmptyWorkspace = !loading && words.length === 0 && roots.length === 0 && transcripts.length === 0;
+  const isEmptyWorkspace =
+    !loading &&
+    words.length === 0 &&
+    roots.length === 0 &&
+    transcripts.length === 0 &&
+    whatsappMessages.length === 0 &&
+    staging.length === 0;
 
   return (
     <div className="h-screen flex flex-col overflow-hidden bg-[#F6F5F0] dark:bg-[#111315] text-[#171614] dark:text-[#ECEEEB]">
@@ -523,12 +570,27 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => void handleRequestDriveSync()}
-                title={`Sync to Google Drive (${driveUser.email || 'connected'})`}
-                className="h-7 px-2 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap tabular-nums"
+                title={
+                  syncBusy
+                    ? `Background sync: ${syncProgress || 'Running…'}`
+                    : `Sync to Google Drive (${driveUser.email || 'connected'})`
+                }
+                className={`h-7 px-2 rounded text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap tabular-nums ${
+                  syncBusy ? 'bg-[#0C4A59]' : 'bg-[#0F5C6E] hover:bg-[#0C4A59]'
+                }`}
               >
-                <CloudUpload className="w-3.5 h-3.5" />
+                {syncBusy ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <CloudUpload className="w-3.5 h-3.5" />
+                )}
                 <span className="hidden lg:inline">
-                  Sync{meta?.github.dirtyCount ? ` (${meta.github.dirtyCount})` : ''}
+                  {syncBusy
+                    ? (() => {
+                        const m = /(\d+\/\d+)/.exec(syncProgress);
+                        return m ? `Syncing ${m[1]}` : 'Syncing…';
+                      })()
+                    : `Sync${meta?.github.dirtyCount ? ` (${meta.github.dirtyCount})` : ''}`}
                 </span>
               </button>
               <button
@@ -645,7 +707,14 @@ export default function App() {
             focusTarget={transcriptFocus}
             jobs={jobs}
             onTranscriptSaved={(rec) => {
-              setTranscripts((prev) => prev.map((t) => (t.id === rec.id ? rec : t)));
+              setTranscripts((prev) => {
+                const exists = prev.some((t) => t.id === rec.id);
+                return exists ? prev.map((t) => (t.id === rec.id ? rec : t)) : [rec, ...prev];
+              });
+              void loadBootstrap(true);
+            }}
+            onTranscriptDeleted={(id) => {
+              setTranscripts((prev) => prev.filter((t) => t.id !== id));
               void loadBootstrap(true);
             }}
             onIgtSaved={(saved) => {
@@ -660,6 +729,21 @@ export default function App() {
               setSelectedEntry({ type, id });
               setTab('glossary');
             }}
+            onRefreshBootstrap={() => void loadBootstrap(true)}
+            onNotify={notify}
+          />
+        ) : tab === 'chat' ? (
+          <ChatView
+            messages={whatsappMessages}
+            transcripts={transcripts}
+            stagingPendingCount={meta?.stagingPendingCount ?? 0}
+            jobs={jobs}
+            aiEnabled={aiEnabled}
+            onOpenRecording={(recordingId, segmentId) => {
+              setTranscriptFocus({ recordingId, segmentId });
+              setTab('transcripts');
+            }}
+            onOpenStaging={() => setTab('staging')}
             onRefreshBootstrap={() => void loadBootstrap(true)}
             onNotify={notify}
           />
@@ -680,6 +764,7 @@ export default function App() {
               setTranscriptFocus({ recordingId });
               setTab('transcripts');
             }}
+            onOpenChat={() => setTab('chat')}
             onRefreshBootstrap={() => void loadBootstrap(true)}
             onNotify={notify}
           />
@@ -713,6 +798,13 @@ export default function App() {
             driveConnected={driveConnected}
             driveAuthBusy={driveAuthBusy}
             drivePullBusy={drivePullBusy}
+            syncBusy={syncBusy}
+            syncProgress={syncProgress}
+            syncFiles={syncFiles}
+            onClearSyncFiles={() => setSyncFiles([])}
+            aiEnabled={aiEnabled}
+            jobs={jobs}
+            onOpenAiDrawer={() => setAiDrawerOpen(true)}
             includeWorkbenchSync={includeWorkbenchSync}
             onToggleIncludeWorkbench={setIncludeWorkbenchSync}
             onConnectDrive={() => void handleConnectDrive()}
@@ -726,7 +818,7 @@ export default function App() {
       </main>
 
       {/* Phone Bottom Navigation Bar */}
-      <nav className="no-print md:hidden h-12 border-t border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#15181C] grid grid-cols-5 shrink-0">
+      <nav className="no-print md:hidden h-12 border-t border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#15181C] grid grid-cols-6 shrink-0">
         {navTabs.map((t) => {
           const Icon = t.icon;
           const active = tab === t.id;
@@ -755,17 +847,18 @@ export default function App() {
         onToggleWorkbench={setIncludeWorkbenchSync}
         busy={syncBusy}
         progressText={syncProgress}
-        onConfirm={() => void handleConfirmDriveSync()}
-        onCancel={() => !syncBusy && setSyncModalOpen(false)}
+        onConfirm={handleConfirmDriveSync}
+        onCancel={() => setSyncModalOpen(false)}
       />
 
-      {/* Local-Only AI Providers Slide-Over Drawer */}
+      {/* Local-Only AI Providers & Logs Slide-Over Drawer */}
       {aiEnabled && aiSettings && (
         <AIProvidersDrawer
           open={aiDrawerOpen}
           onClose={() => setAiDrawerOpen(false)}
           providers={aiProviders}
           settings={aiSettings}
+          jobs={jobs}
           onUpdated={(d) => {
             setAiProviders(d.providers);
             setAiSettings(d.settings);
