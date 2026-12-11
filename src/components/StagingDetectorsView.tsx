@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Download,
   FolderOpen,
   GitMerge,
   Link2,
@@ -13,19 +14,25 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  SkipForward,
   Sparkles,
   Trash2,
   Upload,
+  Volume2,
 } from 'lucide-react';
 import type {
   BatchJobStatus,
   DetectorReport,
+  IdiomItem,
   RootEntry,
+  RootStem,
   StagingCandidate,
   TranscriptRecording,
   WordEntry,
+  WordForms,
+  WordMeaning,
 } from '../../shared/types';
-import { api } from '../lib/api';
+import { api, resolvePlayableAudio } from '../lib/api';
 import { isAudioFilename } from '../lib/localStore';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
@@ -82,7 +89,13 @@ export function StagingDetectorsView({
 
   // Staging Queue state
   const [queueFilter, setQueueFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'pending' | 'approved' | 'skipped' | 'all'>('pending');
+  const [kindFilter, setKindFilter] = useState<'all' | 'word' | 'root'>('all');
+  const [sourceTypeFilter, setSourceTypeFilter] = useState<string>('all');
+  const [facetFilter, setFacetFilter] = useState<'all' | 'needs_word' | 'with_audio' | 'not_in_glossary' | 'in_glossary'>('all');
+  const [visibleLimit, setVisibleLimit] = useState(60);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [playingAudio, setPlayingAudio] = useState<{ itemId: string; filename: string; url: string } | null>(null);
   const [showAddRow, setShowAddRow] = useState(false);
   const [newDraft, setNewDraft] = useState({
     word: '',
@@ -181,40 +194,186 @@ export function StagingDetectorsView({
     }
   };
 
-  const handlePromoteStaging = async (item: StagingCandidate) => {
+  const handlePlayStagingAudio = async (itemId: string, filename: string) => {
     try {
+      const url = await resolvePlayableAudio({ filename });
+      if (!url) {
+        onNotify(`Audio "${filename}" not found locally — import WhatsApp voice notes to play it.`, 'error');
+        return;
+      }
+      setPlayingAudio({ itemId, filename, url });
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not load audio', 'error');
+    }
+  };
+
+  const handlePromoteStaging = async (item: StagingCandidate) => {
+    if (!item.word.trim()) {
+      onNotify('Enter a word or root before promoting to the glossary.', 'error');
+      return;
+    }
+    try {
+      const draft = item.draftEntry && typeof item.draftEntry === 'object' ? item.draftEntry : undefined;
+
       if (item.entryType === 'root') {
+        const rawStems = Array.isArray(draft?.stems)
+          ? (draft.stems as unknown as Array<Record<string, unknown>>)
+          : [];
+        const stems: RootStem[] =
+          rawStems.length > 0
+            ? rawStems.map((st, sIdx) => {
+                const rawMeanings = Array.isArray(st.meanings)
+                  ? (st.meanings as Array<Record<string, unknown>>)
+                  : [];
+                const cleanedBases: Record<string, string> = {};
+                if (st.bases && typeof st.bases === 'object') {
+                  for (const [bk, bv] of Object.entries(st.bases as Record<string, unknown>)) {
+                    if (typeof bv === 'string' && bv.trim()) cleanedBases[bk] = bv.trim();
+                  }
+                }
+                const meanings =
+                  rawMeanings.length > 0
+                    ? rawMeanings.map((m, mIdx) => ({
+                        id: '',
+                        transitivity: m.transitivity ? String(m.transitivity) : 'transitive',
+                        telicity: m.telicity ? String(m.telicity) : undefined,
+                        meaning_en:
+                          sIdx === 0 && mIdx === 0 && rawMeanings.length === 1 && item.meaning_en
+                            ? item.meaning_en
+                            : m.meaning_en
+                              ? String(m.meaning_en)
+                              : sIdx === 0 && mIdx === 0
+                                ? item.meaning_en || ''
+                                : '',
+                        meaning_he:
+                          sIdx === 0 && mIdx === 0 && rawMeanings.length === 1 && item.meaning_he
+                            ? item.meaning_he
+                            : m.meaning_he
+                              ? String(m.meaning_he)
+                              : sIdx === 0 && mIdx === 0
+                                ? item.meaning_he || ''
+                                : '',
+                        usage: m.usage as string | string[] | undefined,
+                        cf: Array.isArray(m.cf) ? m.cf : undefined,
+                      }))
+                    : [
+                        {
+                          id: '',
+                          transitivity: 'transitive',
+                          meaning_en: sIdx === 0 ? item.meaning_en || '' : '',
+                          meaning_he: sIdx === 0 ? item.meaning_he || '' : '',
+                        },
+                      ];
+                return {
+                  id: '',
+                  stem: st.stem ? String(st.stem) : 'I',
+                  class: st.class ? String(st.class) : undefined,
+                  pretendant: st.pretendant ? String(st.pretendant) : undefined,
+                  transitivity: st.transitivity ? String(st.transitivity) : undefined,
+                  telicity: st.telicity ? String(st.telicity) : undefined,
+                  bases: cleanedBases,
+                  meanings,
+                  cf: Array.isArray(st.cf) ? st.cf : undefined,
+                  idioms: Array.isArray(st.idioms) ? (st.idioms as IdiomItem[]) : undefined,
+                };
+              })
+            : [
+                {
+                  id: '',
+                  stem: 'I',
+                  bases: {},
+                  meanings: [
+                    {
+                      id: '',
+                      transitivity: 'transitive',
+                      meaning_en: item.meaning_en || '',
+                      meaning_he: item.meaning_he || '',
+                    },
+                  ],
+                },
+              ];
+
         const { root } = await api.saveRoot({
           id: '',
           root: item.word,
-          stems: [
-            {
-              id: '',
-              stem: 'I',
-              bases: {},
-              meanings: [
-                {
-                  id: '',
-                  transitivity: 'transitive',
-                  meaning_en: item.meaning_en || '',
-                  meaning_he: item.meaning_he || '',
-                },
-              ],
-            },
-          ],
+          from: typeof draft?.from === 'string' && draft.from.trim() ? draft.from.trim() : undefined,
+          cf: Array.isArray(draft?.cf) ? draft.cf : undefined,
+          stems,
         });
-        await api.saveStaging({ ...item, status: 'approved' });
+        if (item.notes) {
+          await api.saveEntryMeta(root.id, {
+            dialectTags: [],
+            semanticDomains: [],
+            academicNote: item.notes,
+          });
+        }
+        await api.saveStaging({ ...item, status: 'approved', alreadyInGlossary: true });
         onRefreshBootstrap();
-        onNotify(`Promoted root ${root.root}`);
+        onNotify(`Promoted root ${root.root} (${root.id})`);
       } else {
+        const draftForms =
+          draft?.forms && typeof draft.forms === 'object' && !Array.isArray(draft.forms)
+            ? ({ ...(draft.forms as WordForms) } as WordForms)
+            : {};
+        if (item.plural?.trim()) {
+          draftForms.plural = item.plural.trim();
+        }
+        // Strip empty form strings
+        const cleanedForms: WordForms = {};
+        for (const [fk, fv] of Object.entries(draftForms)) {
+          if (typeof fv === 'string' && fv.trim()) cleanedForms[fk] = fv.trim();
+          else if (Array.isArray(fv) && fv.filter(Boolean).length > 0) cleanedForms[fk] = fv.filter(Boolean);
+        }
+
+        const rawMeanings = Array.isArray(draft?.meanings)
+          ? (draft.meanings as unknown as Array<Record<string, unknown>>)
+          : [];
+        const meanings: WordMeaning[] =
+          rawMeanings.length > 0
+            ? rawMeanings.map((m, idx) => ({
+                id: '',
+                pos: m.pos ? String(m.pos) : undefined,
+                gender: m.gender ? String(m.gender) : undefined,
+                number: m.number ? String(m.number) : undefined,
+                countability: m.countability ? String(m.countability) : undefined,
+                usage: m.usage as string | string[] | undefined,
+                meaning_en:
+                  idx === 0 && rawMeanings.length === 1 && item.meaning_en
+                    ? item.meaning_en
+                    : m.meaning_en
+                      ? String(m.meaning_en)
+                      : idx === 0
+                        ? item.meaning_en || ''
+                        : '',
+                meaning_he:
+                  idx === 0 && rawMeanings.length === 1 && item.meaning_he
+                    ? item.meaning_he
+                    : m.meaning_he
+                      ? String(m.meaning_he)
+                      : idx === 0
+                        ? item.meaning_he || ''
+                        : '',
+                cf: Array.isArray(m.cf) ? m.cf : undefined,
+              }))
+            : [{ id: '', meaning_en: item.meaning_en || '', meaning_he: item.meaning_he || '' }];
+
         const { word } = await api.saveWord({
           id: '',
           word: item.word,
-          pos: item.pos || 'noun',
-          gender: item.gender || undefined,
-          root: item.rootGuess || undefined,
-          forms: item.plural ? { plural: item.plural } : undefined,
-          meanings: [{ id: '', meaning_en: item.meaning_en || '', meaning_he: item.meaning_he || '' }],
+          pos: item.pos || (typeof draft?.pos === 'string' && draft.pos) || 'noun',
+          gender: item.gender || (typeof draft?.gender === 'string' && draft.gender.trim() ? draft.gender.trim() : undefined),
+          number: typeof draft?.number === 'string' && draft.number.trim() ? draft.number.trim() : undefined,
+          countability:
+            typeof draft?.countability === 'string' && draft.countability.trim()
+              ? draft.countability.trim()
+              : undefined,
+          pattern: typeof draft?.pattern === 'string' && draft.pattern.trim() ? draft.pattern.trim() : undefined,
+          root: item.rootGuess || (typeof draft?.root === 'string' && draft.root.trim() ? draft.root.trim() : undefined),
+          from: typeof draft?.from === 'string' && draft.from.trim() ? draft.from.trim() : undefined,
+          forms: Object.keys(cleanedForms).length > 0 ? cleanedForms : undefined,
+          meanings,
+          idioms: Array.isArray(draft?.idioms) && draft.idioms.length > 0 ? (draft.idioms as IdiomItem[]) : undefined,
+          cf: Array.isArray(draft?.cf) && draft.cf.length > 0 ? draft.cf : undefined,
         });
         if (item.notes) {
           await api.saveEntryMeta(word.id, {
@@ -223,9 +382,9 @@ export function StagingDetectorsView({
             academicNote: item.notes,
           });
         }
-        await api.saveStaging({ ...item, status: 'approved' });
+        await api.saveStaging({ ...item, status: 'approved', alreadyInGlossary: true });
         onRefreshBootstrap();
-        onNotify(`Promoted ${word.word}`);
+        onNotify(`Promoted ${word.word} (${word.id})`);
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Promote failed', 'error');
@@ -262,21 +421,44 @@ export function StagingDetectorsView({
   const handleImportStagingFile = async (files: FileList) => {
     try {
       let totalAdded = 0;
+      let totalUpdated = 0;
       let totalParsed = 0;
       for (const f of Array.from(files)) {
         const text = await f.text();
         const res = await api.importStagingFile(text, f.name);
         totalAdded += res.added;
+        totalUpdated += res.updated || 0;
         totalParsed += res.total;
       }
       onRefreshBootstrap();
-      onNotify(
-        `Imported ${totalAdded} staging item(s)${
-          totalParsed > totalAdded ? ` (${totalParsed - totalAdded} already in queue)` : ''
-        }`,
-      );
+      if (totalParsed === 0) {
+        onNotify('No staging items were recognized in that file.', 'error');
+      } else {
+        const parts: string[] = [];
+        if (totalAdded > 0) parts.push(`${totalAdded} added`);
+        if (totalUpdated > 0) parts.push(`${totalUpdated} updated`);
+        const unchanged = totalParsed - totalAdded - totalUpdated;
+        if (unchanged > 0) parts.push(`${unchanged} already in queue`);
+        onNotify(`Staging import (${totalParsed} parsed): ${parts.join(' · ')}`);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Staging import failed', 'error');
+    }
+  };
+
+  const handleExportStagingYaml = () => {
+    try {
+      const text = api.exportStagingYaml();
+      const blob = new Blob([text], { type: 'text/yaml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'staging.yaml';
+      a.click();
+      URL.revokeObjectURL(url);
+      onNotify(`Exported ${staging.length} staging items to staging.yaml`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Export failed', 'error');
     }
   };
 
@@ -367,21 +549,59 @@ export function StagingDetectorsView({
     }
   };
 
-  const pendingStaging = useMemo(() => {
+  const statusCounts = useMemo(() => {
+    let pending = 0;
+    let approved = 0;
+    let skipped = 0;
+    for (const s of staging) {
+      if (s.status === 'pending') pending++;
+      else if (s.status === 'approved') approved++;
+      else skipped++;
+    }
+    return { pending, approved, skipped, all: staging.length };
+  }, [staging]);
+
+  const availableSourceTypes = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of staging) {
+      if (s.sourceType) set.add(s.sourceType);
+    }
+    return Array.from(set).sort();
+  }, [staging]);
+
+  const filteredStaging = useMemo(() => {
     const q = queueFilter.trim().toLowerCase();
     return staging.filter((s) => {
-      if (s.status !== 'pending') return false;
+      if (statusFilter === 'pending' && s.status !== 'pending') return false;
+      if (statusFilter === 'approved' && s.status !== 'approved') return false;
+      if (statusFilter === 'skipped' && s.status !== 'skipped' && s.status !== 'dismissed') return false;
+      if (kindFilter !== 'all' && s.entryType !== kindFilter) return false;
+      if (sourceTypeFilter !== 'all' && (s.sourceType || '') !== sourceTypeFilter) return false;
+      if (facetFilter === 'needs_word' && s.word.trim().length > 0) return false;
+      if (facetFilter === 'with_audio' && !(s.audios && s.audios.length > 0)) return false;
+      if (facetFilter === 'in_glossary' && !s.alreadyInGlossary) return false;
+      if (facetFilter === 'not_in_glossary' && s.alreadyInGlossary) return false;
       if (!q) return true;
       return (
         s.word.toLowerCase().includes(q) ||
+        s.id.toLowerCase().includes(q) ||
+        (s.rawLine || '').toLowerCase().includes(q) ||
         (s.meaning_en || '').toLowerCase().includes(q) ||
         (s.meaning_he || '').includes(q) ||
-        (s.sourceMeta || '').toLowerCase().includes(q)
+        (s.sourceMeta || '').toLowerCase().includes(q) ||
+        (s.sender || '').toLowerCase().includes(q) ||
+        (s.rootGuess || '').toLowerCase().includes(q) ||
+        (s.context || []).some((c) => c.toLowerCase().includes(q))
       );
     });
-  }, [staging, queueFilter]);
+  }, [staging, queueFilter, statusFilter, kindFilter, sourceTypeFilter, facetFilter]);
 
-  const totalPending = useMemo(() => staging.filter((s) => s.status === 'pending').length, [staging]);
+  const visibleStaging = useMemo(
+    () => filteredStaging.slice(0, visibleLimit),
+    [filteredStaging, visibleLimit],
+  );
+
+  const totalPending = statusCounts.pending;
 
   const waRecordings = useMemo(() => {
     return transcripts
@@ -476,11 +696,11 @@ export function StagingDetectorsView({
               >
                 <Plus className="w-3.5 h-3.5" /> Add
               </button>
-              <label className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] inline-flex items-center gap-1 cursor-pointer">
-                <Upload className="w-3.5 h-3.5" /> Import JSON/YAML
+              <label className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer">
+                <Upload className="w-3.5 h-3.5" /> Import Staging
                 <input
                   type="file"
-                  accept=".json,.yaml,.yml"
+                  accept=".json,.yaml,.yml,.txt"
                   multiple
                   className="hidden"
                   onChange={(e) => {
@@ -489,6 +709,16 @@ export function StagingDetectorsView({
                   }}
                 />
               </label>
+              {staging.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleExportStagingYaml}
+                  className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] inline-flex items-center gap-1 cursor-pointer"
+                  title="Download staging queue as staging.yaml"
+                >
+                  <Download className="w-3.5 h-3.5" /> Export YAML
+                </button>
+              )}
               {aiEnabled && (
                 <button
                   type="button"
@@ -671,135 +901,578 @@ export function StagingDetectorsView({
             </div>
           )}
 
-          {pendingStaging.length === 0 ? (
+          {/* Status & Facet Filter Strip */}
+          {staging.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1 text-xs">
+              <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#EFECE3] dark:bg-[#1C2026] p-0.5">
+                {(
+                  [
+                    ['pending', 'Pending', statusCounts.pending],
+                    ['approved', 'Approved', statusCounts.approved],
+                    ['skipped', 'Skipped', statusCounts.skipped],
+                    ['all', 'All', statusCounts.all],
+                  ] as const
+                ).map(([key, label, cnt]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => {
+                      setStatusFilter(key);
+                      setVisibleLimit(60);
+                    }}
+                    className={`px-2 py-0.5 rounded-sm font-medium cursor-pointer ${
+                      statusFilter === key
+                        ? 'bg-white dark:bg-[#272D35] text-[#171614] dark:text-white shadow-xs'
+                        : 'text-[#6C6960] dark:text-[#8E959E]'
+                    }`}
+                  >
+                    {label} <span className="font-mono text-[11px] opacity-75">{cnt}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  value={kindFilter}
+                  onChange={(e) => {
+                    setKindFilter(e.target.value as 'all' | 'word' | 'root');
+                    setVisibleLimit(60);
+                  }}
+                  className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
+                >
+                  <option value="all">All kinds</option>
+                  <option value="word">Words</option>
+                  <option value="root">Roots</option>
+                </select>
+                {availableSourceTypes.length > 0 && (
+                  <select
+                    value={sourceTypeFilter}
+                    onChange={(e) => {
+                      setSourceTypeFilter(e.target.value);
+                      setVisibleLimit(60);
+                    }}
+                    className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
+                  >
+                    <option value="all">All sources</option>
+                    {availableSourceTypes.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <select
+                  value={facetFilter}
+                  onChange={(e) => {
+                    setFacetFilter(
+                      e.target.value as 'all' | 'needs_word' | 'with_audio' | 'not_in_glossary' | 'in_glossary',
+                    );
+                    setVisibleLimit(60);
+                  }}
+                  className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
+                >
+                  <option value="all">All items</option>
+                  <option value="not_in_glossary">New (not in glossary)</option>
+                  <option value="in_glossary">Already in glossary</option>
+                  <option value="with_audio">With audio</option>
+                  <option value="needs_word">Unanswered QA (empty word)</option>
+                </select>
+                <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E]">
+                  Showing {visibleStaging.length}/{filteredStaging.length}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {filteredStaging.length === 0 ? (
             <div className="py-10 text-center text-xs text-[#6C6960] border border-dashed border-[#D8D4C8] dark:border-[#2C323B] rounded">
-              Staging queue is empty. Import <code className="font-mono">staging.json</code> / YAML, extract a WhatsApp folder, or stage tokens from Audio.
+              {staging.length === 0 ? (
+                <>
+                  Staging queue is empty. Import <code className="font-mono">staging.yaml</code> /{' '}
+                  <code className="font-mono">.json</code> / <code className="font-mono">.txt</code>, extract a
+                  WhatsApp folder, or stage tokens from Audio.
+                </>
+              ) : (
+                <>No staging items match the current filters ({staging.length} total in queue).</>
+              )}
             </div>
           ) : (
-            <div className="border border-[#E4E1D8] dark:border-[#252A30] rounded bg-white dark:bg-[#16191D] divide-y divide-[#ECEAE2] dark:divide-[#232830]">
-              {pendingStaging.map((item) => {
-                const isExpanded = expandedId === item.id;
-                return (
-                  <div key={item.id} className="px-2.5 py-2 space-y-1.5 text-xs">
-                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
-                      <div className="sm:col-span-3 flex items-center gap-1">
-                        <input
-                          value={item.word}
-                          onChange={(e) => void api.saveStaging({ ...item, word: e.target.value }).then(onRefreshBootstrap)}
-                          className="w-full h-7 px-2 font-semibold rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
-                        />
-                      </div>
-                      <select
-                        value={item.entryType}
-                        onChange={(e) =>
-                          void api
-                            .saveStaging({ ...item, entryType: e.target.value as 'word' | 'root' })
-                            .then(onRefreshBootstrap)
-                        }
-                        className="sm:col-span-1 h-7 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
-                      >
-                        <option value="word">word</option>
-                        <option value="root">root</option>
-                      </select>
-                      <select
-                        value={item.pos || ''}
-                        onChange={(e) => void api.saveStaging({ ...item, pos: e.target.value }).then(onRefreshBootstrap)}
-                        className="sm:col-span-1 h-7 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
-                      >
-                        {POS_OPTIONS.map((p) => (
-                          <option key={p} value={p}>
-                            {p || 'pos'}
-                          </option>
-                        ))}
-                      </select>
-                      <input
-                        value={item.meaning_en || ''}
-                        onChange={(e) =>
-                          void api.saveStaging({ ...item, meaning_en: e.target.value }).then(onRefreshBootstrap)
-                        }
-                        placeholder="English"
-                        className="sm:col-span-2 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
-                      />
-                      <input
-                        dir="rtl"
-                        value={item.meaning_he || ''}
-                        onChange={(e) =>
-                          void api.saveStaging({ ...item, meaning_he: e.target.value }).then(onRefreshBootstrap)
-                        }
-                        placeholder="עברית"
-                        className="sm:col-span-2 h-7 px-2 font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
-                      />
-                      <div className="sm:col-span-3 flex flex-wrap items-center justify-end gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setExpandedId(isExpanded ? null : item.id)}
-                          className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-0.5 cursor-pointer"
-                          title="Edit plural, root, gender, notes"
-                        >
-                          {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-                          More
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handlePromoteStaging(item)}
-                          className="h-7 px-2 rounded bg-[#0F5C6E] text-white font-medium inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <Check className="w-3.5 h-3.5" /> Promote
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void api.deleteStaging(item.id).then(onRefreshBootstrap)}
-                          className="h-7 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center gap-1 cursor-pointer"
-                          title="Delete candidate"
-                        >
-                          <Trash2 className="w-3 h-3" /> Delete
-                        </button>
-                      </div>
-                    </div>
+            <div className="space-y-2">
+              <div className="border border-[#E4E1D8] dark:border-[#252A30] rounded bg-white dark:bg-[#16191D] divide-y divide-[#ECEAE2] dark:divide-[#232830]">
+                {visibleStaging.map((item) => {
+                  const isExpanded = expandedId === item.id;
+                  const draft = item.draftEntry as Record<string, unknown> | undefined;
+                  const draftForms =
+                    draft?.forms && typeof draft.forms === 'object' && !Array.isArray(draft.forms)
+                      ? Object.entries(draft.forms as Record<string, unknown>).filter(
+                          ([, v]) => (typeof v === 'string' && v.trim()) || (Array.isArray(v) && v.length > 0),
+                        )
+                      : [];
+                  const draftMeanings = Array.isArray(draft?.meanings)
+                    ? (draft.meanings as Array<Record<string, unknown>>)
+                    : [];
+                  const draftIdioms = Array.isArray(draft?.idioms)
+                    ? (draft.idioms as Array<Record<string, unknown>>)
+                    : [];
+                  const draftStems = Array.isArray(draft?.stems)
+                    ? (draft.stems as Array<Record<string, unknown>>)
+                    : [];
+                  const isMissingWord = !item.word.trim();
 
-                    {isExpanded && (
-                      <div className="pl-5 grid grid-cols-2 sm:grid-cols-12 gap-1.5 pt-1">
+                  return (
+                    <div key={item.id} className="px-2.5 py-2 space-y-1.5 text-xs">
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
+                        <div className="sm:col-span-3 flex items-center gap-1">
+                          <input
+                            value={item.word}
+                            onChange={(e) =>
+                              void api.saveStaging({ ...item, word: e.target.value }).then(onRefreshBootstrap)
+                            }
+                            placeholder={item.entryType === 'root' ? 'Type root (e.g. k-t-b)…' : 'Type word…'}
+                            className={`w-full h-7 px-2 font-semibold rounded border bg-white dark:bg-[#111315] ${
+                              isMissingWord
+                                ? 'border-amber-400 dark:border-amber-600/80 placeholder:text-amber-600/80 dark:placeholder:text-amber-400/80'
+                                : 'border-[#D8D4C8] dark:border-[#2C323B]'
+                            }`}
+                          />
+                        </div>
                         <select
-                          value={item.gender || ''}
-                          onChange={(e) => void api.saveStaging({ ...item, gender: e.target.value }).then(onRefreshBootstrap)}
-                          className="sm:col-span-2 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                          value={item.entryType}
+                          onChange={(e) =>
+                            void api
+                              .saveStaging({ ...item, entryType: e.target.value as 'word' | 'root' })
+                              .then(onRefreshBootstrap)
+                          }
+                          className="sm:col-span-1 h-7 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
                         >
-                          <option value="">gender</option>
-                          <option value="masculine">masculine</option>
-                          <option value="feminine">feminine</option>
-                          <option value="common">common</option>
+                          <option value="word">word</option>
+                          <option value="root">root</option>
+                        </select>
+                        <select
+                          value={item.pos || ''}
+                          onChange={(e) => void api.saveStaging({ ...item, pos: e.target.value }).then(onRefreshBootstrap)}
+                          className="sm:col-span-1 h-7 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+                        >
+                          {POS_OPTIONS.map((p) => (
+                            <option key={p} value={p}>
+                              {p || 'pos'}
+                            </option>
+                          ))}
                         </select>
                         <input
-                          value={item.plural || ''}
-                          onChange={(e) => void api.saveStaging({ ...item, plural: e.target.value }).then(onRefreshBootstrap)}
-                          placeholder="Plural form"
-                          className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                          value={item.meaning_en || ''}
+                          onChange={(e) =>
+                            void api.saveStaging({ ...item, meaning_en: e.target.value }).then(onRefreshBootstrap)
+                          }
+                          placeholder="English"
+                          className="sm:col-span-2 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
                         />
                         <input
-                          value={item.rootGuess || ''}
-                          onChange={(e) => void api.saveStaging({ ...item, rootGuess: e.target.value }).then(onRefreshBootstrap)}
-                          placeholder="Root (e.g. k-t-b or r0012)"
-                          className="sm:col-span-2 h-7 px-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                          dir="rtl"
+                          value={item.meaning_he || ''}
+                          onChange={(e) =>
+                            void api.saveStaging({ ...item, meaning_he: e.target.value }).then(onRefreshBootstrap)
+                          }
+                          placeholder="עברית"
+                          className="sm:col-span-2 h-7 px-2 font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
                         />
-                        <input
-                          value={item.notes || ''}
-                          onChange={(e) => void api.saveStaging({ ...item, notes: e.target.value }).then(onRefreshBootstrap)}
-                          placeholder="Notes / etymology"
-                          className="col-span-2 sm:col-span-5 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
-                        />
+                        <div className="sm:col-span-3 flex flex-wrap items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedId(isExpanded ? null : item.id)}
+                            className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-0.5 cursor-pointer"
+                            title="Inspect draft entry, audio clips, WhatsApp context & edit fields"
+                          >
+                            {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                            Details
+                          </button>
+                          {item.status !== 'approved' && (
+                            <button
+                              type="button"
+                              onClick={() => void handlePromoteStaging(item)}
+                              disabled={isMissingWord}
+                              title={isMissingWord ? 'Enter a word or root first to promote' : 'Promote to Glossary'}
+                              className="h-7 px-2 rounded bg-[#0F5C6E] disabled:opacity-40 text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Check className="w-3.5 h-3.5" /> Promote
+                            </button>
+                          )}
+                          {item.status === 'pending' ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void api.saveStaging({ ...item, status: 'skipped' }).then(onRefreshBootstrap)
+                              }
+                              className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[#6C6960] dark:text-[#9CA3AF] hover:border-amber-500 inline-flex items-center gap-0.5 cursor-pointer"
+                              title="Mark as skipped"
+                            >
+                              <SkipForward className="w-3 h-3" /> Skip
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void api.saveStaging({ ...item, status: 'pending' }).then(onRefreshBootstrap)
+                              }
+                              className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[#0F5C6E] dark:text-[#38BDF8] hover:border-[#0F5C6E] inline-flex items-center gap-0.5 cursor-pointer"
+                              title="Move back to pending"
+                            >
+                              <RotateCcw className="w-3 h-3" /> Reopen
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void api.deleteStaging(item.id).then(onRefreshBootstrap)}
+                            className="h-7 px-1.5 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 inline-flex items-center cursor-pointer"
+                            title="Delete candidate"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
                       </div>
-                    )}
 
-                    {(item.sourceMeta || item.context?.length) && (
-                      <div className="pl-5 text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate">
-                        <span className="font-mono">{item.source}</span>
-                        {item.sourceMeta ? ` · ${item.sourceMeta}` : ''}
-                        {item.context?.[0] ? ` — ${item.context[0]}` : ''}
+                      {/* Metadata & Raw Line Summary */}
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#6C6960] dark:text-[#8E959E]">
+                        {statusFilter === 'all' && (
+                          <span
+                            className={`px-1.5 py-0.2 rounded font-mono text-[10px] ${
+                              item.status === 'approved'
+                                ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300'
+                                : item.status === 'skipped' || item.status === 'dismissed'
+                                  ? 'bg-neutral-200 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300'
+                                  : 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300'
+                            }`}
+                          >
+                            {item.status}
+                          </span>
+                        )}
+                        {item.sourceType && (
+                          <span className="px-1.5 rounded bg-[#EFECE3] dark:bg-[#22272E] font-mono text-[10px]">
+                            {item.sourceType}
+                          </span>
+                        )}
+                        {item.alreadyInGlossary && (
+                          <span className="px-1.5 rounded bg-sky-100 dark:bg-sky-900/40 text-sky-800 dark:text-sky-300 font-mono text-[10px]">
+                            in glossary
+                          </span>
+                        )}
+                        {item.audios && item.audios.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handlePlayStagingAudio(item.id, item.audios![0])}
+                            className="px-1.5 rounded bg-[#0F5C6E]/12 dark:bg-[#38BDF8]/15 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer hover:underline"
+                            title={`Play ${item.audios[0]}`}
+                          >
+                            <Volume2 className="w-3 h-3" /> {item.audios.length} audio
+                          </button>
+                        )}
+                        {draftForms.length > 0 && (
+                          <span className="font-mono text-[10px] opacity-80">{draftForms.length} forms</span>
+                        )}
+                        {draftStems.length > 0 && (
+                          <span className="font-mono text-[10px] opacity-80">{draftStems.length} stems</span>
+                        )}
+                        {draftIdioms.length > 0 && (
+                          <span className="font-mono text-[10px] opacity-80">{draftIdioms.length} idioms</span>
+                        )}
+                        {(item.date || item.time) && (
+                          <span className="font-mono text-[10px] opacity-75">
+                            {[item.date, item.time].filter(Boolean).join(' ')}
+                          </span>
+                        )}
+                        {(item.rawLine || item.context?.[0]) && (
+                          <span dir="auto" className="truncate max-w-2xl text-[#3F3D37] dark:text-[#C5CAD1]">
+                            {item.rawLine || item.context?.[0]}
+                          </span>
+                        )}
                       </div>
-                    )}
-                  </div>
-                );
-              })}
+
+                      {/* Inline audio player if playing for this item */}
+                      {playingAudio && playingAudio.itemId === item.id && (
+                        <div className="flex items-center gap-2 px-2 py-1 rounded bg-[#FAF9F5] dark:bg-[#111315] border border-[#E4E1D8] dark:border-[#252A30]">
+                          <span className="font-mono text-[11px] truncate">{playingAudio.filename}</span>
+                          <audio src={playingAudio.url} controls autoPlay className="h-7 flex-1" />
+                          <button
+                            type="button"
+                            onClick={() => setPlayingAudio(null)}
+                            className="text-[11px] text-[#6C6960] hover:text-red-600 cursor-pointer"
+                          >
+                            Close
+                          </button>
+                        </div>
+                      )}
+
+                      {isExpanded && (
+                        <div className="pt-2 mt-1 border-t border-[#ECEAE2] dark:border-[#232830] space-y-2.5">
+                          {/* Editable extra fields */}
+                          <div className="grid grid-cols-2 sm:grid-cols-12 gap-1.5">
+                            <select
+                              value={item.gender || ''}
+                              onChange={(e) =>
+                                void api.saveStaging({ ...item, gender: e.target.value }).then(onRefreshBootstrap)
+                              }
+                              className="sm:col-span-2 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                            >
+                              <option value="">gender</option>
+                              <option value="masculine">masculine</option>
+                              <option value="feminine">feminine</option>
+                              <option value="common">common</option>
+                            </select>
+                            <input
+                              value={item.plural || ''}
+                              onChange={(e) =>
+                                void api.saveStaging({ ...item, plural: e.target.value }).then(onRefreshBootstrap)
+                              }
+                              placeholder="Plural form"
+                              className="sm:col-span-3 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                            />
+                            <input
+                              value={item.rootGuess || ''}
+                              onChange={(e) =>
+                                void api.saveStaging({ ...item, rootGuess: e.target.value }).then(onRefreshBootstrap)
+                              }
+                              placeholder="Root (e.g. k-t-b or r0012)"
+                              className="sm:col-span-2 h-7 px-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                            />
+                            <input
+                              value={item.notes || ''}
+                              onChange={(e) =>
+                                void api.saveStaging({ ...item, notes: e.target.value }).then(onRefreshBootstrap)
+                              }
+                              placeholder="Notes / etymology"
+                              className="col-span-2 sm:col-span-5 h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                            />
+                          </div>
+
+                          {/* Audio Chips */}
+                          {item.audios && item.audios.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E]">
+                                Voice notes:
+                              </span>
+                              {item.audios.map((af) => (
+                                <button
+                                  key={af}
+                                  type="button"
+                                  onClick={() => void handlePlayStagingAudio(item.id, af)}
+                                  className="px-2 py-0.5 rounded border border-[#0F5C6E]/35 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/12 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer hover:bg-[#0F5C6E]/15"
+                                >
+                                  <Play className="w-3 h-3" /> {af}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Structured Draft Entry Preview */}
+                          {(draftForms.length > 0 ||
+                            draftMeanings.length > 1 ||
+                            draftStems.length > 0 ||
+                            draftIdioms.length > 0 ||
+                            Boolean(draft?.pattern) ||
+                            Boolean(draft?.number) ||
+                            Boolean(draft?.countability)) && (
+                            <div className="p-2 rounded bg-[#FAF9F5] dark:bg-[#111315] border border-[#E4E1D8] dark:border-[#252A30] space-y-1.5 text-[11px]">
+                              <div className="flex flex-wrap items-center gap-2 text-[#6C6960] dark:text-[#8E959E]">
+                                <span className="font-semibold text-[#171614] dark:text-white">Draft Entry</span>
+                                <span className="font-mono text-[10px]">id: {item.id}</span>
+                                {Boolean(draft?.pattern) && (
+                                  <span className="font-mono">pattern: {String(draft?.pattern)}</span>
+                                )}
+                                {Boolean(draft?.number) && (
+                                  <span className="font-mono">number: {String(draft?.number)}</span>
+                                )}
+                                {Boolean(draft?.countability) && (
+                                  <span className="font-mono">count: {String(draft?.countability)}</span>
+                                )}
+                              </div>
+
+                              {draftForms.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {draftForms.map(([fk, fv]) => (
+                                    <span
+                                      key={fk}
+                                      className="px-1.5 py-0.5 rounded bg-white dark:bg-[#1A1E24] border border-[#E4E1D8] dark:border-[#2C323B]"
+                                    >
+                                      <span className="text-[#6C6960] dark:text-[#8E959E]">{fk}:</span>{' '}
+                                      <span className="font-medium">
+                                        {Array.isArray(fv) ? fv.join(', ') : String(fv)}
+                                      </span>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
+                              {draftMeanings.length > 1 && (
+                                <ol className="list-decimal pl-4 space-y-0.5">
+                                  {draftMeanings.map((m, idx) => (
+                                    <li key={idx}>
+                                      {m.pos ? <span className="font-mono opacity-75">[{String(m.pos)}] </span> : null}
+                                      <span>{String(m.meaning_en || '')}</span>
+                                      {m.meaning_he ? (
+                                        <span dir="rtl" className="font-hebrew text-[#6C6960] dark:text-[#9CA3AF]">
+                                          {' '}
+                                          · {String(m.meaning_he)}
+                                        </span>
+                                      ) : null}
+                                    </li>
+                                  ))}
+                                </ol>
+                              )}
+
+                              {draftStems.length > 0 && (
+                                <div className="space-y-1">
+                                  {draftStems.map((st, idx) => {
+                                    const bases =
+                                      st.bases && typeof st.bases === 'object'
+                                        ? Object.entries(st.bases as Record<string, unknown>).filter(
+                                            ([, v]) => typeof v === 'string' && v.trim(),
+                                          )
+                                        : [];
+                                    const stMeanings = Array.isArray(st.meanings)
+                                      ? (st.meanings as Array<Record<string, unknown>>)
+                                      : [];
+                                    return (
+                                      <div
+                                        key={idx}
+                                        className="p-1.5 rounded bg-white dark:bg-[#1A1E24] border border-[#E4E1D8] dark:border-[#2C323B] space-y-0.5"
+                                      >
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <span className="font-mono font-semibold text-[#0F5C6E] dark:text-[#38BDF8]">
+                                            Stem {String(st.stem || 'I')}
+                                          </span>
+                                          {st.pretendant ? (
+                                            <span className="font-mono text-[10px] text-[#6C6960]">
+                                              pretendant: {String(st.pretendant)}
+                                            </span>
+                                          ) : null}
+                                          {bases.map(([bk, bv]) => (
+                                            <span key={bk} className="font-mono text-[10px]">
+                                              {bk}: <strong className="font-sans">{String(bv)}</strong>
+                                            </span>
+                                          ))}
+                                        </div>
+                                        {stMeanings.map((m, mi) => (
+                                          <div key={mi} className="pl-2">
+                                            {m.transitivity ? (
+                                              <span className="font-mono text-[10px] opacity-70">
+                                                [{String(m.transitivity)}
+                                                {m.telicity ? `/${String(m.telicity)}` : ''}]{' '}
+                                              </span>
+                                            ) : null}
+                                            <span>{String(m.meaning_en || '')}</span>
+                                            {m.meaning_he ? (
+                                              <span dir="rtl" className="font-hebrew text-[#6C6960] dark:text-[#9CA3AF]">
+                                                {' '}
+                                                · {String(m.meaning_he)}
+                                              </span>
+                                            ) : null}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+
+                              {draftIdioms.length > 0 && (
+                                <div className="space-y-0.5">
+                                  <div className="font-medium text-[#6C6960] dark:text-[#8E959E]">Idioms:</div>
+                                  {draftIdioms.map((idObj, idx) => {
+                                    const im = Array.isArray(idObj.meanings)
+                                      ? (idObj.meanings as Array<Record<string, unknown>>)[0]
+                                      : idObj;
+                                    return (
+                                      <div key={idx} className="pl-2">
+                                        <span className="font-semibold">{String(idObj.lishan_didan || '')}</span>
+                                        {im?.meaning_en ? ` — ${String(im.meaning_en)}` : ''}
+                                        {im?.meaning_he ? (
+                                          <span dir="rtl" className="font-hebrew text-[#6C6960]">
+                                            {' '}
+                                            · {String(im.meaning_he)}
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* WhatsApp Context Thread */}
+                          {item.contextMessages && item.contextMessages.length > 0 && (
+                            <div className="p-2 rounded bg-[#FAF9F5] dark:bg-[#111315] border border-[#E4E1D8] dark:border-[#252A30] space-y-1 text-[11px]">
+                              <div className="font-semibold text-[#6C6960] dark:text-[#8E959E]">
+                                Chat Context ({item.contextMessages.length} msgs)
+                              </div>
+                              <div className="space-y-1 max-h-56 overflow-y-auto pr-1">
+                                {item.contextMessages.map((cm, idx) => (
+                                  <div
+                                    key={idx}
+                                    className={`px-2 py-1 rounded ${
+                                      cm.is_target
+                                        ? 'bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-700/60'
+                                        : 'bg-white/80 dark:bg-[#16191D]'
+                                    }`}
+                                  >
+                                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[#6C6960] dark:text-[#8E959E]">
+                                      {cm.sender && <span className="font-semibold">{cm.sender}</span>}
+                                      {(cm.date || cm.time) && (
+                                        <span className="font-mono">
+                                          {[cm.date, cm.time].filter(Boolean).join(' ')}
+                                        </span>
+                                      )}
+                                      {cm.is_target && (
+                                        <span className="px-1 rounded bg-amber-200 dark:bg-amber-800/60 text-amber-950 dark:text-amber-200 font-mono">
+                                          target
+                                        </span>
+                                      )}
+                                      {cm.audios?.map((af) => (
+                                        <button
+                                          key={af}
+                                          type="button"
+                                          onClick={() => void handlePlayStagingAudio(item.id, af)}
+                                          className="text-[#0F5C6E] dark:text-[#38BDF8] font-mono hover:underline cursor-pointer"
+                                        >
+                                          ▶ {af}
+                                        </button>
+                                      ))}
+                                    </div>
+                                    {cm.body && (
+                                      <div dir="auto" className="text-[#171614] dark:text-[#E5E7EB] whitespace-pre-wrap">
+                                        {cm.body}
+                                      </div>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {filteredStaging.length > visibleLimit && (
+                <div className="flex items-center justify-center gap-2 py-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit((n) => n + 60)}
+                    className="h-7 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D] hover:border-[#0F5C6E] cursor-pointer"
+                  >
+                    Show 60 more ({filteredStaging.length - visibleLimit} remaining)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit(filteredStaging.length)}
+                    className="h-7 px-3 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D] hover:border-[#0F5C6E] cursor-pointer"
+                  >
+                    Show all ({filteredStaging.length})
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

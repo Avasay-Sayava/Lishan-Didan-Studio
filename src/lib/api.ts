@@ -329,10 +329,11 @@ export const api = {
   deleteTranscript: (id: string) => localStore.deleteTranscript(id),
 
   // ---- Private Cross-Device Workbench (Staging, Dismissed & WhatsApp Chat) ----
-  saveStaging: (item: Partial<StagingCandidate> & { word: string }) => localStore.saveStaging(item),
+  saveStaging: (item: Partial<StagingCandidate> & { word?: string }) => localStore.saveStaging(item),
   deleteStaging: (id: string) => localStore.deleteStaging(id),
   clearStaging: () => localStore.clearStaging(),
   importStagingFile: (rawText: string, filename: string) => localStore.importStagingFile(rawText, filename),
+  exportStagingYaml: () => localStore.exportStagingYaml(),
   importDismissedFile: (rawText: string, filename: string) => localStore.importDismissedFile(rawText, filename),
   clearWhatsAppChat: () => localStore.clearWhatsAppChat(),
   resetWhatsAppAnalysis: (month?: string) => localStore.resetWhatsAppAnalysis(month),
@@ -558,7 +559,9 @@ export const api = {
     await localStore.ensureLoaded();
     const targets = localStore
       .getState()
-      .staging.filter((c) => c.status === 'pending' && (!c.meaning_en || !c.meaning_he || !c.pos));
+      .staging.filter(
+        (c) => c.status === 'pending' && Boolean(c.word?.trim()) && (!c.meaning_en || !c.meaning_he || !c.pos),
+      );
     const now = new Date().toISOString();
     const job: BatchJobStatus = {
       id: `job_stg_${Date.now()}`,
@@ -584,7 +587,7 @@ export const api = {
             emitJobs();
             return;
           }
-          job.currentLabel = item.word;
+          job.currentLabel = item.word || item.rawLine || item.id;
           emitJobs();
           try {
             const res = await jsonFetch<{
@@ -597,7 +600,7 @@ export const api = {
                 word: item.word,
                 meaning_en: item.meaning_en,
                 meaning_he: item.meaning_he,
-                source_quote: item.context?.[0] || '',
+                source_quote: item.rawLine || item.context?.[0] || '',
                 preferredProvider,
                 fewShotContext: buildFewShotContext(),
               }),

@@ -210,6 +210,15 @@ export interface TranscriptRecording {
   segments: TranscriptSegment[];
 }
 
+export interface StagingContextMessage {
+  date?: string;
+  time?: string;
+  sender?: string;
+  body: string;
+  audios?: string[];
+  is_target?: boolean;
+}
+
 export interface StagingCandidate {
   id: string;
   word: string;
@@ -223,10 +232,19 @@ export interface StagingCandidate {
   rootGuess?: string;
   notes?: string;
   source: 'whatsapp' | 'transcript' | 'manual' | 'elicitation';
+  sourceType?: string; // qa, latin_hebrew, hebrew_pair, etc.
   sourceMeta?: string;
+  date?: string;
+  time?: string;
+  sender?: string;
+  rawLine?: string;
+  alreadyInGlossary?: boolean;
+  audios?: string[];
   context?: string[];
+  contextMessages?: StagingContextMessage[];
+  draftEntry?: Partial<WordEntry> & Partial<RootEntry> & Record<string, unknown>;
   confidence?: number;
-  status: 'pending' | 'approved' | 'dismissed';
+  status: 'pending' | 'approved' | 'skipped' | 'dismissed';
   createdAt: string;
 }
 

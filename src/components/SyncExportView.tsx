@@ -40,7 +40,7 @@ import type {
 } from '../../shared/types';
 import { api } from '../lib/api';
 import { DRIVE_VAULT_FOLDER_NAME, inspectDriveVault } from '../lib/googleDrive';
-import { isAudioFilename, isWhatsAppChatText, localStore } from '../lib/localStore';
+import { isAudioFilename, isStagingContent, isWhatsAppChatText, localStore } from '../lib/localStore';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface SyncExportViewProps {
@@ -272,9 +272,20 @@ export function SyncExportView({
         ) {
           continue;
         }
-        if ((lower.includes('stag') || lower.includes('queue') || lower.includes('candidate')) && (lower.endsWith('.json') || lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
-          stagingFiles.push({ name: f.name, text: await f.text() });
-        } else if (lower.includes('dismiss') && (lower.endsWith('.json') || lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
+        if (
+          (lower.includes('stag') || lower.includes('queue') || lower.includes('candidate')) &&
+          (lower.endsWith('.json') || lower.endsWith('.yaml') || lower.endsWith('.yml') || lower.endsWith('.txt'))
+        ) {
+          const text = await f.text();
+          if (isStagingContent(text, f.name) || !lower.endsWith('.txt')) {
+            stagingFiles.push({ name: f.name, text });
+          } else if (isWhatsAppChatText(text)) {
+            whatsappTextParts.push(text);
+          }
+        } else if (
+          lower.includes('dismiss') &&
+          (lower.endsWith('.json') || lower.endsWith('.yaml') || lower.endsWith('.yml') || lower.endsWith('.txt'))
+        ) {
           dismissedFiles.push({ name: f.name, text: await f.text() });
         } else if (lower.includes('words') && (lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
           payload.wordsYaml = await f.text();
@@ -294,9 +305,14 @@ export function SyncExportView({
           payload.entryMetaJson = await f.text();
         } else if (lower.includes('archive') && lower.endsWith('.json')) {
           payload.archiveJson = await f.text();
-        } else if (lower.endsWith('.txt') && !lower.includes('tree')) {
+        } else if (
+          (lower.endsWith('.yaml') || lower.endsWith('.yml') || lower.endsWith('.json') || lower.endsWith('.txt')) &&
+          !lower.includes('tree')
+        ) {
           const text = await f.text();
-          if (isWhatsAppChatText(text) || lower.includes('whatsapp') || lower.includes('chat')) {
+          if (isStagingContent(text, f.name)) {
+            stagingFiles.push({ name: f.name, text });
+          } else if (lower.endsWith('.txt') && (isWhatsAppChatText(text) || lower.includes('whatsapp') || lower.includes('chat'))) {
             whatsappTextParts.push(text);
           }
         }

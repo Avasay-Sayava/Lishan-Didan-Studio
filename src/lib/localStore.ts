@@ -14,6 +14,7 @@ import type {
   RootEntry,
   SpeakerProfile,
   StagingCandidate,
+  StagingContextMessage,
   StudioMeta,
   SurfaceMatch,
   TargetSlot,
@@ -52,6 +53,49 @@ const WA_MEDIA_ID_RE = /((?:PTT|AUD)-\d{8}-WA\d+)/i;
 
 export function isAudioFilename(name: string): boolean {
   return AUDIO_EXT_RE.test(name || '');
+}
+
+/**
+ * Detect whether a text/YAML/JSON file contains a Naghada staging queue
+ * (supports .yaml, .yml, .json, and .txt exports of staging YAML/JSON).
+ */
+export function isStagingContent(rawText: string, filename?: string): boolean {
+  const lower = (filename || '').toLowerCase();
+  const sample = (rawText || '').slice(0, 6000);
+  const trimmed = sample.trimStart();
+  if (!trimmed) return false;
+
+  // Quick YAML staging signature: list items with kind/status/source_type/raw_line/entry
+  const hasYamlStagingShape =
+    /^-\s+id:\s/m.test(sample) &&
+    (/^\s+entry:\s*$/m.test(sample) ||
+      /^\s+kind:\s*(word|root)\b/m.test(sample) ||
+      /^\s+raw_line:/m.test(sample) ||
+      /^\s+source_type:/m.test(sample) ||
+      /^\s+already_in_glossary:/m.test(sample));
+  if (hasYamlStagingShape) return true;
+
+  // Named staging/queue/candidate file with YAML or JSON structure (including .txt)
+  const nameSuggestsStaging =
+    lower.includes('stag') || lower.includes('queue') || lower.includes('candidate');
+  if (nameSuggestsStaging) {
+    if (trimmed.startsWith('[') || trimmed.startsWith('{') || /^-\s+\w+:/m.test(sample)) {
+      return true;
+    }
+  }
+
+  // JSON array/object staging signature
+  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    if (
+      /"already_in_glossary"|"raw_line"|"source_type"|"entryType"|"staged_words"|"staging"\s*:/.test(
+        sample,
+      )
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export function inferAudioMimeType(filename: string, rawType?: string): string {
@@ -1042,28 +1086,52 @@ class LocalStudioStore {
     return { ok: true, meta: this.getMeta() };
   }
 
-  async saveStaging(item: Partial<StagingCandidate> & { word: string }): Promise<{ item: StagingCandidate; meta: StudioMeta }> {
+  async saveStaging(
+    item: Partial<StagingCandidate> & { word?: string },
+  ): Promise<{ item: StagingCandidate; meta: StudioMeta }> {
     await this.ensureLoaded();
+    const existing = item.id ? this.state.staging.find((s) => s.id === item.id) : undefined;
+    const mergedWord = item.word !== undefined ? item.word : existing?.word || '';
+    const cleanWord = normalizeOrthography(mergedWord).trim();
     const record: StagingCandidate = {
-      id: item.id || `stg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      word: normalizeOrthography(item.word || '').trim(),
-      normalizedWord: item.normalizedWord || foldForSearch(item.word || ''),
-      entryType: item.entryType || 'word',
-      pos: item.pos?.trim() || undefined,
-      gender: item.gender?.trim() || undefined,
-      plural: item.plural?.trim() || undefined,
-      meaning_en: item.meaning_en?.trim() || undefined,
-      meaning_he: item.meaning_he?.trim() || undefined,
-      rootGuess: item.rootGuess?.trim() || undefined,
-      notes: item.notes?.trim() || undefined,
-      source: item.source || 'manual',
-      sourceMeta: item.sourceMeta,
-      context: item.context,
-      confidence: item.confidence,
-      status: item.status || 'pending',
-      createdAt: item.createdAt || new Date().toISOString(),
+      ...(existing || {}),
+      ...item,
+      id: item.id || existing?.id || `stg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      word: cleanWord,
+      normalizedWord: cleanWord ? foldForSearch(cleanWord) : '',
+      entryType: item.entryType || existing?.entryType || 'word',
+      pos: item.pos !== undefined ? item.pos.trim() || undefined : existing?.pos,
+      gender: item.gender !== undefined ? item.gender.trim() || undefined : existing?.gender,
+      plural: item.plural !== undefined ? item.plural.trim() || undefined : existing?.plural,
+      meaning_en: item.meaning_en !== undefined ? item.meaning_en.trim() || undefined : existing?.meaning_en,
+      meaning_he: item.meaning_he !== undefined ? item.meaning_he.trim() || undefined : existing?.meaning_he,
+      rootGuess: item.rootGuess !== undefined ? item.rootGuess.trim() || undefined : existing?.rootGuess,
+      notes: item.notes !== undefined ? item.notes.trim() || undefined : existing?.notes,
+      source: item.source || existing?.source || 'manual',
+      sourceType: item.sourceType !== undefined ? item.sourceType : existing?.sourceType,
+      sourceMeta: item.sourceMeta !== undefined ? item.sourceMeta : existing?.sourceMeta,
+      date: item.date !== undefined ? item.date : existing?.date,
+      time: item.time !== undefined ? item.time : existing?.time,
+      sender: item.sender !== undefined ? item.sender : existing?.sender,
+      rawLine: item.rawLine !== undefined ? item.rawLine : existing?.rawLine,
+      alreadyInGlossary:
+        item.alreadyInGlossary !== undefined ? item.alreadyInGlossary : existing?.alreadyInGlossary,
+      audios: item.audios !== undefined ? item.audios : existing?.audios,
+      context: item.context !== undefined ? item.context : existing?.context,
+      contextMessages: item.contextMessages !== undefined ? item.contextMessages : existing?.contextMessages,
+      draftEntry: item.draftEntry !== undefined ? item.draftEntry : existing?.draftEntry,
+      confidence: item.confidence !== undefined ? item.confidence : existing?.confidence,
+      status: item.status || existing?.status || 'pending',
+      createdAt: item.createdAt || existing?.createdAt || new Date().toISOString(),
     };
-    this.state.staging = [record, ...this.state.staging.filter((s) => s.id !== record.id)];
+    const idx = this.state.staging.findIndex((s) => s.id === record.id);
+    if (idx >= 0) {
+      const next = [...this.state.staging];
+      next[idx] = record;
+      this.state.staging = next;
+    } else {
+      this.state.staging = [record, ...this.state.staging];
+    }
     this.state.dirtyCount++;
     await this.persist();
     return { item: record, meta: this.getMeta() };
@@ -1883,8 +1951,31 @@ class LocalStudioStore {
     };
   }
 
-  parseStagingImport(rawText: string, format: 'json' | 'yaml'): StagingCandidate[] {
-    const parsed = format === 'yaml' ? yaml.load(rawText) : JSON.parse(rawText);
+  parseStagingImport(rawText: string, format: 'json' | 'yaml' | 'auto' = 'auto'): StagingCandidate[] {
+    const trimmed = (rawText || '').trim();
+    if (!trimmed) return [];
+
+    let parsed: unknown;
+    if (format === 'json') {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        parsed = yaml.load(trimmed);
+      }
+    } else if (format === 'yaml') {
+      parsed = yaml.load(trimmed);
+    } else {
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          parsed = yaml.load(trimmed);
+        }
+      } else {
+        parsed = yaml.load(trimmed);
+      }
+    }
+
     const now = new Date().toISOString();
     const rawItems: Array<{ item: unknown; forcedType?: 'word' | 'root' }> = [];
 
@@ -1922,6 +2013,26 @@ class LocalStudioStore {
       }
     }
 
+    const safeClone = <T,>(v: T): T => {
+      try {
+        return JSON.parse(JSON.stringify(v)) as T;
+      } catch {
+        return v;
+      }
+    };
+
+    const joinUnique = (vals: Array<unknown>): string | undefined => {
+      const seen = new Set<string>();
+      const outList: string[] = [];
+      for (const v of vals) {
+        const s = typeof v === 'string' ? v.trim() : v != null ? String(v).trim() : '';
+        if (!s || seen.has(s)) continue;
+        seen.add(s);
+        outList.push(s);
+      }
+      return outList.length ? outList.join('; ') : undefined;
+    };
+
     const out: StagingCandidate[] = [];
     for (let i = 0; i < rawItems.length; i++) {
       const { item, forcedType } = rawItems[i];
@@ -1941,76 +2052,320 @@ class LocalStudioStore {
       }
       if (!item || typeof item !== 'object') continue;
       const o = item as Record<string, unknown>;
-      const rawWord = String(
-        o.word || o.headword || o.lemma || o.root || o.lishan_didan || o.ld || o.term || '',
-      ).trim();
-      if (!rawWord) continue;
-      const word = normalizeOrthography(rawWord);
-      const meaningsArr = Array.isArray(o.meanings) ? (o.meanings as Array<Record<string, unknown>>) : [];
-      const stemsArr = Array.isArray(o.stems) ? (o.stems as Array<Record<string, unknown>>) : [];
-      const stemMeanings = Array.isArray(stemsArr[0]?.meanings)
-        ? (stemsArr[0].meanings as Array<Record<string, unknown>>)
-        : [];
-      const mEn =
-        String(
-          o.meaning_en ||
-            o.en ||
-            o.gloss_en ||
-            o.english ||
-            meaningsArr[0]?.meaning_en ||
-            stemMeanings[0]?.meaning_en ||
-            '',
-        ).trim() || undefined;
-      const mHe =
-        String(
-          o.meaning_he ||
-            o.he ||
-            o.gloss_he ||
-            o.hebrew ||
-            meaningsArr[0]?.meaning_he ||
-            stemMeanings[0]?.meaning_he ||
-            '',
-        ).trim() || undefined;
-      const formsObj = o.forms && typeof o.forms === 'object' ? (o.forms as Record<string, unknown>) : undefined;
-      const rawPl = o.plural ?? formsObj?.plural;
-      const plural = Array.isArray(rawPl) ? String(rawPl[0] || '') : rawPl ? String(rawPl) : undefined;
-      const ctx = Array.isArray(o.context)
-        ? o.context.map(String)
-        : o.source_quote || o.quote || o.context
-          ? [String(o.source_quote || o.quote || o.context)]
+      const entryObj =
+        o.entry && typeof o.entry === 'object' && !Array.isArray(o.entry)
+          ? (o.entry as Record<string, unknown>)
           : undefined;
+
       const inferredType: 'word' | 'root' =
         forcedType ||
-        (o.entryType === 'root' || o.type === 'root' || (!o.word && Boolean(o.root)) ? 'root' : 'word');
+        (o.kind === 'root' ||
+        o.entryType === 'root' ||
+        o.type === 'root' ||
+        (entryObj && ('stems' in entryObj || ('root' in entryObj && !('word' in entryObj)))) ||
+        (!o.word && !entryObj?.word && Boolean(o.root))
+          ? 'root'
+          : 'word');
+
+      const rawWordCandidate =
+        inferredType === 'root'
+          ? entryObj?.root ?? o.root ?? o.word ?? o.headword ?? o.lemma ?? ''
+          : entryObj?.word ?? o.word ?? o.headword ?? o.lemma ?? o.lishan_didan ?? o.ld ?? o.term ?? '';
+      const rawWord = String(rawWordCandidate ?? '').trim();
+      const rawLine = String(o.raw_line ?? o.rawLine ?? '').trim() || undefined;
+
+      // Keep unanswered QA items that have empty entry.word / entry.root as long as they have raw_line or entry
+      if (!rawWord && !rawLine && !entryObj) continue;
+
+      const word = rawWord ? normalizeOrthography(rawWord) : '';
+      const dataObj = entryObj || o;
+
+      const meaningsArr = Array.isArray(dataObj.meanings)
+        ? (dataObj.meanings as Array<Record<string, unknown>>)
+        : [];
+      const stemsArr = Array.isArray(dataObj.stems)
+        ? (dataObj.stems as Array<Record<string, unknown>>)
+        : [];
+      const allStemMeanings: Array<Record<string, unknown>> = [];
+      for (const st of stemsArr) {
+        if (st && typeof st === 'object' && Array.isArray(st.meanings)) {
+          for (const m of st.meanings) {
+            if (m && typeof m === 'object') allStemMeanings.push(m as Record<string, unknown>);
+          }
+        }
+      }
+
+      const mEn =
+        joinUnique([
+          o.meaning_en,
+          o.en,
+          o.gloss_en,
+          o.english,
+          ...meaningsArr.map((m) => m?.meaning_en),
+          ...allStemMeanings.map((m) => m?.meaning_en),
+        ]) || undefined;
+      const mHe =
+        joinUnique([
+          o.meaning_he,
+          o.he,
+          o.gloss_he,
+          o.hebrew,
+          ...meaningsArr.map((m) => m?.meaning_he),
+          ...allStemMeanings.map((m) => m?.meaning_he),
+        ]) || undefined;
+
+      const formsObj =
+        dataObj.forms && typeof dataObj.forms === 'object' && !Array.isArray(dataObj.forms)
+          ? (dataObj.forms as Record<string, unknown>)
+          : undefined;
+      const rawPl = o.plural ?? formsObj?.plural;
+      const plural = Array.isArray(rawPl)
+        ? rawPl.map((x) => String(x || '').trim()).filter(Boolean).join(', ') || undefined
+        : rawPl
+          ? String(rawPl).trim() || undefined
+          : undefined;
+
+      // Structured WhatsApp context messages & flat context lines
+      let contextMessages: StagingContextMessage[] | undefined;
+      let ctxLines: string[] | undefined;
+      const contextAudioList: string[] = [];
+
+      if (Array.isArray(o.context)) {
+        const objs: StagingContextMessage[] = [];
+        const lines: string[] = [];
+        for (const c of o.context) {
+          if (typeof c === 'string') {
+            if (c.trim()) lines.push(c.trim());
+          } else if (c && typeof c === 'object') {
+            const cm = c as Record<string, unknown>;
+            const body = String(cm.body ?? cm.text ?? '').trim();
+            const msgAudios = Array.isArray(cm.audios)
+              ? cm.audios.map((a) => String(a || '').trim()).filter(Boolean)
+              : [];
+            for (const a of msgAudios) contextAudioList.push(a);
+            const msg: StagingContextMessage = {
+              date: cm.date != null ? String(cm.date).trim() || undefined : undefined,
+              time: cm.time != null ? String(cm.time).trim() || undefined : undefined,
+              sender: cm.sender != null ? String(cm.sender).trim() || undefined : undefined,
+              body,
+              audios: msgAudios.length ? msgAudios : undefined,
+              is_target: Boolean(cm.is_target),
+            };
+            objs.push(msg);
+            if (body) {
+              const prefix = [msg.sender, msg.date, msg.time].filter(Boolean).join(' ');
+              const formatted = prefix ? `${prefix}: ${body}` : body;
+              if (msg.is_target) lines.unshift(formatted);
+              else lines.push(formatted);
+            }
+          }
+        }
+        if (objs.length) contextMessages = objs;
+        if (lines.length) ctxLines = lines;
+      } else if (o.source_quote || o.quote || typeof o.context === 'string') {
+        const s = String(o.source_quote || o.quote || o.context).trim();
+        if (s) ctxLines = [s];
+      }
+      if (!ctxLines?.length && rawLine) {
+        ctxLines = [rawLine];
+      }
+
+      // Audios (deduplicated, cloning YAML alias arrays safely)
+      const topAudios = Array.isArray(o.audios)
+        ? o.audios.map((a) => String(a || '').trim()).filter(Boolean)
+        : [];
+      const audioSet = new Set<string>(topAudios.length ? topAudios : contextAudioList);
+      const audios = audioSet.size > 0 ? Array.from(audioSet) : undefined;
+
+      const dateStr = o.date != null ? String(o.date).trim() || undefined : undefined;
+      const timeStr = o.time != null ? String(o.time).trim() || undefined : undefined;
+      const senderStr = o.sender != null ? String(o.sender).trim() || undefined : undefined;
+      const sourceType =
+        o.source_type != null
+          ? String(o.source_type).trim() || undefined
+          : o.sourceType != null
+            ? String(o.sourceType).trim() || undefined
+            : undefined;
+
+      const rawStatus = String(o.status || '').trim().toLowerCase();
+      const status: StagingCandidate['status'] =
+        rawStatus === 'approved' || rawStatus === 'skipped' || rawStatus === 'dismissed'
+          ? (rawStatus as StagingCandidate['status'])
+          : 'pending';
+
+      const validSources = ['whatsapp', 'transcript', 'manual', 'elicitation'];
+      const inferredSource: StagingCandidate['source'] = validSources.includes(String(o.source))
+        ? (String(o.source) as StagingCandidate['source'])
+        : sourceType || contextMessages?.length || audios?.length || rawLine
+          ? 'whatsapp'
+          : 'manual';
+
+      const sourceMeta =
+        o.sourceMeta != null
+          ? String(o.sourceMeta)
+          : o.source_meta != null
+            ? String(o.source_meta)
+            : [sourceType, dateStr, timeStr, senderStr].filter(Boolean).join(' · ') || 'Imported staging';
+
+      const rawPos = dataObj.pos ? String(dataObj.pos).trim() : '';
+      const rawGender = dataObj.gender ? String(dataObj.gender).trim() : '';
+      const rawRootGuess =
+        o.rootGuess != null
+          ? String(o.rootGuess).trim()
+          : o.root_guess != null
+            ? String(o.root_guess).trim()
+            : inferredType === 'word' && typeof dataObj.root === 'string'
+              ? dataObj.root.trim()
+              : '';
+
       out.push({
-        id: String(o.id || `stg_imp_${Date.now()}_${i}`),
+        id: o.id != null && String(o.id).trim() ? String(o.id).trim() : `stg_imp_${Date.now()}_${i}`,
         word,
-        normalizedWord: foldForSearch(word),
+        normalizedWord: word ? foldForSearch(word) : '',
         entryType: inferredType,
-        pos: o.pos ? String(o.pos) : undefined,
-        gender: o.gender ? String(o.gender) : undefined,
-        plural: plural?.trim() || undefined,
+        pos: rawPos || undefined,
+        gender: rawGender || undefined,
+        plural,
         meaning_en: mEn,
         meaning_he: mHe,
-        rootGuess: o.rootGuess
-          ? String(o.rootGuess)
-          : o.root_guess
-            ? String(o.root_guess)
-            : typeof o.root === 'string' && inferredType === 'word'
-              ? o.root
-              : undefined,
+        rootGuess: rawRootGuess || undefined,
         notes: o.notes ? String(o.notes) : o.note ? String(o.note) : undefined,
-        source: (['whatsapp', 'transcript', 'manual', 'elicitation'].includes(String(o.source))
-          ? String(o.source)
-          : 'manual') as StagingCandidate['source'],
-        sourceMeta: o.sourceMeta ? String(o.sourceMeta) : o.source_meta ? String(o.source_meta) : 'Imported staging',
-        context: ctx,
+        source: inferredSource,
+        sourceType,
+        sourceMeta,
+        date: dateStr,
+        time: timeStr,
+        sender: senderStr,
+        rawLine,
+        alreadyInGlossary: Boolean(o.already_in_glossary ?? o.alreadyInGlossary),
+        audios,
+        context: ctxLines,
+        contextMessages,
+        draftEntry: entryObj ? safeClone(entryObj) : undefined,
         confidence: typeof o.confidence === 'number' ? o.confidence : undefined,
-        status: o.status === 'approved' || o.status === 'dismissed' ? o.status : 'pending',
+        status,
         createdAt: o.createdAt ? String(o.createdAt) : o.created_at ? String(o.created_at) : now,
       });
     }
     return out;
+  }
+
+  exportStagingYaml(): string {
+    const serialized = this.state.staging.map((s) => {
+      const entry =
+        s.draftEntry && typeof s.draftEntry === 'object'
+          ? JSON.parse(JSON.stringify(s.draftEntry))
+          : s.entryType === 'root'
+            ? {
+                root: s.word || '',
+                stems: [
+                  {
+                    stem: 'I',
+                    bases: {},
+                    meanings: [
+                      {
+                        transitivity: 'transitive',
+                        meaning_en: s.meaning_en || '',
+                        meaning_he: s.meaning_he || '',
+                      },
+                    ],
+                  },
+                ],
+              }
+            : {
+                word: s.word || '',
+                pos: s.pos || 'noun',
+                ...(s.gender ? { gender: s.gender } : {}),
+                ...(s.rootGuess ? { root: s.rootGuess } : {}),
+                ...(s.plural ? { forms: { plural: s.plural } } : {}),
+                meanings: [
+                  {
+                    meaning_en: s.meaning_en || '',
+                    meaning_he: s.meaning_he || '',
+                  },
+                ],
+              };
+
+      // Sync top-level edited word/root back into exported draft entry
+      if (s.entryType === 'root') {
+        entry.root = s.word || entry.root || '';
+      } else {
+        entry.word = s.word || entry.word || '';
+        if (s.pos) entry.pos = s.pos;
+        if (s.gender) entry.gender = s.gender;
+        if (s.rootGuess) entry.root = s.rootGuess;
+        if (s.plural) {
+          entry.forms = { ...(entry.forms || {}), plural: s.plural };
+        }
+      }
+
+      const outObj: Record<string, unknown> = {
+        id: s.id,
+        kind: s.entryType,
+        status: s.status === 'dismissed' ? 'skipped' : s.status,
+      };
+      if (s.sourceType) outObj.source_type = s.sourceType;
+      if (s.date) outObj.date = s.date;
+      if (s.time) outObj.time = s.time;
+      if (s.sender) outObj.sender = s.sender;
+      if (s.rawLine) outObj.raw_line = s.rawLine;
+      if (s.audios?.length) outObj.audios = s.audios;
+      if (s.contextMessages?.length) outObj.context = s.contextMessages;
+      else if (s.context?.length) outObj.context = s.context;
+      outObj.entry = entry;
+      outObj.already_in_glossary = Boolean(s.alreadyInGlossary);
+      if (s.notes) outObj.notes = s.notes;
+      return outObj;
+    });
+
+    return yaml.dump(serialized, {
+      noRefs: true,
+      lineWidth: 120,
+      sortKeys: false,
+    });
+  }
+
+  private mergeImportedStaging(parsed: StagingCandidate[]): { added: number; updated: number } {
+    const byId = new Map<string, number>();
+    const byWordKey = new Set<string>();
+    this.state.staging.forEach((s, idx) => {
+      byId.set(s.id, idx);
+      const folded = foldForSearch(s.word);
+      if (folded) byWordKey.add(`${s.entryType}:${folded}`);
+    });
+
+    const newItems: StagingCandidate[] = [];
+    let added = 0;
+    let updated = 0;
+
+    for (const c of parsed) {
+      const existingIdx = byId.get(c.id);
+      if (existingIdx !== undefined) {
+        this.state.staging[existingIdx] = {
+          ...this.state.staging[existingIdx],
+          ...c,
+        };
+        updated++;
+        continue;
+      }
+
+      // Only dedupe by normalized word when the item has a generated ID (no explicit staging ID)
+      const isGeneratedId = c.id.startsWith('stg_imp_');
+      const folded = foldForSearch(c.word);
+      const wordKey = folded ? `${c.entryType}:${folded}` : '';
+      if (isGeneratedId && wordKey && byWordKey.has(wordKey)) continue;
+
+      if (wordKey) byWordKey.add(wordKey);
+      byId.set(c.id, -1);
+      newItems.push(c);
+      added++;
+    }
+
+    if (newItems.length > 0) {
+      this.state.staging = [...newItems, ...this.state.staging];
+    }
+
+    return { added, updated };
   }
 
   parseDismissedImport(
@@ -2086,24 +2441,23 @@ class LocalStudioStore {
     return { added, total: parsed.length, meta: this.getMeta() };
   }
 
-  async importStagingFile(rawText: string, filename: string): Promise<{ added: number; total: number; meta: StudioMeta }> {
+  async importStagingFile(
+    rawText: string,
+    filename: string,
+  ): Promise<{ added: number; updated: number; total: number; meta: StudioMeta }> {
     await this.ensureLoaded();
-    const isYaml = /\.ya?ml$/i.test(filename);
-    const parsed = this.parseStagingImport(rawText, isYaml ? 'yaml' : 'json');
-    const seen = new Set(this.state.staging.map((s) => `${s.entryType}:${foldForSearch(s.word)}`));
-    let added = 0;
-    for (const c of parsed) {
-      const k = `${c.entryType}:${foldForSearch(c.word)}`;
-      if (!foldForSearch(c.word) || seen.has(k)) continue;
-      seen.add(k);
-      this.state.staging.unshift(c);
-      added++;
-    }
-    if (added > 0) {
+    const format: 'json' | 'yaml' | 'auto' = /\.ya?ml$/i.test(filename)
+      ? 'yaml'
+      : /\.json$/i.test(filename)
+        ? 'json'
+        : 'auto';
+    const parsed = this.parseStagingImport(rawText, format);
+    const { added, updated } = this.mergeImportedStaging(parsed);
+    if (added > 0 || updated > 0) {
       this.state.dirtyCount++;
       await this.persist();
     }
-    return { added, total: parsed.length, meta: this.getMeta() };
+    return { added, updated, total: parsed.length, meta: this.getMeta() };
   }
 
   relinkWhatsAppMessagesToTranscripts(): number {
@@ -2313,24 +2667,22 @@ class LocalStudioStore {
       }
     }
 
-    // Staging (supports multiple JSON/YAML files + words/roots wrappers + dicts)
+    // Staging (supports multiple JSON/YAML/TXT files + rich nested entry schema + anchors)
     const stagingSources: Array<{ name: string; text: string }> = [
       ...(payload.stagingFiles || []),
       ...(payload.stagingJson ? [{ name: 'staging.json', text: payload.stagingJson }] : []),
       ...(payload.stagedYaml ? [{ name: 'staged.yaml', text: payload.stagedYaml }] : []),
     ];
     if (stagingSources.length > 0) {
-      const seenStg = new Set(this.state.staging.map((s) => `${s.entryType}:${foldForSearch(s.word)}`));
       for (const ss of stagingSources) {
-        const isYaml = /\.ya?ml$/i.test(ss.name);
-        const parsed = this.parseStagingImport(ss.text, isYaml ? 'yaml' : 'json');
-        for (const c of parsed) {
-          const k = `${c.entryType}:${foldForSearch(c.word)}`;
-          if (!foldForSearch(c.word) || seenStg.has(k)) continue;
-          seenStg.add(k);
-          this.state.staging.unshift(c);
-          importedStaging++;
-        }
+        const format: 'json' | 'yaml' | 'auto' = /\.ya?ml$/i.test(ss.name)
+          ? 'yaml'
+          : /\.json$/i.test(ss.name)
+            ? 'json'
+            : 'auto';
+        const parsed = this.parseStagingImport(ss.text, format);
+        const { added, updated } = this.mergeImportedStaging(parsed);
+        importedStaging += added + updated;
       }
     }
 
