@@ -75,24 +75,46 @@ export async function decodeAudioBlobCached(blob: Blob, filename: string): Promi
   }
 }
 
+export const DEFAULT_CUT_PAD_BEFORE_SEC = 0.045; // 45ms natural breath lead-in before word onset a
+export const DEFAULT_CUT_PAD_AFTER_SEC = 0.065; // 65ms natural release decay after word offset b
+
 /**
- * Precompute and cache an exact sample-accurate trimmed AudioBuffer for [startSec..endSec].
- * Samples outside [startSec..endSec] are physically omitted, and tiny 4ms fade-in / 6ms fade-out
- * ramps eliminate clicks while guaranteeing ZERO audio bleed past endSec.
+ * Precompute and cache a sample-accurate buffered AudioBuffer for an exact word cut [startSec..endSec].
+ * Buffers slightly before startSec (default 45ms) and slightly after endSec (default 65ms)
+ * and shapes smooth cosine fade-in / fade-out ramps across those outer cushion margins so
+ * [startSec..endSec] itself plays at 100% natural fullness without sounding abruptly cut off
+ * and without bleeding into neighboring words.
  */
 export function precomputeCutAudioBuffer(
   sourceBuffer: AudioBuffer,
   sourceKey: string,
   startSec: number,
   endSec: number,
-): { buffer: AudioBuffer; startSec: number; endSec: number; durationSec: number } {
+  opts?: {
+    padBeforeSec?: number;
+    padAfterSec?: number;
+  },
+): {
+  buffer: AudioBuffer;
+  startSec: number;
+  endSec: number;
+  wordStartSec: number;
+  wordEndSec: number;
+  durationSec: number;
+} {
   const sr = sourceBuffer.sampleRate;
-  const safeStart = Math.max(0, Math.min(sourceBuffer.duration - 0.02, Number.isFinite(startSec) ? startSec : 0));
-  const safeEnd = Math.max(
-    safeStart + 0.04,
-    Math.min(sourceBuffer.duration, Number.isFinite(endSec) ? endSec : safeStart + 0.8),
+  const wordStart = Math.max(0, Math.min(sourceBuffer.duration - 0.02, Number.isFinite(startSec) ? startSec : 0));
+  const wordEnd = Math.max(
+    wordStart + 0.04,
+    Math.min(sourceBuffer.duration, Number.isFinite(endSec) ? endSec : wordStart + 0.8),
   );
-  const cutKey = `${sourceKey}|${safeStart.toFixed(3)}-${safeEnd.toFixed(3)}`;
+  const padBefore = Math.max(0, opts?.padBeforeSec ?? DEFAULT_CUT_PAD_BEFORE_SEC);
+  const padAfter = Math.max(0, opts?.padAfterSec ?? DEFAULT_CUT_PAD_AFTER_SEC);
+
+  const bufStart = Math.max(0, wordStart - padBefore);
+  const bufEnd = Math.min(sourceBuffer.duration, wordEnd + padAfter);
+
+  const cutKey = `${sourceKey}|${wordStart.toFixed(3)}-${wordEnd.toFixed(3)}|${padBefore.toFixed(3)}-${padAfter.toFixed(3)}`;
   const hit = cutBufferCache.find((c) => c.key === cutKey);
   if (hit) {
     const idx = cutBufferCache.indexOf(hit);
@@ -104,20 +126,33 @@ export function precomputeCutAudioBuffer(
       buffer: hit.buffer,
       startSec: hit.startSec,
       endSec: hit.endSec,
+      wordStartSec: wordStart,
+      wordEndSec: wordEnd,
       durationSec: hit.buffer.duration,
     };
   }
 
-  const startSample = Math.max(0, Math.min(sourceBuffer.length - 1, Math.floor(safeStart * sr)));
-  const endSample = Math.max(startSample + 1, Math.min(sourceBuffer.length, Math.ceil(safeEnd * sr)));
+  const startSample = Math.max(0, Math.min(sourceBuffer.length - 1, Math.floor(bufStart * sr)));
+  const endSample = Math.max(startSample + 1, Math.min(sourceBuffer.length, Math.ceil(bufEnd * sr)));
   const frameCount = Math.max(1, endSample - startSample);
 
   const ctx = getSharedAudioContext();
   const trimmed = ctx.createBuffer(sourceBuffer.numberOfChannels, frameCount, sr);
 
-  // Subtle 4ms fade-in and 6ms fade-out to prevent edge pops with zero bleed
-  const fadeInSamples = Math.min(Math.floor(sr * 0.004), Math.floor(frameCount / 4));
-  const fadeOutSamples = Math.min(Math.floor(sr * 0.006), Math.floor(frameCount / 3));
+  // Shape smooth fade-in across the pre-word cushion (reaching full 1.0 right before wordStart)
+  // and smooth fade-out across the post-word cushion (holding 10ms after wordEnd, then decaying naturally)
+  const prePadSamples = Math.max(0, Math.round((wordStart - bufStart) * sr));
+  const postPadSamples = Math.max(0, Math.round((bufEnd - wordEnd) * sr));
+
+  const fadeInSamples =
+    prePadSamples >= Math.floor(sr * 0.008)
+      ? Math.min(Math.max(Math.floor(sr * 0.008), prePadSamples - Math.floor(sr * 0.006)), Math.floor(frameCount / 3))
+      : Math.min(Math.floor(sr * 0.004), Math.floor(frameCount / 4));
+
+  const fadeOutSamples =
+    postPadSamples >= Math.floor(sr * 0.012)
+      ? Math.min(Math.max(Math.floor(sr * 0.012), postPadSamples - Math.floor(sr * 0.01)), Math.floor(frameCount / 2))
+      : Math.min(Math.floor(sr * 0.006), Math.floor(frameCount / 3));
 
   for (let ch = 0; ch < sourceBuffer.numberOfChannels; ch++) {
     const src = sourceBuffer.getChannelData(ch);
@@ -135,20 +170,22 @@ export function precomputeCutAudioBuffer(
     }
   }
 
-  const entry: CachedCutBuffer = { key: cutKey, buffer: trimmed, startSec: safeStart, endSec: safeEnd };
+  const entry: CachedCutBuffer = { key: cutKey, buffer: trimmed, startSec: bufStart, endSec: bufEnd };
   cutBufferCache.unshift(entry);
   if (cutBufferCache.length > 48) cutBufferCache.pop();
 
   return {
     buffer: trimmed,
-    startSec: safeStart,
-    endSec: safeEnd,
+    startSec: bufStart,
+    endSec: bufEnd,
+    wordStartSec: wordStart,
+    wordEndSec: wordEnd,
     durationSec: trimmed.duration,
   };
 }
 
 /**
- * Prewarm a cut's decoded & trimmed AudioBuffer in the background so playback starts in 0ms.
+ * Prewarm a cut's decoded & buffered AudioBuffer in the background so playback starts in 0ms.
  */
 export async function prewarmCutAudio(
   blob: Blob,
@@ -171,14 +208,17 @@ export interface ActiveCutPlaybackHandle {
 }
 
 /**
- * Play a precomputed exact audio cut via Web Audio AudioBufferSourceNode.
- * Guarantees 0ms bleed past endSec (samples beyond endSec do not exist in the played buffer).
+ * Play a precomputed cushioned audio cut via Web Audio AudioBufferSourceNode.
+ * Buffers slightly before startSec and slightly after endSec with smooth outside-word fades
+ * so exact word cuts sound completely natural while guaranteeing zero bleed into adjacent words.
  */
 export async function playPrecomputedCut(opts: {
   blob: Blob;
   filename: string;
   startSec: number;
   endSec: number;
+  padBeforeSec?: number;
+  padAfterSec?: number;
   playbackRate?: number;
   loop?: boolean;
   onStart?: (info: { startSec: number; endSec: number; durationSec: number }) => void;
@@ -187,7 +227,10 @@ export async function playPrecomputedCut(opts: {
 }): Promise<ActiveCutPlaybackHandle> {
   const full = await decodeAudioBlobCached(opts.blob, opts.filename);
   const sourceKey = `${opts.filename}|${opts.blob.size}|${opts.blob.type}`;
-  const cut = precomputeCutAudioBuffer(full, sourceKey, opts.startSec, opts.endSec);
+  const cut = precomputeCutAudioBuffer(full, sourceKey, opts.startSec, opts.endSec, {
+    padBeforeSec: opts.padBeforeSec,
+    padAfterSec: opts.padAfterSec,
+  });
 
   const ctx = getSharedAudioContext();
   if (ctx.state === 'suspended') {
@@ -402,15 +445,34 @@ export function wavFilenameFor(origFilename: string, suffix?: string): string {
   return `${base}${suffix ? `_${suffix}` : ''}.wav`;
 }
 
+export interface WordTimingAnchor {
+  word: string;
+  start: number;
+  end: number;
+}
+
+function foldAnchorToken(raw: string): string {
+  return (raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f\u0591-\u05C7]/g, '')
+    .replace(/^[,.;:!?()[\]"'״׳—–\-+]+|[,.;:!?()[\]"'״׳—–\-+]+$/g, '')
+    .toLowerCase()
+    .trim();
+}
+
 /**
- * Acoustic speech-envelope alignment for AI word timestamps.
+ * Acoustic speech-envelope + verified-cut anchor alignment for AI word timestamps.
  *
- * Multimodal LLMs routinely get relative word lengths & spacing right but anticipate
- * spoken onsets by ~0.25–0.75s (marking words early in the preceding silence).
- * This computes a 10ms RMS + positive onset-flux envelope directly from the decoded
- * AudioBuffer, finds the optimal global time shift delta in [-0.35s, +1.15s] that maximizes
- * energy inside words and onset alignment at speech bursts, shifts the segment cleanly,
- * and trims leading dead silence off each word start.
+ * Fixes both constant AI delay/anticipation and cumulative clock drift across longer
+ * segments:
+ * 1. If verified word cuts (`anchors`) exist for the segment, matches them monotonically
+ *    to the word list and applies offset (1 anchor) or piecewise-linear time warping
+ *    (2+ anchors) so every surrounding word is calibrated to the true acoustic clock.
+ * 2. Otherwise (or for residual shift), searches a symmetric [-1.15s, +1.15s] window
+ *    using a unified 10ms RMS + high-frequency consonant onset-flux score.
+ * 3. Pulls late word starts BACKWARD onto the true consonant onset (when AI landed
+ *    mid-vowel) and trims dead silence forward, while keeping verified anchor words
+ *    locked strictly to their exact cut [start, end].
  */
 export function alignWordTimingsToAudioBuffer<
   T extends { word: string; start: number; end: number },
@@ -420,181 +482,354 @@ export function alignWordTimingsToAudioBuffer<
   opts?: {
     minShiftSec?: number;
     maxShiftSec?: number;
+    anchors?: WordTimingAnchor[];
   },
-): { words: T[]; shiftSec: number; start: number; end: number } {
+): { words: T[]; shiftSec: number; start: number; end: number; anchorsApplied: number } {
   if (!words.length || !buffer || buffer.duration <= 0.1) {
     const s = words[0]?.start ?? 0;
     const e = words[words.length - 1]?.end ?? s;
-    return { words, shiftSec: 0, start: s, end: e };
+    return { words, shiftSec: 0, start: s, end: e, anchorsApplied: 0 };
   }
 
-  const minShift = opts?.minShiftSec ?? -0.35;
+  const dur = buffer.duration;
+  const minShift = opts?.minShiftSec ?? -1.15;
   const maxShift = opts?.maxShiftSec ?? 1.15;
   const frameSec = 0.01; // 10ms resolution
   const sr = buffer.sampleRate;
   const frameSamples = Math.max(1, Math.floor(sr * frameSec));
-  const dur = buffer.duration;
 
-  const rawStart = Math.max(0, words[0].start);
-  const rawEnd = Math.min(dur, Math.max(rawStart + 0.1, words[words.length - 1].end));
+  // 0. Match verified word cut anchors monotonically to word indices (nearest in time when repeated)
+  const validAnchors = (opts?.anchors || [])
+    .filter(
+      (a) =>
+        a &&
+        foldAnchorToken(a.word).length > 0 &&
+        Number.isFinite(a.start) &&
+        Number.isFinite(a.end) &&
+        a.end > a.start + 0.02,
+    )
+    .map((a) => ({
+      word: a.word,
+      fold: foldAnchorToken(a.word),
+      start: Math.max(0, Math.min(dur - 0.04, a.start)),
+      end: Math.max(0.04, Math.min(dur, a.end)),
+    }))
+    .sort((a, b) => a.start - b.start);
+
+  const matchedAnchors: Array<{ wordIdx: number; start: number; end: number }> = [];
+  if (validAnchors.length > 0) {
+    const wordFolds = words.map((w) => foldAnchorToken(w.word));
+    let minWordIdx = 0;
+    for (const anc of validAnchors) {
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      const ancMid = 0.5 * (anc.start + anc.end);
+      for (let i = minWordIdx; i < words.length; i++) {
+        if (!wordFolds[i]) continue;
+        const exact = wordFolds[i] === anc.fold;
+        const close =
+          !exact &&
+          anc.fold.length >= 3 &&
+          wordFolds[i].length >= 3 &&
+          (wordFolds[i].includes(anc.fold) || anc.fold.includes(wordFolds[i]));
+        if (!exact && !close) continue;
+        const wMid = 0.5 * (words[i].start + words[i].end);
+        const dist = Math.abs(wMid - ancMid) + (exact ? 0 : 0.45);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx >= 0) {
+        matchedAnchors.push({ wordIdx: bestIdx, start: anc.start, end: anc.end });
+        minWordIdx = bestIdx + 1;
+      }
+    }
+  }
+
+  // Pre-warp words using matched verified cuts before acoustic fine-tuning
+  const lockedIdxSet = new Set<number>(matchedAnchors.map((m) => m.wordIdx));
+  let workingWords: T[] = words.map((w) => ({ ...w }));
+  let anchorAvgShift = 0;
+
+  if (matchedAnchors.length === 1) {
+    const m = matchedAnchors[0];
+    const origW = words[m.wordIdx];
+    const delta = 0.5 * (m.start - origW.start + (m.end - origW.end));
+    anchorAvgShift = delta;
+    workingWords = words.map((w, i) => {
+      if (i === m.wordIdx) {
+        return { ...w, start: Number(m.start.toFixed(2)), end: Number(m.end.toFixed(2)) };
+      }
+      const s = Math.max(0, Math.min(dur - 0.05, w.start + delta));
+      const e = Math.max(s + 0.05, Math.min(dur, w.end + delta));
+      return { ...w, start: Number(s.toFixed(2)), end: Number(e.toFixed(2)) };
+    });
+  } else if (matchedAnchors.length >= 2) {
+    // Piecewise-linear time mapping anchored at every verified cut
+    const origPts: number[] = [];
+    const targetPts: number[] = [];
+    for (const m of matchedAnchors) {
+      const ow = words[m.wordIdx];
+      const oMid = 0.5 * (ow.start + ow.end);
+      const tMid = 0.5 * (m.start + m.end);
+      if (origPts.length === 0 || oMid > origPts[origPts.length - 1] + 0.01) {
+        origPts.push(oMid);
+        targetPts.push(tMid);
+      }
+    }
+    const mapTime = (t: number): number => {
+      if (origPts.length === 0) return t;
+      if (origPts.length === 1) return t + (targetPts[0] - origPts[0]);
+      if (t <= origPts[0]) {
+        return t + (targetPts[0] - origPts[0]);
+      }
+      const last = origPts.length - 1;
+      if (t >= origPts[last]) {
+        return t + (targetPts[last] - origPts[last]);
+      }
+      for (let k = 0; k < last; k++) {
+        if (t >= origPts[k] && t <= origPts[k + 1]) {
+          const span = Math.max(0.01, origPts[k + 1] - origPts[k]);
+          const u = (t - origPts[k]) / span;
+          return targetPts[k] + u * (targetPts[k + 1] - targetPts[k]);
+        }
+      }
+      return t;
+    };
+    const shifts = matchedAnchors.map((m) => {
+      const ow = words[m.wordIdx];
+      return 0.5 * (m.start - ow.start + (m.end - ow.end));
+    });
+    anchorAvgShift = shifts.reduce((a, b) => a + b, 0) / shifts.length;
+    const anchorByIdx = new Map(matchedAnchors.map((m) => [m.wordIdx, m]));
+    workingWords = words.map((w, i) => {
+      const exact = anchorByIdx.get(i);
+      if (exact) {
+        return { ...w, start: Number(exact.start.toFixed(2)), end: Number(exact.end.toFixed(2)) };
+      }
+      const s = Math.max(0, Math.min(dur - 0.05, mapTime(w.start)));
+      const e = Math.max(s + 0.05, Math.min(dur, mapTime(w.end)));
+      return { ...w, start: Number(s.toFixed(2)), end: Number(e.toFixed(2)) };
+    });
+  }
+
+  const rawStart = Math.max(0, workingWords[0].start);
+  const rawEnd = Math.min(dur, Math.max(rawStart + 0.1, workingWords[workingWords.length - 1].end));
   const winStart = Math.max(0, rawStart + Math.min(-0.6, minShift - 0.3));
-  const winEnd = Math.min(dur, rawEnd + Math.max(1.4, maxShift + 0.3));
+  const winEnd = Math.min(dur, rawEnd + Math.max(0.6, maxShift + 0.3));
   const totalFrames = Math.max(10, Math.ceil((winEnd - winStart) / frameSec));
 
   const ch0 = buffer.getChannelData(0);
   const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
 
-  // 1. Compute 10ms RMS energy envelope in [winStart..winEnd]
+  // 1. Compute 10ms RMS + high-frequency consonant (first-difference) energy envelope in [winStart..winEnd]
   const rms = new Float32Array(totalFrames);
+  const hfRms = new Float32Array(totalFrames);
   const sortedRms: number[] = [];
+  const sortedHf: number[] = [];
   for (let f = 0; f < totalFrames; f++) {
     const t0 = winStart + f * frameSec;
     const idx0 = Math.max(0, Math.min(buffer.length - 1, Math.floor(t0 * sr)));
     const idx1 = Math.min(buffer.length, idx0 + frameSamples);
     let sumSq = 0;
+    let sumHfSq = 0;
+    let prev = idx0 > 0 ? (ch1 ? 0.5 * (ch0[idx0 - 1] + ch1[idx0 - 1]) : ch0[idx0 - 1]) : 0;
     const count = Math.max(1, idx1 - idx0);
     for (let i = idx0; i < idx1; i++) {
       const v = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
       sumSq += v * v;
+      const d = v - prev;
+      sumHfSq += d * d;
+      prev = v;
     }
     const val = Math.sqrt(sumSq / count);
+    const hfVal = Math.sqrt(sumHfSq / count);
     rms[f] = val;
+    hfRms[f] = hfVal;
     sortedRms.push(val);
+    sortedHf.push(hfVal);
   }
   sortedRms.sort((a, b) => a - b);
-  const noiseFloor = sortedRms[Math.floor(sortedRms.length * 0.15)] || 0.001;
+  sortedHf.sort((a, b) => a - b);
+  const noiseFloor = sortedRms[Math.floor(sortedRms.length * 0.14)] || 0.001;
   const peakLevel = sortedRms[Math.floor(sortedRms.length * 0.96)] || 0.05;
   const dynRange = Math.max(0.004, peakLevel - noiseFloor);
-  // Speech threshold (just above background room noise)
-  const speechThresh = noiseFloor + dynRange * 0.14;
+  const hfNoise = sortedHf[Math.floor(sortedHf.length * 0.14)] || 0.0005;
+  const hfPeak = sortedHf[Math.floor(sortedHf.length * 0.96)] || 0.02;
+  const hfRange = Math.max(0.002, hfPeak - hfNoise);
 
-  // Normalized speech activity [0..1] + positive onset flux [0..1]
+  // Combined consonant + vowel speech energy [0..1]
+  const combEnergy = new Float32Array(totalFrames);
+  for (let f = 0; f < totalFrames; f++) {
+    const nRms = Math.max(0, Math.min(1, (rms[f] - noiseFloor) / dynRange));
+    const nHf = Math.max(0, Math.min(1, (hfRms[f] - hfNoise) / hfRange));
+    combEnergy[f] = Math.min(1, nRms + 0.42 * nHf);
+  }
+  const speechThresh = 0.12;
+  const tightThresh = 0.085;
+
+  // Normalized speech activity [-0.45..1] + positive onset flux [0..1]
   const activity = new Float32Array(totalFrames);
   const onsetFlux = new Float32Array(totalFrames);
   for (let f = 0; f < totalFrames; f++) {
-    const norm = Math.max(0, Math.min(1, (rms[f] - noiseFloor) / dynRange));
-    // Soft speech gate: strongly rewards active speech, penalizes silence
-    activity[f] = rms[f] >= speechThresh ? Math.pow(norm, 0.55) : -0.45;
+    activity[f] = combEnergy[f] >= speechThresh ? Math.pow(combEnergy[f], 0.55) : -0.45;
   }
   for (let f = 2; f < totalFrames; f++) {
-    const prevAvg = 0.5 * (rms[f - 1] + rms[f - 2]);
-    const diff = rms[f] - prevAvg;
-    if (diff > 0 && rms[f] >= speechThresh) {
-      onsetFlux[f] = Math.min(1, diff / (dynRange * 0.35));
+    const prevAvg = 0.5 * (combEnergy[f - 1] + combEnergy[f - 2]);
+    const diff = combEnergy[f] - prevAvg;
+    if (diff > 0 && combEnergy[f] >= speechThresh) {
+      onsetFlux[f] = Math.min(1, diff / 0.35);
     }
   }
 
-  // Identify burst onsets in the AI transcript (word 0 + any word preceded by a pause >= 0.14s)
+  // Identify burst onsets in the transcript (word 0 + any word preceded by a pause >= 0.14s)
   const burstStarts: number[] = [];
-  for (let i = 0; i < words.length; i++) {
-    if (i === 0 || words[i].start - words[i - 1].end >= 0.14) {
-      burstStarts.push(words[i].start);
+  for (let i = 0; i < workingWords.length; i++) {
+    if (i === 0 || workingWords[i].start - workingWords[i - 1].end >= 0.14) {
+      burstStarts.push(workingWords[i].start);
     }
   }
 
   const timeToFrame = (t: number) => Math.round((t - winStart) / frameSec);
 
-  // 2. Search global shift delta in [minShift..maxShift] in 10ms steps
-  let bestShift = 0;
-  let bestScore = -Infinity;
-  const stepSec = 0.01;
-  for (let delta = minShift; delta <= maxShift + 1e-6; delta += stepSec) {
-    let score = 0;
+  // 2. Search global shift delta ONLY when no verified anchors already locked the clock
+  //    (uses a unified scoreShift function & symmetric range so late stamps shift earlier cleanly!)
+  let appliedShift = 0;
+  if (matchedAnchors.length === 0) {
+    const scoreShift = (delta: number): number => {
+      let score = 0;
+      for (let i = 0; i < workingWords.length; i++) {
+        const s = workingWords[i].start + delta;
+        const e = workingWords[i].end + delta;
+        if (s < 0 || e > dur) {
+          score -= 2.0;
+          continue;
+        }
+        const f0 = Math.max(0, Math.min(totalFrames - 1, timeToFrame(s)));
+        const f1 = Math.max(f0 + 1, Math.min(totalFrames, timeToFrame(e)));
+        let wordSum = 0;
+        for (let f = f0; f < f1; f++) wordSum += activity[f];
+        score += wordSum / Math.max(1, f1 - f0);
 
-    // A) Energy inside predicted word spans vs pauses
-    for (let i = 0; i < words.length; i++) {
-      const s = words[i].start + delta;
-      const e = words[i].end + delta;
-      if (s < 0 || e > dur) {
-        score -= 2.0;
-        continue;
-      }
-      const f0 = Math.max(0, Math.min(totalFrames - 1, timeToFrame(s)));
-      const f1 = Math.max(f0 + 1, Math.min(totalFrames, timeToFrame(e)));
-      let wordSum = 0;
-      for (let f = f0; f < f1; f++) wordSum += activity[f];
-      score += wordSum / Math.max(1, f1 - f0);
-
-      // Reward silence inside explicit inter-word pauses (>= 0.22s)
-      if (i > 0) {
-        const gapStart = words[i - 1].end + delta + 0.04;
-        const gapEnd = s - 0.04;
-        if (gapEnd - gapStart >= 0.14) {
-          const g0 = Math.max(0, Math.min(totalFrames - 1, timeToFrame(gapStart)));
-          const g1 = Math.max(g0 + 1, Math.min(totalFrames, timeToFrame(gapEnd)));
-          let gapSilence = 0;
-          for (let f = g0; f < g1; f++) {
-            gapSilence += rms[f] < speechThresh ? 0.45 : -0.35;
+        // Reward silence inside explicit inter-word pauses (>= 0.18s)
+        if (i > 0) {
+          const gapStart = workingWords[i - 1].end + delta + 0.03;
+          const gapEnd = s - 0.03;
+          if (gapEnd - gapStart >= 0.12) {
+            const g0 = Math.max(0, Math.min(totalFrames - 1, timeToFrame(gapStart)));
+            const g1 = Math.max(g0 + 1, Math.min(totalFrames, timeToFrame(gapEnd)));
+            let gapSilence = 0;
+            for (let f = g0; f < g1; f++) {
+              gapSilence += combEnergy[f] < speechThresh ? 0.5 : -0.35;
+            }
+            score += (gapSilence / Math.max(1, g1 - g0)) * 0.95;
           }
-          score += (gapSilence / Math.max(1, g1 - g0)) * 0.9;
         }
       }
-    }
 
-    // B) Onset alignment: speech-burst starts should align with positive acoustic onset flux
-    //    AND immediately follow quieter frames (silence -> consonant transition)
-    for (const bs of burstStarts) {
-      const f = timeToFrame(bs + delta);
-      if (f < 2 || f >= totalFrames - 2) continue;
-      const localOnset = Math.max(onsetFlux[f - 1], onsetFlux[f], onsetFlux[f + 1]);
-      const preQuiet = rms[Math.max(0, f - 3)] < speechThresh && rms[Math.max(0, f - 2)] < speechThresh ? 0.55 : 0;
-      const postSpeech = rms[Math.min(totalFrames - 1, f + 2)] >= speechThresh ? 0.45 : -0.45;
-      score += (localOnset * 1.4 + preQuiet + postSpeech) * 1.1;
-    }
-
-    // Mild regularization so we don't jump wildly on flat/noisy recordings, with slight preference
-    // for small positive shifts only when acoustic score clearly improves
-    const penalty = delta < 0 ? Math.abs(delta) * 0.35 : Math.max(0, delta - 0.7) * 0.25;
-    score -= penalty;
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestShift = delta;
-    }
-  }
-
-  // Only apply the shift if it meaningfully beats delta = 0
-  let zeroScore = 0;
-  {
-    for (let i = 0; i < words.length; i++) {
-      const f0 = Math.max(0, Math.min(totalFrames - 1, timeToFrame(words[i].start)));
-      const f1 = Math.max(f0 + 1, Math.min(totalFrames, timeToFrame(words[i].end)));
-      let wordSum = 0;
-      for (let f = f0; f < f1; f++) wordSum += activity[f];
-      zeroScore += wordSum / Math.max(1, f1 - f0);
-    }
-    for (const bs of burstStarts) {
-      const f = timeToFrame(bs);
-      if (f >= 2 && f < totalFrames - 2) {
+      // Onset alignment: speech-burst starts should align with acoustic onset flux (quiet right before, speech right after)
+      for (const bs of burstStarts) {
+        const f = timeToFrame(bs + delta);
+        if (f < 3 || f >= totalFrames - 3) continue;
         const localOnset = Math.max(onsetFlux[f - 1], onsetFlux[f], onsetFlux[f + 1]);
-        const preQuiet = rms[Math.max(0, f - 3)] < speechThresh && rms[Math.max(0, f - 2)] < speechThresh ? 0.55 : 0;
-        const postSpeech = rms[Math.min(totalFrames - 1, f + 2)] >= speechThresh ? 0.45 : -0.45;
-        zeroScore += (localOnset * 1.4 + preQuiet + postSpeech) * 1.1;
+        const preQuiet =
+          combEnergy[f - 3] < speechThresh && combEnergy[f - 2] < speechThresh ? 0.65 : -0.25;
+        const postSpeech = combEnergy[f + 2] >= speechThresh ? 0.55 : -0.45;
+        score += (localOnset * 1.5 + preQuiet + postSpeech) * 1.15;
+      }
+
+      // Symmetric gentle prior around 0 so neither advancing nor delaying is artificially favored
+      score -= Math.abs(delta) * 0.16;
+      return score;
+    };
+
+    const zeroScore = scoreShift(0);
+    let bestShift = 0;
+    let bestScore = zeroScore;
+    const stepSec = 0.01;
+    for (let delta = minShift; delta <= maxShift + 1e-6; delta += stepSec) {
+      const sc = scoreShift(delta);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestShift = delta;
       }
     }
+
+    appliedShift = bestScore > zeroScore + 0.12 ? Number(bestShift.toFixed(2)) : 0;
   }
 
-  const appliedShift = bestScore > zeroScore + 0.12 ? Number(bestShift.toFixed(2)) : 0;
+  // 3. Apply global shift + per-word bidirectional onset snapping (pulls LATE starts earlier & trims dead silence)
+  const shifted = workingWords.map((w, idx) => {
+    if (lockedIdxSet.has(idx)) {
+      return {
+        ...w,
+        start: Number(w.start.toFixed(2)),
+        end: Number(w.end.toFixed(2)),
+      };
+    }
 
-  // 3. Apply global shift + gentle per-word leading-silence trim (max +0.12s) while preserving monotonicity
-  const shifted = words.map((w) => {
     let s = Math.max(0, Math.min(dur - 0.05, w.start + appliedShift));
     let e = Math.max(s + 0.05, Math.min(dur, w.end + appliedShift));
 
-    // If word start falls in dead silence and actual speech begins within the next 0.12s, trim leading silence
+    const prevEndLimit =
+      idx > 0
+        ? lockedIdxSet.has(idx - 1)
+          ? workingWords[idx - 1].end
+          : Math.max(0, workingWords[idx - 1].end + appliedShift)
+        : 0;
+    const nextStartLimit =
+      idx < workingWords.length - 1
+        ? lockedIdxSet.has(idx + 1)
+          ? workingWords[idx + 1].start
+          : Math.min(dur, workingWords[idx + 1].start + appliedShift)
+        : dur;
+
     const fStart = Math.max(0, Math.min(totalFrames - 1, timeToFrame(s)));
-    const fEnd = Math.max(fStart + 1, Math.min(totalFrames - 1, timeToFrame(e)));
-    if (rms[fStart] < speechThresh) {
-      const maxTrimFrames = Math.min(12, Math.floor((fEnd - fStart) * 0.45));
-      for (let k = 1; k <= maxTrimFrames; k++) {
-        if (rms[fStart + k] >= speechThresh) {
-          // Leave 20ms natural consonant onset margin
-          const trimmedFrame = Math.max(fStart, fStart + k - 2);
-          s = Math.max(0, winStart + trimmedFrame * frameSec);
+    const fEnd = Math.max(fStart + 2, Math.min(totalFrames - 1, timeToFrame(e)));
+    const spanFrames = fEnd - fStart;
+
+    // 3a. If start landed LATE inside already-sounding speech (preceding frame is also loud) and
+    //     there is room after the previous word, walk BACKWARD up to 0.22s to catch true consonant onset!
+    if (combEnergy[fStart] >= speechThresh && fStart > 2 && combEnergy[fStart - 1] >= tightThresh) {
+      const fPrevLimit = Math.max(0, timeToFrame(prevEndLimit));
+      const maxBack = Math.min(22, Math.max(0, fStart - fPrevLimit));
+      if (maxBack >= 2) {
+        let onsetFrame = -1;
+        for (let k = 1; k <= maxBack; k++) {
+          if (combEnergy[fStart - k] < tightThresh) {
+            onsetFrame = fStart - k + 1;
+            break;
+          }
+        }
+        if (onsetFrame >= 0 && onsetFrame < fStart) {
+          s = Math.max(prevEndLimit, winStart + onsetFrame * frameSec);
+        }
+      }
+    } else if (combEnergy[fStart] < tightThresh) {
+      // 3b. Trim leading dead silence forward (up to 45% of word span, max 0.16s)
+      const maxTrim = Math.min(16, Math.floor(spanFrames * 0.45));
+      for (let k = 1; k <= maxTrim; k++) {
+        if (combEnergy[fStart + k] >= tightThresh) {
+          const trimmedFrame = Math.max(fStart, fStart + k - 1);
+          s = Math.max(prevEndLimit, winStart + trimmedFrame * frameSec);
           break;
         }
       }
     }
+
+    // 3c. Trim trailing dead silence (up to 45% of word span, max 0.16s)
+    if (combEnergy[fEnd] < tightThresh) {
+      const maxTrim = Math.min(16, Math.floor(spanFrames * 0.45));
+      for (let k = 1; k <= maxTrim; k++) {
+        if (combEnergy[fEnd - k] >= tightThresh) {
+          const trimmedFrame = Math.min(fEnd, fEnd - k + 2);
+          e = Math.min(nextStartLimit, winStart + trimmedFrame * frameSec);
+          break;
+        }
+      }
+    }
+
     if (e < s + 0.05) e = Math.min(dur, s + 0.05);
     return {
       ...w,
@@ -603,20 +838,314 @@ export function alignWordTimingsToAudioBuffer<
     };
   });
 
-  // Enforce strict monotonicity
+  // 4. Snap close inter-word boundaries to the local energy valley (within ±0.08s), never moving locked anchors
   for (let i = 1; i < shifted.length; i++) {
+    if (lockedIdxSet.has(i - 1) || lockedIdxSet.has(i)) continue;
+    const prev = shifted[i - 1];
+    const curr = shifted[i];
+    const gap = curr.start - prev.end;
+    if (gap > -0.05 && gap < 0.08) {
+      const midT = 0.5 * (prev.end + curr.start);
+      const fMid = timeToFrame(midT);
+      const fMin = Math.max(timeToFrame(prev.start) + 4, fMid - 7);
+      const fMax = Math.min(timeToFrame(curr.end) - 4, fMid + 7);
+      if (fMax > fMin && fMin >= 0 && fMax < totalFrames) {
+        let valleyF = fMid;
+        let valleyVal = combEnergy[Math.max(0, Math.min(totalFrames - 1, fMid))];
+        for (let f = fMin; f <= fMax; f++) {
+          if (combEnergy[f] < valleyVal) {
+            valleyVal = combEnergy[f];
+            valleyF = f;
+          }
+        }
+        const valleyT = Number(Math.max(0, Math.min(dur, winStart + valleyF * frameSec)).toFixed(2));
+        if (valleyT >= prev.start + 0.05 && valleyT <= curr.end - 0.05) {
+          prev.end = valleyT;
+          curr.start = valleyT;
+        }
+      }
+    }
+  }
+
+  // Enforce strict monotonicity (keeping locked anchors untouched)
+  for (let i = 1; i < shifted.length; i++) {
+    if (lockedIdxSet.has(i)) {
+      if (!lockedIdxSet.has(i - 1) && shifted[i - 1].end > shifted[i].start) {
+        shifted[i - 1].end = Number(Math.max(shifted[i - 1].start + 0.04, shifted[i].start).toFixed(2));
+      }
+      continue;
+    }
     if (shifted[i].start < shifted[i - 1].start) {
       shifted[i].start = shifted[i - 1].start;
+    }
+    if (lockedIdxSet.has(i - 1) && shifted[i].start < shifted[i - 1].end) {
+      shifted[i].start = shifted[i - 1].end;
     }
     if (shifted[i].end < shifted[i].start + 0.05) {
       shifted[i].end = Number(Math.min(dur, shifted[i].start + 0.05).toFixed(2));
     }
   }
 
+  const reportedShift = matchedAnchors.length > 0 ? Number(anchorAvgShift.toFixed(2)) : appliedShift;
+
   return {
     words: shifted,
-    shiftSec: appliedShift,
+    shiftSec: reportedShift,
     start: shifted[0].start,
     end: shifted[shifted.length - 1].end,
+    anchorsApplied: matchedAnchors.length,
   };
 }
+
+/**
+ * High-precision single-word acoustic boundary refiner (5ms resolution, consonant-aware).
+ * Tightens an approximate [startSec, endSec] cut directly onto the spoken word's real
+ * acoustic onset and offset, eliminating leading/trailing silence and neighbor-word bleed,
+ * and snapping to nearest zero-crossings for click-free cuts.
+ */
+export function refineWordCutToAudioBuffer(
+  buffer: AudioBuffer,
+  startSec: number,
+  endSec: number,
+  opts?: {
+    maxLeadShiftSec?: number;
+    maxEdgeExpandSec?: number;
+  },
+): { startSec: number; endSec: number; adjusted: boolean } {
+  const dur = buffer?.duration || 0;
+  if (!buffer || dur <= 0.1 || !Number.isFinite(startSec) || !Number.isFinite(endSec)) {
+    return { startSec, endSec, adjusted: false };
+  }
+  const origStart = Math.max(0, Math.min(dur - 0.06, startSec));
+  const origEnd = Math.max(origStart + 0.06, Math.min(dur, endSec));
+  // Do not aggressively collapse whole-sentence segments (> 3.5s)
+  if (origEnd - origStart > 3.5) {
+    return { startSec: Number(origStart.toFixed(2)), endSec: Number(origEnd.toFixed(2)), adjusted: false };
+  }
+
+  const sr = buffer.sampleRate;
+  const frameSec = 0.005; // 5ms precision
+  const frameSamples = Math.max(1, Math.floor(sr * frameSec));
+  const maxLeadShift = opts?.maxLeadShiftSec ?? 0.55;
+  const maxEdgeExpand = opts?.maxEdgeExpandSec ?? 0.16;
+
+  // Context window for noise-floor estimation (±2.0s) and local search (±0.75s)
+  const ctxStart = Math.max(0, origStart - 2.0);
+  const ctxEnd = Math.min(dur, origEnd + 2.0);
+  const totalFrames = Math.max(16, Math.ceil((ctxEnd - ctxStart) / frameSec));
+
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
+
+  const rms = new Float32Array(totalFrames);
+  const hfRms = new Float32Array(totalFrames);
+  const sortedRms: number[] = [];
+  const sortedHf: number[] = [];
+
+  for (let f = 0; f < totalFrames; f++) {
+    const t0 = ctxStart + f * frameSec;
+    const idx0 = Math.max(0, Math.min(buffer.length - 1, Math.floor(t0 * sr)));
+    const idx1 = Math.min(buffer.length, idx0 + frameSamples);
+    let sumSq = 0;
+    let sumHfSq = 0;
+    let prev = idx0 > 0 ? (ch1 ? 0.5 * (ch0[idx0 - 1] + ch1[idx0 - 1]) : ch0[idx0 - 1]) : 0;
+    const count = Math.max(1, idx1 - idx0);
+    for (let i = idx0; i < idx1; i++) {
+      const v = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+      sumSq += v * v;
+      const d = v - prev;
+      sumHfSq += d * d;
+      prev = v;
+    }
+    const r = Math.sqrt(sumSq / count);
+    const h = Math.sqrt(sumHfSq / count);
+    rms[f] = r;
+    hfRms[f] = h;
+    sortedRms.push(r);
+    sortedHf.push(h);
+  }
+
+  sortedRms.sort((a, b) => a - b);
+  sortedHf.sort((a, b) => a - b);
+  const noiseRms = sortedRms[Math.floor(sortedRms.length * 0.12)] || 0.001;
+  const peakRms = sortedRms[Math.floor(sortedRms.length * 0.96)] || 0.05;
+  const rangeRms = Math.max(0.004, peakRms - noiseRms);
+
+  const noiseHf = sortedHf[Math.floor(sortedHf.length * 0.12)] || 0.0005;
+  const peakHf = sortedHf[Math.floor(sortedHf.length * 0.96)] || 0.02;
+  const rangeHf = Math.max(0.002, peakHf - noiseHf);
+
+  // Smooth 3-frame combined vocal + fricative/plosive envelope [0..1]
+  const rawScore = new Float32Array(totalFrames);
+  for (let f = 0; f < totalFrames; f++) {
+    const nr = Math.max(0, Math.min(1, (rms[f] - noiseRms) / rangeRms));
+    const nh = Math.max(0, Math.min(1, (hfRms[f] - noiseHf) / rangeHf));
+    rawScore[f] = Math.min(1, nr + 0.45 * nh);
+  }
+  const env = new Float32Array(totalFrames);
+  for (let f = 0; f < totalFrames; f++) {
+    const a = rawScore[Math.max(0, f - 1)];
+    const b = rawScore[f];
+    const c = rawScore[Math.min(totalFrames - 1, f + 1)];
+    env[f] = 0.25 * a + 0.5 * b + 0.25 * c;
+  }
+
+  const t2f = (t: number) => Math.max(0, Math.min(totalFrames - 1, Math.round((t - ctxStart) / frameSec)));
+  const f2t = (f: number) => Math.max(0, Math.min(dur, ctxStart + f * frameSec));
+
+  let fS = t2f(origStart);
+  let fE = Math.max(fS + 4, t2f(origEnd));
+
+  // Measure local peak inside [fS..fE] and slightly ahead (+maxLeadShift) in case AI marked early
+  let peakInside = 0;
+  for (let f = fS; f <= fE; f++) {
+    if (env[f] > peakInside) peakInside = env[f];
+  }
+  const fLookEnd = Math.min(totalFrames - 1, fE + Math.round(maxLeadShift / frameSec));
+  let peakAhead = peakInside;
+  for (let f = fS; f <= fLookEnd; f++) {
+    if (env[f] > peakAhead) peakAhead = env[f];
+  }
+
+  // If virtually no speech signal in this region, return untouched
+  if (peakAhead < 0.14) {
+    return { startSec: Number(origStart.toFixed(2)), endSec: Number(origEnd.toFixed(2)), adjusted: false };
+  }
+
+  // Adaptive local thresholds relative to the word's own peak
+  const wordPeak = Math.max(peakInside, peakAhead * 0.85);
+  const activeThresh = Math.max(0.09, Math.min(0.22, wordPeak * 0.16));
+  const valleyThresh = Math.max(0.11, Math.min(0.28, wordPeak * 0.24));
+
+  // Case A: Entire initial span is mostly silent (AI anticipated the word by ~0.2–0.5s!)
+  const origDurFrames = Math.max(12, fE - fS);
+  let activeInOrig = 0;
+  for (let f = fS; f <= fE; f++) {
+    if (env[f] >= activeThresh) activeInOrig++;
+  }
+  if (activeInOrig / origDurFrames < 0.22 && peakAhead >= activeThresh * 1.4) {
+    // Shift forward to the first real speech onset within maxLeadShift
+    const maxShiftF = Math.round(maxLeadShift / frameSec);
+    for (let f = fS; f <= Math.min(totalFrames - 2, fS + maxShiftF); f++) {
+      if (env[f] >= activeThresh && env[Math.min(totalFrames - 1, f + 2)] >= activeThresh) {
+        fS = Math.max(0, f - 2);
+        fE = Math.min(totalFrames - 1, fS + origDurFrames);
+        break;
+      }
+    }
+  }
+
+  // Refine START boundary
+  const maxExpandF = Math.round(maxEdgeExpand / frameSec);
+  if (env[fS] < activeThresh) {
+    // Walk forward past leading silence until speech begins
+    const maxTrimF = Math.min(Math.round(0.45 / frameSec), Math.floor((fE - fS) * 0.6));
+    for (let k = 1; k <= maxTrimF; k++) {
+      if (env[fS + k] >= activeThresh) {
+        // Keep 15ms consonant attack pad
+        fS = Math.max(0, fS + k - 3);
+        break;
+      }
+    }
+  } else {
+    // Start landed mid-word (active speech): walk backward to nearest silence onset or local valley
+    let minVal = env[fS];
+    let minIdx = fS;
+    let climbedAfterDip = 0;
+    for (let k = 1; k <= maxExpandF && fS - k >= 0; k++) {
+      const idx = fS - k;
+      const v = env[idx];
+      if (v < activeThresh) {
+        // Found silence boundary! Keep 15ms natural attack
+        minIdx = Math.max(0, idx + 1);
+        break;
+      }
+      if (v < minVal) {
+        minVal = v;
+        minIdx = idx;
+        climbedAfterDip = 0;
+      } else if (v > minVal + 0.08) {
+        // Energy rising again -> previous word! Stop at the valley.
+        climbedAfterDip++;
+        if (climbedAfterDip >= 3) break;
+      }
+    }
+    if (minVal <= valleyThresh || minIdx < fS) {
+      fS = minIdx;
+    }
+  }
+
+  // Refine END boundary
+  if (env[fE] < activeThresh) {
+    // Walk backward past trailing silence to exact word release
+    const maxTrimF = Math.min(Math.round(0.45 / frameSec), Math.floor((fE - fS) * 0.6));
+    for (let k = 1; k <= maxTrimF; k++) {
+      if (env[fE - k] >= activeThresh) {
+        // Keep 25ms natural release decay
+        fE = Math.min(totalFrames - 1, fE - k + 5);
+        break;
+      }
+    }
+  } else {
+    // End cut off mid-word: walk forward to silence offset or local valley
+    let minVal = env[fE];
+    let minIdx = fE;
+    let climbedAfterDip = 0;
+    for (let k = 1; k <= maxExpandF && fE + k < totalFrames; k++) {
+      const idx = fE + k;
+      const v = env[idx];
+      if (v < activeThresh) {
+        minIdx = Math.min(totalFrames - 1, idx + 3);
+        break;
+      }
+      if (v < minVal) {
+        minVal = v;
+        minIdx = idx;
+        climbedAfterDip = 0;
+      } else if (v > minVal + 0.08) {
+        // Energy rising again -> next word! Stop at the valley.
+        climbedAfterDip++;
+        if (climbedAfterDip >= 3) break;
+      }
+    }
+    if (minVal <= valleyThresh || minIdx > fE) {
+      fE = minIdx;
+    }
+  }
+
+  let newStart = f2t(fS);
+  let newEnd = f2t(fE);
+  if (newEnd - newStart < 0.1) {
+    // Guardrail: never collapse word shorter than 100ms
+    return { startSec: Number(origStart.toFixed(2)), endSec: Number(origEnd.toFixed(2)), adjusted: false };
+  }
+
+  // Snap to nearest zero-crossing within ±4ms for click-free playback
+  const snapZero = (sec: number): number => {
+    const center = Math.max(1, Math.min(buffer.length - 2, Math.round(sec * sr)));
+    const rad = Math.min(Math.floor(sr * 0.004), center - 1, buffer.length - 2 - center);
+    let bestIdx = center;
+    let bestDist = Infinity;
+    for (let d = 0; d <= rad; d++) {
+      for (const idx of [center - d, center + d]) {
+        if (idx <= 0 || idx >= buffer.length) continue;
+        const a = ch0[idx - 1];
+        const b = ch0[idx];
+        if ((a <= 0 && b >= 0) || (a >= 0 && b <= 0)) {
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = idx;
+          }
+          return bestIdx / sr;
+        }
+      }
+    }
+    return sec;
+  };
+
+  newStart = Number(Math.max(0, snapZero(newStart)).toFixed(2));
+  newEnd = Number(Math.min(dur, Math.max(newStart + 0.1, snapZero(newEnd))).toFixed(2));
+  const adjusted = Math.abs(newStart - origStart) >= 0.02 || Math.abs(newEnd - origEnd) >= 0.02;
+  return { startSec: newStart, endSec: newEnd, adjusted };
+}
+

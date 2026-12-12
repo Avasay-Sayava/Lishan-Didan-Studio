@@ -63,7 +63,7 @@ export const EntityRefLink: React.FC<EntityRefLinkProps> = ({
     <span
       className={`inline-flex items-center gap-1.5 rounded border transition-colors ${
         isPlayingThis
-          ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/14 dark:bg-[#38BDF8]/18 text-[#171614] dark:text-white animate-word-pulse'
+          ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/14 dark:bg-[#38BDF8]/18 text-[#171614] dark:text-white'
           : isRoot
             ? 'border-[#0F5C6E]/35 dark:border-[#38BDF8]/35 bg-[#0F5C6E]/7 dark:bg-[#38BDF8]/10 text-[#171614] dark:text-[#ECEEEB] hover:border-[#0F5C6E]'
             : 'border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#181B20] text-[#171614] dark:text-[#ECEEEB] hover:border-[#0F5C6E]'
@@ -110,8 +110,8 @@ export const EntityRefLink: React.FC<EntityRefLinkProps> = ({
           </span>
         )}
         <span
-          className={`font-semibold ${
-            isRoot ? 'font-mono text-[#0F5C6E] dark:text-[#38BDF8]' : 'text-[#171614] dark:text-white'
+          className={`font-lang font-semibold ${
+            isRoot ? 'tracking-wide text-[#0F5C6E] dark:text-[#38BDF8]' : 'text-[#171614] dark:text-white'
           }`}
         >
           {ref.label}

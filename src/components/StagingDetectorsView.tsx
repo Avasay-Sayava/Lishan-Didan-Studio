@@ -1253,7 +1253,7 @@ export function StagingDetectorsView({
                           </span>
                         )}
                         {(item.rawLine || item.context?.[0]) && (
-                          <span dir="auto" className="truncate max-w-2xl text-[#3F3D37] dark:text-[#C5CAD1]">
+                          <span dir="auto" className="font-lang truncate max-w-2xl text-[#3F3D37] dark:text-[#C5CAD1]">
                             {item.rawLine || item.context?.[0]}
                           </span>
                         )}
@@ -1304,7 +1304,7 @@ export function StagingDetectorsView({
                                 void api.saveStaging({ ...item, rootGuess: e.target.value }).then(onRefreshBootstrap)
                               }
                               placeholder="Root (e.g. k-t-b or r0012)"
-                              className="sm:col-span-2 h-7 px-2 font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
+                              className="sm:col-span-2 h-7 px-2 font-lang rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
                             />
                             <input
                               value={item.notes || ''}
@@ -1417,7 +1417,7 @@ export function StagingDetectorsView({
                                       className="px-1.5 py-0.5 rounded bg-white dark:bg-[#1A1E24] border border-[#E4E1D8] dark:border-[#2C323B]"
                                     >
                                       <span className="text-[#6C6960] dark:text-[#8E959E]">{fk}:</span>{' '}
-                                      <span className="font-medium">
+                                      <span className="font-lang font-medium">
                                         {Array.isArray(fv) ? fv.join(', ') : String(fv)}
                                       </span>
                                     </span>
@@ -1470,7 +1470,7 @@ export function StagingDetectorsView({
                                           ) : null}
                                           {bases.map(([bk, bv]) => (
                                             <span key={bk} className="font-mono text-[10px]">
-                                              {bk}: <strong className="font-sans">{String(bv)}</strong>
+                                              {bk}: <strong className="font-lang text-[11.5px]">{String(bv)}</strong>
                                             </span>
                                           ))}
                                         </div>
@@ -1506,7 +1506,7 @@ export function StagingDetectorsView({
                                       : idObj;
                                     return (
                                       <div key={idx} className="pl-2">
-                                        <span className="font-semibold">{String(idObj.lishan_didan || '')}</span>
+                                        <span className="font-lang font-semibold">{String(idObj.lishan_didan || '')}</span>
                                         {im?.meaning_en ? ` — ${String(im.meaning_en)}` : ''}
                                         {im?.meaning_he ? (
                                           <span dir="rtl" className="font-hebrew text-[#6C6960]">
@@ -1562,7 +1562,7 @@ export function StagingDetectorsView({
                                       ))}
                                     </div>
                                     {cm.body && (
-                                      <div dir="auto" className="text-[#171614] dark:text-[#E5E7EB] whitespace-pre-wrap">
+                                      <div dir="auto" className="font-lang text-[#171614] dark:text-[#E5E7EB] whitespace-pre-wrap">
                                         {cm.body}
                                       </div>
                                     )}

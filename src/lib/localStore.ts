@@ -3217,6 +3217,54 @@ class LocalStudioStore {
     return { cleared, meta: this.getMeta() };
   }
 
+  async deleteWhatsAppMonth(
+    month: string,
+    options?: { deleteMessages?: boolean; deleteRecordings?: boolean },
+  ): Promise<{ deletedMessages: number; deletedRecordings: number; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const targetMonth = month || 'undated';
+    const deleteMessages = options?.deleteMessages ?? true;
+    const deleteRecordings = options?.deleteRecordings ?? true;
+
+    const matchingMsgs = deleteMessages
+      ? this.state.whatsappMessages.filter((m) => (m.month || 'undated') === targetMonth)
+      : [];
+    const matchingRecs = deleteRecordings
+      ? this.state.transcripts.filter(
+          (t) =>
+            (t.source === 'whatsapp' || Boolean(t.month) || /^(?:wa_|ptt-|aud-)/i.test(t.id)) &&
+            (t.month || 'undated') === targetMonth,
+        )
+      : [];
+
+    if (matchingMsgs.length === 0 && matchingRecs.length === 0) {
+      return { deletedMessages: 0, deletedRecordings: 0, meta: this.getMeta() };
+    }
+
+    const label = targetMonth === 'undated' ? 'Undated' : targetMonth;
+    this.pushUndo(`Delete chat month "${label}"`);
+
+    if (matchingMsgs.length > 0) {
+      this.state.whatsappMessages = this.state.whatsappMessages.filter(
+        (m) => (m.month || 'undated') !== targetMonth,
+      );
+    }
+
+    if (matchingRecs.length > 0) {
+      const recIds = new Set(matchingRecs.map((r) => r.id));
+      this.state.transcripts = this.state.transcripts.filter((t) => !recIds.has(t.id));
+      this.state.igt = this.state.igt.filter((g) => !recIds.has(g.recordingId));
+    }
+
+    this.state.dirtyCount++;
+    await this.persist();
+    return {
+      deletedMessages: matchingMsgs.length,
+      deletedRecordings: matchingRecs.length,
+      meta: this.getMeta(),
+    };
+  }
+
   async importDataPack(payload: {
     wordsYaml?: string;
     rootsYaml?: string;

@@ -104,7 +104,7 @@ export function PrintDictionary({ words, roots, entryMeta = [] }: PrintDictionar
   }, [words, roots]);
 
   return (
-    <div className="hidden print-only p-4 text-[9.5pt] leading-snug text-black bg-white">
+    <div className="hidden print-only font-lang p-4 text-[9.5pt] leading-snug text-black bg-white">
       <header className="border-b-2 border-black pb-2 mb-4 flex items-baseline justify-between">
         <div>
           <h1 className="text-xl font-bold">Naghada Lishán Didán Dictionary</h1>
@@ -220,7 +220,7 @@ export function PrintDictionary({ words, roots, entryMeta = [] }: PrintDictionar
               const readableCf = formatReadableCf(r.cf);
               return (
                 <div key={r.id} className="print-entry mb-1.5">
-                  <span className="font-mono font-bold">{r.root}</span>
+                  <span className="font-lang font-bold tracking-wider">{r.root}</span>
                   {ipa && <span className="text-[8.5pt] text-neutral-600"> /{ipa}/</span>}
                   {r.from && <span className="italic text-[8.5pt] text-neutral-600"> ({r.from})</span>}
                   {(r.stems || []).map((st) => (

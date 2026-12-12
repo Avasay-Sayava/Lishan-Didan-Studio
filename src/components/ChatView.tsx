@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
   Check,
@@ -45,6 +45,13 @@ import {
   parseChatIsoDate,
   parseWhatsAppMessageMeta,
 } from '../lib/localStore';
+import {
+  buildBidiDisplayRuns,
+  computeWordKaraokeState,
+  isHebrewDominant,
+  type DisplayTokenGroup,
+} from '../lib/transcriptTokens';
+import { AutoResizeTextarea } from './AutoResizeTextarea';
 
 interface ChatViewProps {
   messages: WhatsAppMessage[];
@@ -94,10 +101,11 @@ export function ChatView({
   const [pasteText, setPasteText] = useState('');
   const [confirmClearChat, setConfirmClearChat] = useState(false);
 
-  // Month recording inline rename / delete
+  // Month inline rename / delete
   const [renamingRecId, setRenamingRecId] = useState<string | null>(null);
   const [renameTitle, setRenameTitle] = useState('');
-  const [confirmDeleteRecId, setConfirmDeleteRecId] = useState<string | null>(null);
+  const [confirmDeleteMonth, setConfirmDeleteMonth] = useState<string | null>(null);
+  const [confirmDeleteActiveMonth, setConfirmDeleteActiveMonth] = useState(false);
 
   // Analysis & transcription controls
   const [includeVoiceInAnalysis, setIncludeVoiceInAnalysis] = useState(true);
@@ -128,6 +136,7 @@ export function ChatView({
     playAttestation,
     stopPlayback,
     getCutsForSegment,
+    deleteAttestation,
   } = useAudioCuts();
 
   // Inline audio player state with 60fps karaoke clock & smart click-to-jump
@@ -141,14 +150,12 @@ export function ChatView({
   const [pickingAudioMsgId, setPickingAudioMsgId] = useState<string | null>(null);
   const [relinkingAudio, setRelinkingAudio] = useState(false);
   const [translatingKey, setTranslatingKey] = useState<string | null>(null);
+  const [selectedChatWordCut, setSelectedChatWordCut] = useState<{
+    segKey: string;
+    wordFold: string;
+    wordLabel: string;
+  } | null>(null);
 
-  const isHebrewDominant = (text?: string): boolean => {
-    if (!text) return false;
-    const heb = (text.match(/[\u0590-\u05FF]/g) || []).length;
-    if (heb === 0) return false;
-    const lat = (text.match(/[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]/g) || []).length;
-    return heb >= lat;
-  };
 
   const fmtChatSec = (s: number) => {
     const n = Number.isFinite(s) && s >= 0 ? s : 0;
@@ -179,7 +186,29 @@ export function ChatView({
 
   useEffect(() => {
     setVisibleLimit(150);
+    setConfirmDeleteActiveMonth(false);
   }, [selectedMonth, search, filterMode, senderFilter]);
+
+  const handleDeleteMonth = async (month: string, displayLabel?: string) => {
+    try {
+      const res = await api.deleteWhatsAppMonth(month);
+      setConfirmDeleteMonth(null);
+      setConfirmDeleteActiveMonth(false);
+      if (selectedMonth === month) {
+        setSelectedMonth('all');
+      }
+      onRefreshBootstrap();
+      const parts: string[] = [];
+      if (res.deletedMessages > 0) parts.push(`${res.deletedMessages} message${res.deletedMessages === 1 ? '' : 's'}`);
+      if (res.deletedRecordings > 0) {
+        parts.push(`${res.deletedRecordings} recording${res.deletedRecordings === 1 ? '' : 's'}`);
+      }
+      const label = displayLabel || (month === 'undated' ? 'Undated' : month);
+      onNotify(`Deleted ${label}${parts.length ? ` (${parts.join(', ')})` : ''} · ⌘Z to undo`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to delete month', 'error');
+    }
+  };
 
   // All WhatsApp monthly/legacy recordings
   const waRecordings = useMemo(
@@ -616,10 +645,17 @@ export function ChatView({
       const ref = getSegmentAudioRef(seg, rec);
       const stored = await api.getAudioBlobByRef(ref);
       if (!stored) throw new Error(`Audio missing for ${ref.filename || seg.id}`);
+      const anchors = getCutsForSegment(rec.id, seg.id, ref.filename || stored.filename)
+        .filter((c) => c.target?.surface?.trim() && c.endSec > c.startSec + 0.02)
+        .map((c) => ({
+          word: c.target.surface.trim(),
+          start: c.startSec,
+          end: c.endSec,
+        }));
       const res = await api.aiTimestampTranscript({
         file: stored.blob,
         filename: stored.filename,
-        segments: [{ id: seg.id, ld: seg.ld }],
+        segments: [{ id: seg.id, ld: seg.ld, anchors }],
         provider: waProvider,
       });
       const aligned = res.segments[0];
@@ -631,7 +667,11 @@ export function ChatView({
         ),
       });
       onRefreshBootstrap();
-      onNotify(`Stamped ${aligned.words.length} word(s) on ${stored.filename}`);
+      onNotify(
+        `Stamped ${aligned.words.length} word(s) on ${stored.filename}${
+          anchors.length > 0 ? ` using ${anchors.length} cut anchor${anchors.length === 1 ? '' : 's'}` : ''
+        }`,
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'AI timestamping failed', 'error');
     } finally {
@@ -992,10 +1032,12 @@ export function ChatView({
             const active = selectedMonth === row.month;
             const rec = row.rec;
             const isRenaming = rec && renamingRecId === rec.id;
+            const monthLabel = rec?.title || (row.month === 'undated' ? 'Undated' : row.month);
+            const isConfirmingDel = confirmDeleteMonth === row.month;
             return (
               <div
                 key={row.month}
-                className={`px-2.5 py-1.5 space-y-1 ${
+                className={`px-2.5 py-1.5 space-y-1 group ${
                   active ? 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12' : 'hover:bg-[#FAF9F5] dark:hover:bg-[#1B1F25]'
                 }`}
               >
@@ -1029,64 +1071,75 @@ export function ChatView({
                     </button>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedMonth(row.month)}
-                    className="w-full text-left flex items-center justify-between gap-1.5 cursor-pointer"
-                  >
-                    <span
-                      className={`truncate ${
-                        active ? 'font-semibold text-[#0F5C6E] dark:text-[#38BDF8]' : 'font-medium'
-                      }`}
+                  <div className="flex items-center justify-between gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMonth(row.month)}
+                      className="flex-1 min-w-0 text-left flex items-center justify-between gap-1.5 cursor-pointer"
                     >
-                      {rec?.title || (row.month === 'undated' ? 'Undated' : row.month)}
-                    </span>
-                    <span className="font-mono text-[10px] text-[#6C6960] dark:text-[#8E959E] shrink-0 tabular-nums">
-                      {row.msgCount > 0 ? `${row.msgCount}m` : ''}
-                      {row.msgCount > 0 && row.clipTotal > 0 ? ' · ' : ''}
-                      {row.clipTotal > 0 ? `${row.clipTranscribed}/${row.clipTotal}♪` : ''}
-                    </span>
-                  </button>
+                      <span
+                        className={`truncate ${
+                          active ? 'font-semibold text-[#0F5C6E] dark:text-[#38BDF8]' : 'font-medium'
+                        }`}
+                      >
+                        {monthLabel}
+                      </span>
+                      <span className="font-mono text-[10px] text-[#6C6960] dark:text-[#8E959E] shrink-0 tabular-nums">
+                        {row.msgCount > 0 ? `${row.msgCount}m` : ''}
+                        {row.msgCount > 0 && row.clipTotal > 0 ? ' · ' : ''}
+                        {row.clipTotal > 0 ? `${row.clipTranscribed}/${row.clipTotal}♪` : ''}
+                      </span>
+                    </button>
+                    {!rec && !isConfirmingDel && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteMonth(row.month)}
+                        title={`Delete month ${monthLabel}`}
+                        className="p-0.5 rounded text-red-700/75 dark:text-red-400/80 hover:text-red-700 dark:hover:text-red-300 hover:bg-red-500/10 opacity-65 group-hover:opacity-100 shrink-0 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
                 )}
 
-                {rec && !isRenaming && (
+                {!isRenaming && (rec || isConfirmingDel) && (
                   <div className="flex items-center gap-1 text-[10px]">
-                    <button
-                      type="button"
-                      onClick={() => onOpenRecording(rec.id)}
-                      className="px-1.5 py-0.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-0.5 cursor-pointer"
-                    >
-                      <AudioLines className="w-2.5 h-2.5" /> Audio
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRenamingRecId(rec.id);
-                        setRenameTitle(rec.title);
-                        setConfirmDeleteRecId(null);
-                      }}
-                      className="px-1.5 py-0.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-0.5 cursor-pointer"
-                    >
-                      <Pencil className="w-2.5 h-2.5" /> Rename
-                    </button>
-                    {confirmDeleteRecId === rec.id ? (
+                    {rec && (
                       <>
                         <button
                           type="button"
-                          onClick={async () => {
-                            await api.deleteTranscript(rec.id);
-                            setConfirmDeleteRecId(null);
-                            onRefreshBootstrap();
-                            onNotify(`Deleted "${rec.title}" (⌘Z to undo)`);
-                          }}
-                          className="px-1.5 py-0.5 rounded bg-red-600 text-white cursor-pointer"
+                          onClick={() => onOpenRecording(rec.id)}
+                          className="px-1.5 py-0.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-0.5 cursor-pointer"
                         >
-                          Del
+                          <AudioLines className="w-2.5 h-2.5" /> Audio
                         </button>
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteRecId(null)}
-                          className="px-1 py-0.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
+                          onClick={() => {
+                            setRenamingRecId(rec.id);
+                            setRenameTitle(rec.title);
+                            setConfirmDeleteMonth(null);
+                          }}
+                          className="px-1.5 py-0.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] inline-flex items-center gap-0.5 cursor-pointer"
+                        >
+                          <Pencil className="w-2.5 h-2.5" /> Rename
+                        </button>
+                      </>
+                    )}
+                    {isConfirmingDel ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteMonth(row.month, monthLabel)}
+                          className="px-1.5 py-0.5 rounded bg-red-600 text-white font-medium cursor-pointer"
+                        >
+                          Del Month
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteMonth(null)}
+                          className="px-1.5 py-0.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] cursor-pointer"
                         >
                           No
                         </button>
@@ -1094,8 +1147,9 @@ export function ChatView({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => setConfirmDeleteRecId(rec.id)}
-                        className="px-1.5 py-0.5 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 cursor-pointer"
+                        onClick={() => setConfirmDeleteMonth(row.month)}
+                        title={`Delete entire month ${monthLabel} (messages & audio)`}
+                        className="px-1.5 py-0.5 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-500/10 cursor-pointer"
                       >
                         <Trash2 className="w-2.5 h-2.5" />
                       </button>
@@ -1336,6 +1390,36 @@ export function ChatView({
               >
                 <RotateCcw className="w-3 h-3" />
               </button>
+            )}
+
+            {selectedMonth !== 'all' && (
+              confirmDeleteActiveMonth ? (
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteMonth(selectedMonth)}
+                    className="h-7 px-2 rounded bg-red-600 hover:bg-red-700 text-white text-[11px] font-medium cursor-pointer"
+                  >
+                    Confirm Delete {selectedMonth === 'undated' ? 'Undated' : selectedMonth}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteActiveMonth(false)}
+                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteActiveMonth(true)}
+                  title={`Delete all chat messages & voice notes in ${selectedMonth === 'undated' ? 'Undated' : selectedMonth}`}
+                  className="h-7 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-500/10 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" /> Delete Month
+                </button>
+              )
             )}
           </div>
         </div>
@@ -1598,7 +1682,7 @@ export function ChatView({
                           {msgMeta.displayText && (
                             <div
                               dir="auto"
-                              className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[#171614] dark:text-[#ECEEEB]"
+                              className="font-lang-scaled whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-[#171614] dark:text-[#ECEEEB]"
                             >
                               {msgMeta.displayText}
                             </div>
@@ -1957,38 +2041,33 @@ export function ChatView({
                             </div>
                           )}
 
-                          {/* Inline Transcript Editor OR Animated Karaoke Transcript */}
+                          {/* Inline Transcript Editor (transcription only, full wrapped height) OR Animated Karaoke Transcript */}
                           {linked && editingSegKey === playKey ? (
                             <div className="pt-1.5 border-t border-[#E4E1D8] dark:border-[#252A30] space-y-1.5">
-                              <textarea
-                                rows={2}
+                              <AutoResizeTextarea
+                                dir={isHebrewDominant(editSegDraft.ld) ? 'rtl' : 'ltr'}
                                 value={editSegDraft.ld}
                                 onChange={(e) => setEditSegDraft((p) => ({ ...p, ld: e.target.value }))}
+                                onKeyDown={(e) => {
+                                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleSaveSegTranscriptEdit(linked.rec, linked.seg);
+                                  }
+                                  if (e.key === 'Escape') setEditingSegKey(null);
+                                }}
+                                autoFocus
                                 placeholder="Naghada Lishan Didan transcript…"
-                                className="w-full p-1.5 rounded border border-[#0F5C6E] bg-white dark:bg-[#16191D] text-xs"
+                                className={`w-full px-2 py-1.5 rounded border border-[#0F5C6E] bg-white dark:bg-[#16191D] text-xs leading-relaxed focus:outline-none ${
+                                  isHebrewDominant(editSegDraft.ld) ? 'font-hebrew text-right' : ''
+                                }`}
                               />
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                                <input
-                                  value={editSegDraft.en}
-                                  onChange={(e) => setEditSegDraft((p) => ({ ...p, en: e.target.value }))}
-                                  placeholder="English translation…"
-                                  className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D] text-xs"
-                                />
-                                <input
-                                  dir="rtl"
-                                  value={editSegDraft.he}
-                                  onChange={(e) => setEditSegDraft((p) => ({ ...p, he: e.target.value }))}
-                                  placeholder="תרגום עברי…"
-                                  className="h-7 px-2 font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D] text-xs"
-                                />
-                              </div>
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
                                   onClick={() => void handleSaveSegTranscriptEdit(linked.rec, linked.seg)}
                                   className="h-6 px-2.5 rounded bg-[#0F5C6E] text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
                                 >
-                                  <Check className="w-3 h-3" /> Save Transcript
+                                  <Check className="w-3 h-3" /> Save
                                 </button>
                                 <button
                                   type="button"
@@ -2000,92 +2079,351 @@ export function ChatView({
                               </div>
                             </div>
                           ) : linked?.seg.ld?.trim() ? (() => {
-                            const isHebLine = isHebrewDominant(linked.seg.ld);
+                            const { baseDir: lineBaseDir, runs: bidiRuns } = buildBidiDisplayRuns(
+                              playKey,
+                              linked.seg.ld,
+                              linked.seg.words,
+                            );
+                            const isHebLine = lineBaseDir === 'rtl';
+                            const selectedCutsForSeg =
+                              selectedChatWordCut && selectedChatWordCut.segKey === playKey
+                                ? segCuts.filter(
+                                    (c) => foldClientSearch(c.target.surface) === selectedChatWordCut.wordFold,
+                                  )
+                                : [];
+                            const activeChains = new Map<string, { maxActiveIdx: number; intensity: number }>();
+                            for (const run of bidiRuns) {
+                              for (const grp of run.groups) {
+                                for (const sub of grp.subs) {
+                                  if (!sub.chainId || typeof sub.chainIndex !== 'number') continue;
+                                  const subFold = sub.clean ? foldClientSearch(sub.clean) : '';
+                                  const matchedCut = subFold
+                                    ? segCuts.find((c) => foldClientSearch(c.target.surface) === subFold)
+                                    : undefined;
+                                  const w = sub.timed;
+                                  const karaoke = computeWordKaraokeState(
+                                    chatCurTime,
+                                    w?.start,
+                                    w?.end,
+                                    Boolean(w) && loadedKey === playKey,
+                                  );
+                                  const cutPlaying = Boolean(
+                                    matchedCut &&
+                                      activePlayback?.attestation.id === matchedCut.id &&
+                                      activePlayback.playing,
+                                  );
+                                  const inst = cutPlaying ? 1 : karaoke.active ? karaoke.intensity : 0;
+                                  if (inst > 0) {
+                                    const prev = activeChains.get(sub.chainId);
+                                    if (!prev || sub.chainIndex > prev.maxActiveIdx) {
+                                      activeChains.set(sub.chainId, {
+                                        maxActiveIdx: sub.chainIndex,
+                                        intensity: Math.max(prev?.intensity ?? 0, inst),
+                                      });
+                                    } else {
+                                      prev.intensity = Math.max(prev.intensity, inst);
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                            const renderChatTokenGroup = (group: DisplayTokenGroup) => {
+                              if (group.isStandalonePunct) {
+                                return (
+                                  <span className="text-[#8A867C] select-none px-0.5">
+                                    {group.rawText}
+                                  </span>
+                                );
+                              }
+                              const groupDir = group.dir === 'neutral' ? lineBaseDir : group.dir;
+                              const isSinglePlain =
+                                group.subs.length === 1 &&
+                                !group.subs[0].separatorBefore &&
+                                !group.subs[0].separatorAfter;
+
+                              const subStates = group.subs.map((sub) => {
+                                const subFold = sub.clean ? foldClientSearch(sub.clean) : '';
+                                const matchedCut = subFold
+                                  ? segCuts.find((c) => foldClientSearch(c.target.surface) === subFold)
+                                  : undefined;
+                                const w = sub.timed;
+                                const karaoke = computeWordKaraokeState(
+                                  chatCurTime,
+                                  w?.start,
+                                  w?.end,
+                                  Boolean(w) && loadedKey === playKey,
+                                );
+                                const cutPlaying = Boolean(
+                                  matchedCut &&
+                                    activePlayback?.attestation.id === matchedCut.id &&
+                                    activePlayback.playing,
+                                );
+                                const isSelectedWord =
+                                  selectedChatWordCut?.segKey === playKey &&
+                                  selectedChatWordCut?.wordFold === subFold &&
+                                  Boolean(subFold);
+                                return { sub, subFold, matchedCut, w, karaoke, cutPlaying, isSelectedWord };
+                              });
+
+                              const renderSub = (st: (typeof subStates)[number], sIdx: number) => {
+                                const { sub, subFold, matchedCut, w, karaoke, cutPlaying, isSelectedWord } = st;
+                                const clickable = Boolean(w || matchedCut);
+                                const chainInfo = sub.chainId ? activeChains.get(sub.chainId) : undefined;
+                                const cIdx = typeof sub.chainIndex === 'number' ? sub.chainIndex : sIdx;
+                                const isPriorInChain = Boolean(chainInfo && chainInfo.maxActiveIdx > cIdx);
+                                const showGlow = isPriorInChain || karaoke.active || cutPlaying;
+                                const glowIntensity = cutPlaying
+                                  ? 1
+                                  : isPriorInChain
+                                    ? Math.max(chainInfo!.intensity, karaoke.intensity)
+                                    : karaoke.intensity;
+                                const sweepProgress = isPriorInChain
+                                  ? 1
+                                  : cutPlaying
+                                    ? Math.max(0, Math.min(1, activePlayback?.progress ?? 1))
+                                    : karaoke.progress;
+
+                                if (!clickable && !showGlow) {
+                                  return (
+                                    <span dir={sub.dir} className={group.subs.length > 1 ? 'px-0.5' : ''}>
+                                      {sub.display}
+                                    </span>
+                                  );
+                                }
+                                if (!clickable) {
+                                  return (
+                                    <span
+                                      dir={sub.dir}
+                                      className={`inline-block relative align-baseline ${
+                                        group.subs.length > 1 ? 'px-0.5' : 'px-1'
+                                      } rounded text-[#0A4A5A] dark:text-[#BAE6FD]`}
+                                    >
+                                      <span
+                                        className="pointer-events-none absolute inset-0"
+                                        style={{ opacity: glowIntensity }}
+                                      >
+                                        <span className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8] rounded-full" />
+                                      </span>
+                                      <span className="relative">{sub.display}</span>
+                                    </span>
+                                  );
+                                }
+                                return (
+                                  <button
+                                    type="button"
+                                    dir={sub.dir}
+                                    onClick={() => {
+                                      if (matchedCut && subFold) {
+                                        setSelectedChatWordCut({
+                                          segKey: playKey,
+                                          wordFold: subFold,
+                                          wordLabel: sub.clean || sub.display,
+                                        });
+                                        if (cutPlaying) {
+                                          stopPlayback();
+                                        } else {
+                                          playAttestation(matchedCut);
+                                        }
+                                      } else if (w) {
+                                        setSelectedChatWordCut(null);
+                                        void handleChatWordJump(playKey, audioRefObj, w.start);
+                                      }
+                                    }}
+                                    title={
+                                      matchedCut
+                                        ? `Saved cut (${matchedCut.startSec.toFixed(2)}s–${matchedCut.endSec.toFixed(2)}s) · Click to play & view cuts`
+                                        : w
+                                          ? `${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`
+                                          : undefined
+                                    }
+                                    className={`inline-block relative align-baseline ${
+                                      group.subs.length > 1 ? 'px-0.5' : 'px-1'
+                                    } rounded transition-colors duration-150 cursor-pointer ${
+                                      showGlow
+                                        ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
+                                        : isSelectedWord
+                                          ? 'bg-[#0F5C6E]/15 dark:bg-[#38BDF8]/20 text-[#0A4A5A] dark:text-[#BAE6FD]'
+                                          : matchedCut
+                                            ? 'underline decoration-dotted decoration-[#0F5C6E]/80 dark:decoration-[#38BDF8]/80 underline-offset-2 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
+                                            : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
+                                    }`}
+                                  >
+                                    {showGlow && (
+                                      <span
+                                        className="pointer-events-none absolute inset-0"
+                                        style={{ opacity: glowIntensity }}
+                                      >
+                                        <span
+                                          className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8] rounded-full"
+                                          style={{
+                                            transform: `scaleX(${sweepProgress})`,
+                                            transformOrigin: sub.dir === 'rtl' ? 'right center' : 'left center',
+                                            willChange: 'transform',
+                                          }}
+                                        />
+                                      </span>
+                                    )}
+                                    <span className="relative">{sub.display}</span>
+                                  </button>
+                                );
+                              };
+                              if (isSinglePlain) {
+                                return renderSub(subStates[0], 0);
+                              }
+                              return (
+                                <span dir={groupDir} className="inline-flex items-baseline whitespace-nowrap">
+                                  {subStates.map((st, sIdx) => {
+                                    const chainInfo = st.sub.chainId ? activeChains.get(st.sub.chainId) : undefined;
+                                    const cIdx = typeof st.sub.chainIndex === 'number' ? st.sub.chainIndex : sIdx;
+                                    const hyphenBeforeLit = Boolean(
+                                      st.sub.separatorBefore && cIdx > 0 && chainInfo && chainInfo.maxActiveIdx >= cIdx,
+                                    );
+                                    const hyphenAfterLit = Boolean(
+                                      st.sub.separatorAfter && chainInfo && chainInfo.maxActiveIdx > cIdx,
+                                    );
+                                    return (
+                                      <span key={`${group.key}-${sIdx}`} className="inline-flex items-baseline">
+                                        {st.sub.separatorBefore && (
+                                          <span
+                                            className={`relative select-none transition-colors duration-150 ${
+                                              hyphenBeforeLit ? 'text-[#0A4A5A] dark:text-[#BAE6FD]' : 'text-[#8A867C]'
+                                            }`}
+                                          >
+                                            {hyphenBeforeLit && chainInfo && (
+                                              <span
+                                                className="pointer-events-none absolute inset-0"
+                                                style={{ opacity: chainInfo.intensity }}
+                                              >
+                                                <span className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8]" />
+                                              </span>
+                                            )}
+                                            <span className="relative">{st.sub.separatorBefore}</span>
+                                          </span>
+                                        )}
+                                        {renderSub(st, sIdx)}
+                                        {st.sub.separatorAfter && (
+                                          <span
+                                            className={`relative select-none transition-colors duration-150 ${
+                                              hyphenAfterLit ? 'text-[#0A4A5A] dark:text-[#BAE6FD]' : 'text-[#8A867C]'
+                                            }`}
+                                          >
+                                            {hyphenAfterLit && chainInfo && (
+                                              <span
+                                                className="pointer-events-none absolute inset-0"
+                                                style={{ opacity: chainInfo.intensity }}
+                                              >
+                                                <span className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8]" />
+                                              </span>
+                                            )}
+                                            <span className="relative">{st.sub.separatorAfter}</span>
+                                          </span>
+                                        )}
+                                      </span>
+                                    );
+                                  })}
+                                </span>
+                              );
+                            };
                             return (
-                              <div className="pt-1 border-t border-[#E4E1D8] dark:border-[#252A30] space-y-0.5 text-xs">
-                                {linked.seg.words?.length ? (
+                              <div className="pt-1 border-t border-[#E4E1D8] dark:border-[#252A30] space-y-1 text-xs">
+                                {linked.seg.words?.length || segCuts.length > 0 ? (
                                   <div
-                                    dir={isHebLine ? 'rtl' : 'ltr'}
-                                    className={`font-medium text-[#171614] dark:text-white flex flex-wrap gap-x-1 gap-y-0.5 leading-relaxed ${
-                                      isHebLine ? 'font-hebrew text-right' : ''
+                                    dir={lineBaseDir}
+                                    className={`font-lang-scaled text-[13px] text-[#171614] dark:text-white leading-[1.75] break-words ${
+                                      isHebLine ? 'text-right' : 'text-left'
                                     }`}
                                   >
-                                    {linked.seg.words.map((w, wi) => {
-                                      const active =
-                                        loadedKey === playKey && chatCurTime >= w.start && chatCurTime <= w.end;
-                                      const pct = active
-                                        ? Math.max(
-                                            0,
-                                            Math.min(100, ((chatCurTime - w.start) / Math.max(0.05, w.end - w.start)) * 100),
-                                          )
-                                        : 0;
+                                    {bidiRuns.map((run) => {
+                                      if (run.isLineBreak) {
+                                        return <br key={run.key} />;
+                                      }
+                                      const runContent = run.groups.map((group, gIdx) => (
+                                        <Fragment key={group.key}>
+                                          {gIdx > 0 && !group.noSpaceBefore ? ' ' : null}
+                                          {renderChatTokenGroup(group)}
+                                        </Fragment>
+                                      ));
+                                      if (run.dir !== lineBaseDir) {
+                                        return (
+                                          <Fragment key={run.key}>
+                                            {run.spaceBefore ? ' ' : null}
+                                            {run.leadingPunctBeforeRun || null}
+                                            <bdi dir={run.dir} className="font-lang">
+                                              {runContent}
+                                            </bdi>
+                                            {run.trailingPunctAfterRun || null}
+                                          </Fragment>
+                                        );
+                                      }
                                       return (
-                                        <button
-                                          key={`${playKey}-w-${wi}`}
-                                          type="button"
-                                          onClick={() => void handleChatWordJump(playKey, audioRefObj, w.start)}
-                                          title={`${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`}
-                                          className={`relative overflow-hidden px-1 rounded transition-all cursor-pointer ${
-                                            active
-                                              ? `bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0B3F4C] dark:text-white font-semibold ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8] ${
-                                                  isPlaying ? 'scale-[1.04] animate-word-pulse' : ''
-                                                }`
-                                              : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
-                                          }`}
-                                        >
-                                          {active && (
-                                            <span
-                                              className={`pointer-events-none absolute inset-y-0 ${
-                                                isHebLine ? 'right-0' : 'left-0'
-                                              } bg-[#0F5C6E]/30 dark:bg-[#38BDF8]/35 transition-[width] duration-75`}
-                                              style={{ width: `${pct}%` }}
-                                            />
-                                          )}
-                                          <span className="relative">{w.word}</span>
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                ) : segCuts.length > 0 ? (
-                                  <div
-                                    dir={isHebLine ? 'rtl' : 'ltr'}
-                                    className={`font-medium text-[#171614] dark:text-white flex flex-wrap gap-x-1 gap-y-0.5 leading-relaxed ${
-                                      isHebLine ? 'font-hebrew text-right' : ''
-                                    }`}
-                                  >
-                                    {linked.seg.ld.split(/\s+/).filter(Boolean).map((tok, ti) => {
-                                      const tokFold = foldClientSearch(tok.replace(/^[,.;:!?()"'״׳]+|[,.;:!?()"'״׳]+$/g, ''));
-                                      const matchedCut = segCuts.find(
-                                        (c) => foldClientSearch(c.target.surface) === tokFold,
-                                      );
-                                      if (!matchedCut) return <span key={`${playKey}-t-${ti}`}>{tok}</span>;
-                                      const cutPlaying =
-                                        activePlayback?.attestation.id === matchedCut.id && activePlayback.playing;
-                                      return (
-                                        <button
-                                          key={`${playKey}-t-${ti}`}
-                                          type="button"
-                                          onClick={() =>
-                                            cutPlaying ? stopPlayback() : playAttestation(matchedCut)
-                                          }
-                                          title={`Play saved cut "${matchedCut.target.surface}" (${matchedCut.startSec.toFixed(2)}s–${matchedCut.endSec.toFixed(2)}s)`}
-                                          className={`px-1 rounded underline decoration-dotted underline-offset-2 transition-all cursor-pointer ${
-                                            cutPlaying
-                                              ? 'bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0F5C6E] dark:text-[#7DD3FC] font-semibold ring-1 ring-[#0F5C6E] animate-word-pulse'
-                                              : 'decoration-[#0F5C6E]/60 dark:decoration-[#38BDF8]/60 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
-                                          }`}
-                                        >
-                                          {tok}
-                                        </button>
+                                        <Fragment key={run.key}>
+                                          {run.spaceBefore ? ' ' : null}
+                                          {runContent}
+                                        </Fragment>
                                       );
                                     })}
                                   </div>
                                 ) : (
                                   <div
-                                    dir={isHebLine ? 'rtl' : 'auto'}
-                                    className={`font-medium text-[#171614] dark:text-white ${isHebLine ? 'font-hebrew text-right' : ''}`}
+                                    dir={isHebLine ? 'rtl' : 'ltr'}
+                                    className={`font-lang-scaled text-[13px] text-[#171614] dark:text-white whitespace-pre-wrap ${isHebLine ? 'text-right' : ''}`}
                                   >
                                     {linked.seg.ld}
+                                  </div>
+                                )}
+                                {selectedCutsForSeg.length > 0 && (
+                                  <div className="pt-1 flex flex-wrap items-center gap-1">
+                                    <span className="text-[10px] font-mono text-[#0F5C6E] dark:text-[#38BDF8]">
+                                      {selectedChatWordCut?.wordLabel}:
+                                    </span>
+                                    {selectedCutsForSeg.map((cut) => {
+                                      const cutPlaying =
+                                        activePlayback?.attestation.id === cut.id && activePlayback.playing;
+                                      return (
+                                        <span key={cut.id} className="inline-flex items-center">
+                                          <button
+                                            type="button"
+                                            onClick={() => (cutPlaying ? stopPlayback() : playAttestation(cut))}
+                                            className={`h-5 px-1.5 rounded-l border text-[10.5px] font-mono inline-flex items-center gap-1 cursor-pointer ${
+                                              cutPlaying
+                                                ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                                                : 'border-[#0F5C6E]/35 bg-white dark:bg-[#16191D] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10'
+                                            }`}
+                                          >
+                                            <Play className="w-2.5 h-2.5 fill-current" />
+                                            {cut.startSec.toFixed(2)}–{cut.endSec.toFixed(2)}s
+                                          </button>
+                                          {onOpenWordClipAligner && (
+                                            <button
+                                              type="button"
+                                              onClick={() => onOpenWordClipAligner({ attestation: cut })}
+                                              title="Trim or edit cut"
+                                              className="h-5 px-1 border border-l-0 border-[#0F5C6E]/35 bg-white dark:bg-[#16191D] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 inline-flex items-center cursor-pointer"
+                                            >
+                                              <Scissors className="w-2.5 h-2.5" />
+                                            </button>
+                                          )}
+                                          {deleteAttestation && (
+                                            <button
+                                              type="button"
+                                              onClick={() => void deleteAttestation(cut.id)}
+                                              title="Delete cut"
+                                              className="h-5 px-1 rounded-r border border-l-0 border-[#0F5C6E]/35 bg-white dark:bg-[#16191D] text-[#8A867C] hover:text-red-500 inline-flex items-center cursor-pointer"
+                                            >
+                                              <Trash2 className="w-2.5 h-2.5" />
+                                            </button>
+                                          )}
+                                        </span>
+                                      );
+                                    })}
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedChatWordCut(null)}
+                                      className="p-0.5 text-[#8A867C] hover:text-[#171614] dark:hover:text-white cursor-pointer"
+                                      title="Close cuts"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
                                   </div>
                                 )}
                                 {linked.seg.he && (
@@ -2119,57 +2457,6 @@ export function ChatView({
                               </div>
                             );
                           })() : null}
-
-                          {/* Saved Zero-Bleed Word Cuts inside this voice note */}
-                          {segCuts.length > 0 && (
-                            <div className="pt-1 border-t border-[#E4E1D8] dark:border-[#252A30] flex flex-wrap items-center gap-1">
-                              <span className="text-[10px] font-mono uppercase tracking-wide text-[#6C6960] dark:text-[#8E959E]">
-                                Word cuts:
-                              </span>
-                              {segCuts.map((cut) => {
-                                const cutPlaying =
-                                  activePlayback?.attestation.id === cut.id && activePlayback.playing;
-                                return (
-                                  <span key={cut.id} className="inline-flex items-center">
-                                    <button
-                                      type="button"
-                                      onClick={() => (cutPlaying ? stopPlayback() : playAttestation(cut))}
-                                      title={`Play cut "${cut.target.surface}" (${cut.startSec.toFixed(2)}s–${cut.endSec.toFixed(2)}s)`}
-                                      className={`h-5 px-1.5 rounded-l border text-[10.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                                        cutPlaying
-                                          ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
-                                          : 'border-[#0F5C6E]/35 bg-white dark:bg-[#16191D] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10'
-                                      }`}
-                                    >
-                                      {cutPlaying ? (
-                                        <span className="inline-flex items-end gap-[1px] h-2.5 w-2.5">
-                                          <span className="w-[1.5px] h-full rounded-full bg-current animate-eq-bar-1" />
-                                          <span className="w-[1.5px] h-full rounded-full bg-current animate-eq-bar-2" />
-                                          <span className="w-[1.5px] h-full rounded-full bg-current animate-eq-bar-3" />
-                                        </span>
-                                      ) : (
-                                        <Play className="w-2.5 h-2.5 fill-current" />
-                                      )}
-                                      <span>{cut.target.surface}</span>
-                                      <span className="font-mono text-[9.5px] opacity-75">
-                                        {cut.startSec.toFixed(1)}–{cut.endSec.toFixed(1)}s
-                                      </span>
-                                    </button>
-                                    {onOpenWordClipAligner && (
-                                      <button
-                                        type="button"
-                                        onClick={() => onOpenWordClipAligner({ attestation: cut })}
-                                        title={`Edit / refine cut "${cut.target.surface}"`}
-                                        className="h-5 px-1 rounded-r border border-l-0 border-[#0F5C6E]/35 bg-white dark:bg-[#16191D] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 inline-flex items-center cursor-pointer"
-                                      >
-                                        <Scissors className="w-2.5 h-2.5" />
-                                      </button>
-                                    )}
-                                  </span>
-                                );
-                              })}
-                            </div>
-                          )}
                         </div>
                       )}
 
@@ -2422,35 +2709,30 @@ export function ChatView({
                           </div>
                           {editingSegKey === key ? (
                             <div className="pt-1.5 border-t border-[#ECEAE2] dark:border-[#232830] space-y-1.5">
-                              <textarea
-                                rows={2}
+                              <AutoResizeTextarea
+                                dir={isHebrewDominant(editSegDraft.ld) ? 'rtl' : 'ltr'}
                                 value={editSegDraft.ld}
                                 onChange={(e) => setEditSegDraft((p) => ({ ...p, ld: e.target.value }))}
+                                onKeyDown={(e) => {
+                                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleSaveSegTranscriptEdit(rec, seg);
+                                  }
+                                  if (e.key === 'Escape') setEditingSegKey(null);
+                                }}
+                                autoFocus
                                 placeholder="Naghada Lishan Didan transcript…"
-                                className="w-full p-1.5 rounded border border-[#0F5C6E] bg-white dark:bg-[#111315] text-xs"
+                                className={`w-full px-2 py-1.5 rounded border border-[#0F5C6E] bg-white dark:bg-[#111315] text-xs leading-relaxed focus:outline-none ${
+                                  isHebrewDominant(editSegDraft.ld) ? 'font-hebrew text-right' : ''
+                                }`}
                               />
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                                <input
-                                  value={editSegDraft.en}
-                                  onChange={(e) => setEditSegDraft((p) => ({ ...p, en: e.target.value }))}
-                                  placeholder="English translation…"
-                                  className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] text-xs"
-                                />
-                                <input
-                                  dir="rtl"
-                                  value={editSegDraft.he}
-                                  onChange={(e) => setEditSegDraft((p) => ({ ...p, he: e.target.value }))}
-                                  placeholder="תרגום עברי…"
-                                  className="h-7 px-2 font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] text-xs"
-                                />
-                              </div>
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
                                   onClick={() => void handleSaveSegTranscriptEdit(rec, seg)}
                                   className="h-6 px-2.5 rounded bg-[#0F5C6E] text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
                                 >
-                                  <Check className="w-3 h-3" /> Save Transcript
+                                  <Check className="w-3 h-3" /> Save
                                 </button>
                                 <button
                                   type="button"
@@ -2462,58 +2744,351 @@ export function ChatView({
                               </div>
                             </div>
                           ) : seg.ld?.trim() ? (() => {
-                            const isHebU = isHebrewDominant(seg.ld);
-                            return (
-                              <div className="pt-1 border-t border-[#ECEAE2] dark:border-[#232830] space-y-0.5">
-                                {seg.words?.length ? (
-                                  <div
-                                    dir={isHebU ? 'rtl' : 'ltr'}
-                                    className={`font-medium text-[#171614] dark:text-white flex flex-wrap gap-x-1 gap-y-0.5 leading-relaxed ${
-                                      isHebU ? 'font-hebrew text-right' : ''
+                            const { baseDir: uBaseDir, runs: bidiRunsU } = buildBidiDisplayRuns(
+                              key,
+                              seg.ld,
+                              seg.words,
+                            );
+                            const isHebU = uBaseDir === 'rtl';
+                            const selectedCutsForU =
+                              selectedChatWordCut && selectedChatWordCut.segKey === key
+                                ? uSegCuts.filter(
+                                    (c) => foldClientSearch(c.target.surface) === selectedChatWordCut.wordFold,
+                                  )
+                                : [];
+                            const activeChainsU = new Map<string, { maxActiveIdx: number; intensity: number }>();
+                            for (const run of bidiRunsU) {
+                              for (const grp of run.groups) {
+                                for (const sub of grp.subs) {
+                                  if (!sub.chainId || typeof sub.chainIndex !== 'number') continue;
+                                  const subFold = sub.clean ? foldClientSearch(sub.clean) : '';
+                                  const matchedCut = subFold
+                                    ? uSegCuts.find((c) => foldClientSearch(c.target.surface) === subFold)
+                                    : undefined;
+                                  const w = sub.timed;
+                                  const karaoke = computeWordKaraokeState(
+                                    chatCurTime,
+                                    w?.start,
+                                    w?.end,
+                                    Boolean(w) && loadedKey === key,
+                                  );
+                                  const cutPlaying = Boolean(
+                                    matchedCut &&
+                                      activePlayback?.attestation.id === matchedCut.id &&
+                                      activePlayback.playing,
+                                  );
+                                  const inst = cutPlaying ? 1 : karaoke.active ? karaoke.intensity : 0;
+                                  if (inst > 0) {
+                                    const prev = activeChainsU.get(sub.chainId);
+                                    if (!prev || sub.chainIndex > prev.maxActiveIdx) {
+                                      activeChainsU.set(sub.chainId, {
+                                        maxActiveIdx: sub.chainIndex,
+                                        intensity: Math.max(prev?.intensity ?? 0, inst),
+                                      });
+                                    } else {
+                                      prev.intensity = Math.max(prev.intensity, inst);
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                            const renderUnlinkedTokenGroup = (group: DisplayTokenGroup) => {
+                              if (group.isStandalonePunct) {
+                                return (
+                                  <span className="text-[#8A867C] select-none px-0.5">
+                                    {group.rawText}
+                                  </span>
+                                );
+                              }
+                              const groupDir = group.dir === 'neutral' ? uBaseDir : group.dir;
+                              const isSinglePlain =
+                                group.subs.length === 1 &&
+                                !group.subs[0].separatorBefore &&
+                                !group.subs[0].separatorAfter;
+
+                              const subStates = group.subs.map((sub) => {
+                                const subFold = sub.clean ? foldClientSearch(sub.clean) : '';
+                                const matchedCut = subFold
+                                  ? uSegCuts.find((c) => foldClientSearch(c.target.surface) === subFold)
+                                  : undefined;
+                                const w = sub.timed;
+                                const karaoke = computeWordKaraokeState(
+                                  chatCurTime,
+                                  w?.start,
+                                  w?.end,
+                                  Boolean(w) && loadedKey === key,
+                                );
+                                const cutPlaying = Boolean(
+                                  matchedCut &&
+                                    activePlayback?.attestation.id === matchedCut.id &&
+                                    activePlayback.playing,
+                                );
+                                const isSelectedWord =
+                                  selectedChatWordCut?.segKey === key &&
+                                  selectedChatWordCut?.wordFold === subFold &&
+                                  Boolean(subFold);
+                                return { sub, subFold, matchedCut, w, karaoke, cutPlaying, isSelectedWord };
+                              });
+
+                              const renderSub = (st: (typeof subStates)[number], sIdx: number) => {
+                                const { sub, subFold, matchedCut, w, karaoke, cutPlaying, isSelectedWord } = st;
+                                const clickable = Boolean(w || matchedCut);
+                                const chainInfo = sub.chainId ? activeChainsU.get(sub.chainId) : undefined;
+                                const cIdx = typeof sub.chainIndex === 'number' ? sub.chainIndex : sIdx;
+                                const isPriorInChain = Boolean(chainInfo && chainInfo.maxActiveIdx > cIdx);
+                                const showGlow = isPriorInChain || karaoke.active || cutPlaying;
+                                const glowIntensity = cutPlaying
+                                  ? 1
+                                  : isPriorInChain
+                                    ? Math.max(chainInfo!.intensity, karaoke.intensity)
+                                    : karaoke.intensity;
+                                const sweepProgress = isPriorInChain
+                                  ? 1
+                                  : cutPlaying
+                                    ? Math.max(0, Math.min(1, activePlayback?.progress ?? 1))
+                                    : karaoke.progress;
+
+                                if (!clickable && !showGlow) {
+                                  return (
+                                    <span dir={sub.dir} className={group.subs.length > 1 ? 'px-0.5' : ''}>
+                                      {sub.display}
+                                    </span>
+                                  );
+                                }
+                                if (!clickable) {
+                                  return (
+                                    <span
+                                      dir={sub.dir}
+                                      className={`inline-block relative align-baseline ${
+                                        group.subs.length > 1 ? 'px-0.5' : 'px-1'
+                                      } rounded text-[#0A4A5A] dark:text-[#BAE6FD]`}
+                                    >
+                                      <span
+                                        className="pointer-events-none absolute inset-0"
+                                        style={{ opacity: glowIntensity }}
+                                      >
+                                        <span className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8] rounded-full" />
+                                      </span>
+                                      <span className="relative">{sub.display}</span>
+                                    </span>
+                                  );
+                                }
+                                return (
+                                  <button
+                                    type="button"
+                                    dir={sub.dir}
+                                    onClick={() => {
+                                      if (matchedCut && subFold) {
+                                        setSelectedChatWordCut({
+                                          segKey: key,
+                                          wordFold: subFold,
+                                          wordLabel: sub.clean || sub.display,
+                                        });
+                                        if (cutPlaying) {
+                                          stopPlayback();
+                                        } else {
+                                          playAttestation(matchedCut);
+                                        }
+                                      } else if (w) {
+                                        setSelectedChatWordCut(null);
+                                        void handleChatWordJump(key, audioObj, w.start);
+                                      }
+                                    }}
+                                    title={
+                                      matchedCut
+                                        ? `Saved cut (${matchedCut.startSec.toFixed(2)}s–${matchedCut.endSec.toFixed(2)}s) · Click to play & view cuts`
+                                        : w
+                                          ? `${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`
+                                          : undefined
+                                    }
+                                    className={`inline-block relative align-baseline ${
+                                      group.subs.length > 1 ? 'px-0.5' : 'px-1'
+                                    } rounded transition-colors duration-150 cursor-pointer ${
+                                      showGlow
+                                        ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
+                                        : isSelectedWord
+                                          ? 'bg-[#0F5C6E]/15 dark:bg-[#38BDF8]/20 text-[#0A4A5A] dark:text-[#BAE6FD]'
+                                          : matchedCut
+                                            ? 'underline decoration-dotted decoration-[#0F5C6E]/80 dark:decoration-[#38BDF8]/80 underline-offset-2 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
+                                            : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
                                     }`}
                                   >
-                                    {seg.words.map((w, wi) => {
-                                      const active =
-                                        loadedKey === key && chatCurTime >= w.start && chatCurTime <= w.end;
-                                      const pct = active
-                                        ? Math.max(
-                                            0,
-                                            Math.min(100, ((chatCurTime - w.start) / Math.max(0.05, w.end - w.start)) * 100),
-                                          )
-                                        : 0;
+                                    {showGlow && (
+                                      <span
+                                        className="pointer-events-none absolute inset-0"
+                                        style={{ opacity: glowIntensity }}
+                                      >
+                                        <span
+                                          className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8] rounded-full"
+                                          style={{
+                                            transform: `scaleX(${sweepProgress})`,
+                                            transformOrigin: sub.dir === 'rtl' ? 'right center' : 'left center',
+                                            willChange: 'transform',
+                                          }}
+                                        />
+                                      </span>
+                                    )}
+                                    <span className="relative">{sub.display}</span>
+                                  </button>
+                                );
+                              };
+                              if (isSinglePlain) {
+                                return renderSub(subStates[0], 0);
+                              }
+                              return (
+                                <span dir={groupDir} className="inline-flex items-baseline whitespace-nowrap">
+                                  {subStates.map((st, sIdx) => {
+                                    const chainInfo = st.sub.chainId ? activeChainsU.get(st.sub.chainId) : undefined;
+                                    const cIdx = typeof st.sub.chainIndex === 'number' ? st.sub.chainIndex : sIdx;
+                                    const hyphenBeforeLit = Boolean(
+                                      st.sub.separatorBefore && cIdx > 0 && chainInfo && chainInfo.maxActiveIdx >= cIdx,
+                                    );
+                                    const hyphenAfterLit = Boolean(
+                                      st.sub.separatorAfter && chainInfo && chainInfo.maxActiveIdx > cIdx,
+                                    );
+                                    return (
+                                      <span key={`${group.key}-u-${sIdx}`} className="inline-flex items-baseline">
+                                        {st.sub.separatorBefore && (
+                                          <span
+                                            className={`relative select-none transition-colors duration-150 ${
+                                              hyphenBeforeLit ? 'text-[#0A4A5A] dark:text-[#BAE6FD]' : 'text-[#8A867C]'
+                                            }`}
+                                          >
+                                            {hyphenBeforeLit && chainInfo && (
+                                              <span
+                                                className="pointer-events-none absolute inset-0"
+                                                style={{ opacity: chainInfo.intensity }}
+                                              >
+                                                <span className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8]" />
+                                              </span>
+                                            )}
+                                            <span className="relative">{st.sub.separatorBefore}</span>
+                                          </span>
+                                        )}
+                                        {renderSub(st, sIdx)}
+                                        {st.sub.separatorAfter && (
+                                          <span
+                                            className={`relative select-none transition-colors duration-150 ${
+                                              hyphenAfterLit ? 'text-[#0A4A5A] dark:text-[#BAE6FD]' : 'text-[#8A867C]'
+                                            }`}
+                                          >
+                                            {hyphenAfterLit && chainInfo && (
+                                              <span
+                                                className="pointer-events-none absolute inset-0"
+                                                style={{ opacity: chainInfo.intensity }}
+                                              >
+                                                <span className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8]" />
+                                              </span>
+                                            )}
+                                            <span className="relative">{st.sub.separatorAfter}</span>
+                                          </span>
+                                        )}
+                                      </span>
+                                    );
+                                  })}
+                                </span>
+                              );
+                            };
+                            return (
+                              <div className="pt-1 border-t border-[#ECEAE2] dark:border-[#232830] space-y-1">
+                                {seg.words?.length || uSegCuts.length > 0 ? (
+                                  <div
+                                    dir={uBaseDir}
+                                    className={`font-lang-scaled text-[13px] text-[#171614] dark:text-white leading-[1.75] break-words ${
+                                      isHebU ? 'text-right' : 'text-left'
+                                    }`}
+                                  >
+                                    {bidiRunsU.map((run) => {
+                                      if (run.isLineBreak) {
+                                        return <br key={run.key} />;
+                                      }
+                                      const runContent = run.groups.map((group, gIdx) => (
+                                        <Fragment key={group.key}>
+                                          {gIdx > 0 && !group.noSpaceBefore ? ' ' : null}
+                                          {renderUnlinkedTokenGroup(group)}
+                                        </Fragment>
+                                      ));
+                                      if (run.dir !== uBaseDir) {
+                                        return (
+                                          <Fragment key={run.key}>
+                                            {run.spaceBefore ? ' ' : null}
+                                            {run.leadingPunctBeforeRun || null}
+                                            <bdi dir={run.dir} className="font-lang">
+                                              {runContent}
+                                            </bdi>
+                                            {run.trailingPunctAfterRun || null}
+                                          </Fragment>
+                                        );
+                                      }
                                       return (
-                                        <button
-                                          key={`${key}-uw-${wi}`}
-                                          type="button"
-                                          onClick={() => void handleChatWordJump(key, audioObj, w.start)}
-                                          title={`${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`}
-                                          className={`relative overflow-hidden px-1 rounded transition-all cursor-pointer ${
-                                            active
-                                              ? `bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0B3F4C] dark:text-white font-semibold ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8] ${
-                                                  isPlaying ? 'scale-[1.04] animate-word-pulse' : ''
-                                                }`
-                                              : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
-                                          }`}
-                                        >
-                                          {active && (
-                                            <span
-                                              className={`pointer-events-none absolute inset-y-0 ${
-                                                isHebU ? 'right-0' : 'left-0'
-                                              } bg-[#0F5C6E]/30 dark:bg-[#38BDF8]/35 transition-[width] duration-75`}
-                                              style={{ width: `${pct}%` }}
-                                            />
-                                          )}
-                                          <span className="relative">{w.word}</span>
-                                        </button>
+                                        <Fragment key={run.key}>
+                                          {run.spaceBefore ? ' ' : null}
+                                          {runContent}
+                                        </Fragment>
                                       );
                                     })}
                                   </div>
                                 ) : (
                                   <div
-                                    dir={isHebU ? 'rtl' : 'auto'}
-                                    className={`font-medium text-[#171614] dark:text-white ${isHebU ? 'font-hebrew text-right' : ''}`}
+                                    dir={isHebU ? 'rtl' : 'ltr'}
+                                    className={`font-lang-scaled text-[13px] text-[#171614] dark:text-white whitespace-pre-wrap ${isHebU ? 'text-right' : ''}`}
                                   >
                                     {seg.ld}
+                                  </div>
+                                )}
+                                {selectedCutsForU.length > 0 && (
+                                  <div className="pt-1 flex flex-wrap items-center gap-1">
+                                    <span className="text-[10px] font-mono text-[#0F5C6E] dark:text-[#38BDF8]">
+                                      {selectedChatWordCut?.wordLabel}:
+                                    </span>
+                                    {selectedCutsForU.map((cut) => {
+                                      const cutPlaying =
+                                        activePlayback?.attestation.id === cut.id && activePlayback.playing;
+                                      return (
+                                        <span key={cut.id} className="inline-flex items-center">
+                                          <button
+                                            type="button"
+                                            onClick={() => (cutPlaying ? stopPlayback() : playAttestation(cut))}
+                                            className={`h-5 px-1.5 rounded-l border text-[10.5px] font-mono inline-flex items-center gap-1 cursor-pointer ${
+                                              cutPlaying
+                                                ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                                                : 'border-[#0F5C6E]/35 bg-[#FAF9F5] dark:bg-[#111315] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10'
+                                            }`}
+                                          >
+                                            <Play className="w-2.5 h-2.5 fill-current" />
+                                            {cut.startSec.toFixed(2)}–{cut.endSec.toFixed(2)}s
+                                          </button>
+                                          {onOpenWordClipAligner && (
+                                            <button
+                                              type="button"
+                                              onClick={() => onOpenWordClipAligner({ attestation: cut })}
+                                              title="Trim or edit cut"
+                                              className="h-5 px-1 border border-l-0 border-[#0F5C6E]/35 bg-[#FAF9F5] dark:bg-[#111315] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 inline-flex items-center cursor-pointer"
+                                            >
+                                              <Scissors className="w-2.5 h-2.5" />
+                                            </button>
+                                          )}
+                                          {deleteAttestation && (
+                                            <button
+                                              type="button"
+                                              onClick={() => void deleteAttestation(cut.id)}
+                                              title="Delete cut"
+                                              className="h-5 px-1 rounded-r border border-l-0 border-[#0F5C6E]/35 bg-[#FAF9F5] dark:bg-[#111315] text-[#8A867C] hover:text-red-500 inline-flex items-center cursor-pointer"
+                                            >
+                                              <Trash2 className="w-2.5 h-2.5" />
+                                            </button>
+                                          )}
+                                        </span>
+                                      );
+                                    })}
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedChatWordCut(null)}
+                                      className="p-0.5 text-[#8A867C] hover:text-[#171614] dark:hover:text-white cursor-pointer"
+                                      title="Close cuts"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
                                   </div>
                                 )}
                                 {seg.he && (
@@ -2547,56 +3122,6 @@ export function ChatView({
                               </div>
                             );
                           })() : null}
-
-                          {uSegCuts.length > 0 && (
-                            <div className="pt-1 border-t border-[#ECEAE2] dark:border-[#232830] flex flex-wrap items-center gap-1">
-                              <span className="text-[10px] font-mono uppercase tracking-wide text-[#6C6960] dark:text-[#8E959E]">
-                                Word cuts:
-                              </span>
-                              {uSegCuts.map((cut) => {
-                                const cutPlaying =
-                                  activePlayback?.attestation.id === cut.id && activePlayback.playing;
-                                return (
-                                  <span key={cut.id} className="inline-flex items-center">
-                                    <button
-                                      type="button"
-                                      onClick={() => (cutPlaying ? stopPlayback() : playAttestation(cut))}
-                                      title={`Play cut "${cut.target.surface}" (${cut.startSec.toFixed(2)}s–${cut.endSec.toFixed(2)}s)`}
-                                      className={`h-5 px-1.5 rounded-l border text-[10.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
-                                        cutPlaying
-                                          ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
-                                          : 'border-[#0F5C6E]/35 bg-[#FAF9F5] dark:bg-[#111315] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10'
-                                      }`}
-                                    >
-                                      {cutPlaying ? (
-                                        <span className="inline-flex items-end gap-[1px] h-2.5 w-2.5">
-                                          <span className="w-[1.5px] h-full rounded-full bg-current animate-eq-bar-1" />
-                                          <span className="w-[1.5px] h-full rounded-full bg-current animate-eq-bar-2" />
-                                          <span className="w-[1.5px] h-full rounded-full bg-current animate-eq-bar-3" />
-                                        </span>
-                                      ) : (
-                                        <Play className="w-2.5 h-2.5 fill-current" />
-                                      )}
-                                      <span>{cut.target.surface}</span>
-                                      <span className="font-mono text-[9.5px] opacity-75">
-                                        {cut.startSec.toFixed(1)}–{cut.endSec.toFixed(1)}s
-                                      </span>
-                                    </button>
-                                    {onOpenWordClipAligner && (
-                                      <button
-                                        type="button"
-                                        onClick={() => onOpenWordClipAligner({ attestation: cut })}
-                                        title={`Edit / refine cut "${cut.target.surface}"`}
-                                        className="h-5 px-1 rounded-r border border-l-0 border-[#0F5C6E]/35 bg-[#FAF9F5] dark:bg-[#111315] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 inline-flex items-center cursor-pointer"
-                                      >
-                                        <Scissors className="w-2.5 h-2.5" />
-                                      </button>
-                                    )}
-                                  </span>
-                                );
-                              })}
-                            </div>
-                          )}
                         </div>
                       );
                     })}

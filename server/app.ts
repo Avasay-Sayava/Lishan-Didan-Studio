@@ -614,7 +614,13 @@ Return ONLY valid JSON:
         res.status(400).json({ error: 'Attach an audio file to timestamp the existing transcription.' });
         return;
       }
-      let segments: Array<{ id: string; ld: string; start?: number; end?: number }> = [];
+      let segments: Array<{
+        id: string;
+        ld: string;
+        start?: number;
+        end?: number;
+        anchors?: Array<{ word: string; start: number; end: number }>;
+      }> = [];
       if (req.body?.segments) {
         try {
           const parsed = typeof req.body.segments === 'string' ? JSON.parse(req.body.segments) : req.body.segments;

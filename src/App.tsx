@@ -21,6 +21,7 @@ import {
   Search,
   Sun,
   Terminal,
+  Type,
   Undo2,
   Upload,
   X,
@@ -76,8 +77,20 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { WordClipAlignerModal, type WordClipAlignerInitial } from './components/WordClipAlignerModal';
 import { TerminalDrawer } from './components/TerminalDrawer';
 import { emitTerminalLog, getClientTerminalLogs, subscribeTerminalLogs } from './lib/terminalLog';
-import { playPrecomputedCut, type ActiveCutPlaybackHandle } from './lib/audioSlice';
+import {
+  DEFAULT_CUT_PAD_AFTER_SEC,
+  DEFAULT_CUT_PAD_BEFORE_SEC,
+  playPrecomputedCut,
+  type ActiveCutPlaybackHandle,
+} from './lib/audioSlice';
 import { AudioCutProvider, type PlaySliceRequest } from './lib/audioCutContext';
+import {
+  applyFontPreferences,
+  loadFontPreferences,
+  saveFontPreferences,
+  type FontPreferences,
+} from './lib/fontPrefs';
+import { FontSettingsModal } from './components/FontSettingsModal';
 
 type TabId = 'glossary' | 'transcripts' | 'chat' | 'staging' | 'grandma' | 'sync';
 
@@ -85,6 +98,8 @@ export default function App() {
   const [tab, setTab] = useState<TabId>('glossary');
   const [dark, setDark] = useState<boolean>(() => localStorage.getItem('naghada_theme') === 'dark');
   const [showDiacritics, setShowDiacritics] = useState<boolean>(() => localStorage.getItem('naghada_diacritics') !== '0');
+  const [fontPrefs, setFontPrefs] = useState<FontPreferences>(() => loadFontPreferences());
+  const [fontModalOpen, setFontModalOpen] = useState(false);
   const [globalSearch, setGlobalSearch] = useState('');
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -362,6 +377,11 @@ export default function App() {
   }, [showDiacritics]);
 
   useEffect(() => {
+    applyFontPreferences(fontPrefs);
+    saveFontPreferences(fontPrefs);
+  }, [fontPrefs]);
+
+  useEffect(() => {
     const onFocusIn = (e: FocusEvent) => trackFocusElement(e.target);
     document.addEventListener('focusin', onFocusIn, true);
     return () => document.removeEventListener('focusin', onFocusIn, true);
@@ -500,13 +520,15 @@ export default function App() {
     try {
       const el = sliceAudioRef.current;
       if (!el) return;
-      const span = Math.max(0.1, endSec - startSec);
+      const bufStart = Math.max(0, startSec - DEFAULT_CUT_PAD_BEFORE_SEC);
+      const bufEnd = endSec + DEFAULT_CUT_PAD_AFTER_SEC;
+      const span = Math.max(0.1, bufEnd - bufStart);
 
       if (el.src !== playableSrc) {
         el.src = playableSrc;
       }
-      el.currentTime = startSec;
-      setActivePlayback({ attestation: att, progress: 0, currentSec: startSec, playing: true });
+      el.currentTime = bufStart;
+      setActivePlayback({ attestation: att, progress: 0, currentSec: bufStart, playing: true });
 
       await el.play();
 
@@ -515,8 +537,8 @@ export default function App() {
           return;
         }
         const t = sliceAudioRef.current.currentTime;
-        const pct = Math.max(0, Math.min(1, (t - startSec) / span));
-        if (t >= endSec - 0.015 || sliceAudioRef.current.ended) {
+        const pct = Math.max(0, Math.min(1, (t - bufStart) / span));
+        if (t >= bufEnd - 0.015 || sliceAudioRef.current.ended) {
           sliceAudioRef.current.pause();
           setActivePlayback({ attestation: att, progress: 1, currentSec: endSec, playing: false });
           sliceRafRef.current = null;
@@ -702,7 +724,21 @@ export default function App() {
             }`}
           >
             <Keyboard className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">əš</span>
+            <span className="hidden lg:inline font-lang">əš</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setFontModalOpen(true)}
+            title="Fonts & Script Typography (separate UI and Language fonts)"
+            className={`h-7 px-2 rounded border text-xs inline-flex items-center gap-1 cursor-pointer ${
+              fontModalOpen
+                ? 'border-[#0F5C6E] text-[#0F5C6E] dark:text-[#38BDF8] bg-[#0F5C6E]/8'
+                : 'border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[#171614] dark:text-[#ECEEEB]'
+            }`}
+          >
+            <Type className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Fonts</span>
           </button>
 
           <button
@@ -1128,12 +1164,19 @@ export default function App() {
         onNotify={notify}
       />
 
+      <FontSettingsModal
+        open={fontModalOpen}
+        prefs={fontPrefs}
+        onChange={setFontPrefs}
+        onClose={() => setFontModalOpen(false)}
+      />
+
       {/* Live Animated Spoken-Word Playback Pill */}
       {activePlayback && (
         <div
-          className={`no-print fixed bottom-14 md:bottom-4 left-4 z-40 w-[330px] max-w-[calc(100vw-2rem)] rounded-lg border bg-white/95 dark:bg-[#161A20]/95 backdrop-blur-md shadow-xl overflow-hidden transition-all ${
+          className={`no-print fixed bottom-14 md:bottom-4 left-4 z-40 w-[330px] max-w-[calc(100vw-2rem)] rounded-lg border bg-white/95 dark:bg-[#161A20]/95 backdrop-blur-md shadow-xl overflow-hidden transition-colors ${
             activePlayback.playing
-              ? 'border-[#0F5C6E] dark:border-[#38BDF8] animate-word-pulse'
+              ? 'border-[#0F5C6E] dark:border-[#38BDF8]'
               : 'border-[#D8D4C8] dark:border-[#2C323B]'
           }`}
         >
@@ -1183,7 +1226,7 @@ export default function App() {
                       setTab('glossary');
                     }
                   }}
-                  className="text-sm font-bold text-[#171614] dark:text-white hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] truncate block cursor-pointer"
+                  className="font-lang text-sm font-bold text-[#171614] dark:text-white hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] truncate block cursor-pointer"
                   title="Open linked entry in Glossary"
                 >
                   {activePlayback.attestation.target.surface}

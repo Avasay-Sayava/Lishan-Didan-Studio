@@ -26,7 +26,7 @@ export function DiacriticBar({ visible, onInserted }: DiacriticBarProps) {
             const ok = insertCharacterAtActiveInput(ch);
             if (ok) onInserted?.(ch);
           }}
-          className="h-6 min-w-[26px] px-1.5 text-[13px] font-mono rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-[#171614] dark:text-[#ECEEEB] hover:border-[#0F5C6E] hover:text-[#0F5C6E] dark:hover:border-[#38BDF8] dark:hover:text-[#38BDF8] active:scale-95 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="h-6 min-w-[26px] px-1.5 text-[14px] font-lang rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-[#171614] dark:text-[#ECEEEB] hover:border-[#0F5C6E] hover:text-[#0F5C6E] dark:hover:border-[#38BDF8] dark:hover:text-[#38BDF8] active:scale-95 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           {ch}
         </button>

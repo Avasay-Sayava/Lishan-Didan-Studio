@@ -1,27 +1,209 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* ============================================================================
+   Complete unsubsetted SIL International v7.000 Web Fonts (OFL 1.1)
+   Bundled locally in /public/fonts/ — full Latin Extended, IPA, and intact
+   OpenType GPOS mark/mkmk tables so stacked combining diacritics anchor on
+   every single letter (browsers only fetch the weights/family you select).
+   ============================================================================ */
+
+/* 1. Charis SIL v7 */
+@font-face {
+  font-family: 'Charis SIL';
+  src: url('/fonts/Charis-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Charis SIL';
+  src: url('/fonts/Charis-Italic.woff2') format('woff2');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Charis SIL';
+  src: url('/fonts/Charis-SemiBold.woff2') format('woff2');
+  font-weight: 500 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Charis SIL';
+  src: url('/fonts/Charis-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Charis SIL';
+  src: url('/fonts/Charis-BoldItalic.woff2') format('woff2');
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+/* 2. Gentium Plus v7 */
+@font-face {
+  font-family: 'Gentium Plus';
+  src: url('/fonts/Gentium-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Gentium Plus';
+  src: url('/fonts/Gentium-Italic.woff2') format('woff2');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Gentium Plus';
+  src: url('/fonts/Gentium-SemiBold.woff2') format('woff2');
+  font-weight: 500 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Gentium Plus';
+  src: url('/fonts/Gentium-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Gentium Plus';
+  src: url('/fonts/Gentium-BoldItalic.woff2') format('woff2');
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+/* 3. Andika SIL v7 */
+@font-face {
+  font-family: 'Andika SIL';
+  src: url('/fonts/Andika-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Andika SIL';
+  src: url('/fonts/Andika-Italic.woff2') format('woff2');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Andika SIL';
+  src: url('/fonts/Andika-SemiBold.woff2') format('woff2');
+  font-weight: 500 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Andika SIL';
+  src: url('/fonts/Andika-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Andika SIL';
+  src: url('/fonts/Andika-BoldItalic.woff2') format('woff2');
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+/* 4. Doulos SIL v7 */
+@font-face {
+  font-family: 'Doulos SIL';
+  src: url('/fonts/DoulosSIL-Regular.woff2') format('woff2');
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@theme {
+  --font-sans: var(--font-ui, 'Plus Jakarta Sans', 'Charis SIL', 'Frank Ruhl Libre', 'Scheherazade New', 'Noto Sans Syriac Eastern', system-ui, sans-serif);
+  --font-serif: var(--font-lang, 'Charis SIL', 'Frank Ruhl Libre', 'Scheherazade New', 'Noto Sans Syriac Eastern', Georgia, serif);
+  --font-mono: 'JetBrains Mono', var(--font-lang, 'Charis SIL', 'Frank Ruhl Libre', 'Scheherazade New', 'Noto Sans Syriac Eastern'), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 @layer base {
   :root {
-    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-    --font-hebrew: 'Heebo', 'Plus Jakarta Sans', sans-serif;
+    --font-ui: 'Plus Jakarta Sans', 'Charis SIL', 'Frank Ruhl Libre', 'Scheherazade New', 'Noto Sans Syriac Eastern', system-ui, -apple-system, sans-serif;
+    --font-lang: 'Charis SIL', 'Frank Ruhl Libre', 'Scheherazade New', 'Noto Sans Syriac Eastern', 'Noto Sans', serif;
+    --font-hebrew: var(--font-lang);
+    --font-sans: var(--font-ui);
+    --font-mono: 'JetBrains Mono', var(--font-lang), ui-monospace, SFMono-Regular, Menlo, monospace;
+    --lang-scale: 1.05;
   }
 
   html,
   body,
   #root {
     height: 100%;
-    font-family: var(--font-sans);
+    font-family: var(--font-ui);
+    font-feature-settings: "ccmp" 1, "mark" 1, "mkmk" 1, "kern" 1;
+    font-kerning: normal;
+  }
+
+  /* UI controls inherit UI font; buttons inherit from their container so clickable words inside .font-lang use the Language font automatically */
+  button {
+    font-family: inherit;
+    font-feature-settings: "ccmp" 1, "mark" 1, "mkmk" 1, "kern" 1;
+    font-kerning: normal;
+  }
+
+  select,
+  option,
+  optgroup,
+  input[type="number"],
+  input[type="date"],
+  input[type="time"] {
+    font-family: var(--font-ui);
+    font-feature-settings: "ccmp" 1, "mark" 1, "mkmk" 1, "kern" 1;
+    font-kerning: normal;
+  }
+
+  input[type="text"],
+  input[type="search"],
+  input:not([type]),
+  textarea,
+  [contenteditable] {
+    font-family: var(--font-lang);
+    font-feature-settings: "ccmp" 1, "mark" 1, "mkmk" 1, "kern" 1;
+    font-kerning: normal;
+  }
+
+  .font-ui {
+    font-family: var(--font-ui);
+    font-feature-settings: "ccmp" 1, "mark" 1, "mkmk" 1, "kern" 1;
+  }
+
+  .font-lang,
+  .font-hebrew {
+    font-family: var(--font-lang);
+    font-feature-settings: "ccmp" 1, "mark" 1, "mkmk" 1, "kern" 1;
+    font-kerning: normal;
+  }
+
+  .font-lang-scaled {
+    font-family: var(--font-lang);
+    font-size: calc(1em * var(--lang-scale, 1));
+    font-feature-settings: "ccmp" 1, "mark" 1, "mkmk" 1, "kern" 1;
+    font-kerning: normal;
   }
 
   .font-mono {
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
-  }
-
-  .font-hebrew {
-    font-family: var(--font-hebrew);
+    font-feature-settings: "ccmp" 1, "mark" 1, "mkmk" 1, "tnum" 1;
   }
 }
 
@@ -32,18 +214,6 @@
   }
   50% {
     transform: scaleY(1);
-  }
-}
-
-@keyframes word-utterance-ring {
-  0% {
-    box-shadow: 0 0 0 0 rgba(15, 92, 110, 0.42);
-  }
-  70% {
-    box-shadow: 0 0 0 7px rgba(15, 92, 110, 0);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(15, 92, 110, 0);
   }
 }
 
@@ -62,9 +232,6 @@
 .animate-eq-bar-4 {
   animation: eq-bar 0.48s ease-in-out 0.06s infinite;
   transform-origin: bottom;
-}
-.animate-word-pulse {
-  animation: word-utterance-ring 1.1s ease-out infinite;
 }
 
 /* Thin crisp scrollbars */

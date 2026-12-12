@@ -27,6 +27,7 @@ import { api, resolvePlayableAudio } from '../lib/api';
 import {
   decodeAudioBlobCached,
   playPrecomputedCut,
+  refineWordCutToAudioBuffer,
   type ActiveCutPlaybackHandle,
 } from '../lib/audioSlice';
 
@@ -770,6 +771,29 @@ export function WordClipAlignerModal({
     }
   };
 
+  const handleSnapToWord = async () => {
+    const cached = audioBlobRef.current;
+    if (!cached) {
+      onNotify('Audio waveform is not loaded yet.', 'error');
+      return;
+    }
+    try {
+      const buf = await decodeAudioBlobCached(cached.blob, cached.filename);
+      const refined = refineWordCutToAudioBuffer(buf, startSec, endSec);
+      setStartSec(refined.startSec);
+      setEndSec(refined.endSec);
+      setCurrentSec(refined.startSec);
+      onNotify(
+        refined.adjusted
+          ? `Snapped cut to word waveform (${fmtSec(refined.startSec)}–${fmtSec(refined.endSec)})`
+          : 'Cut is already tightly aligned to the spoken word.',
+      );
+      setTimeout(() => playRange(true, refined.startSec, refined.endSec), 40);
+    } catch {
+      onNotify('Could not analyze waveform for this audio clip.', 'error');
+    }
+  };
+
   const handleUploadLocalClip = async (file: File) => {
     try {
       const saved = await api.uploadAudio(file, file.name);
@@ -1334,7 +1358,7 @@ export function WordClipAlignerModal({
                     >
                       #{i + 1} · {fmtSec(m.startSec)}–{fmtSec(m.endSec)}
                       <span className="opacity-70">({Math.round(m.confidence * 100)}%)</span>
-                      {m.spokenForm ? <span className="font-sans">"{m.spokenForm}"</span> : null}
+                      {m.spokenForm ? <span className="font-lang">"{m.spokenForm}"</span> : null}
                     </button>
                   ))}
                 </div>
@@ -1344,7 +1368,7 @@ export function WordClipAlignerModal({
                   </div>
                 )}
                 {aiTranscript && (
-                  <div dir="auto" className="text-[11px] text-[#57544C] dark:text-[#9CA3AF] bg-[#FAF9F5] dark:bg-[#111315] px-2 py-1 rounded border border-[#E4E1D8] dark:border-[#252A30]">
+                  <div dir="auto" className="font-lang text-xs text-[#57544C] dark:text-[#9CA3AF] bg-[#FAF9F5] dark:bg-[#111315] px-2 py-1 rounded border border-[#E4E1D8] dark:border-[#252A30]">
                     Heard: {aiTranscript}
                   </div>
                 )}
@@ -1355,7 +1379,7 @@ export function WordClipAlignerModal({
             <div
               className={`relative overflow-hidden rounded-md border px-3 py-2.5 flex items-center justify-between gap-3 transition-all ${
                 isPlaying && currentSec >= startSec && currentSec <= endSec
-                  ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/10 animate-word-pulse'
+                  ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/10'
                   : 'border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315]'
               }`}
             >
@@ -1389,7 +1413,7 @@ export function WordClipAlignerModal({
                   />
                 </div>
                 <div className="min-w-0">
-                  <div className="text-base font-bold tracking-tight text-[#171614] dark:text-white truncate">
+                  <div className="font-lang text-base font-bold tracking-tight text-[#171614] dark:text-white truncate">
                     {displayWord}
                   </div>
                   <div className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
@@ -1438,6 +1462,15 @@ export function WordClipAlignerModal({
                   title="Play full recording from playhead"
                 >
                   Full
+                </button>
+                <button
+                  type="button"
+                  disabled={!playableUrl}
+                  onClick={() => void handleSnapToWord()}
+                  className="h-8 px-2 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 disabled:opacity-40 font-mono text-[11px] cursor-pointer"
+                  title="Tightly snap IN/OUT boundaries to the spoken word's exact acoustic onset and offset"
+                >
+                  Snap
                 </button>
                 <button
                   type="button"

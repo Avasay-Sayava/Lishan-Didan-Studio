@@ -605,14 +605,16 @@ export async function runAITextTask<T = unknown>(options: {
 }
 
 // Split text into atomic word tokens, cutting between '-'s (e.g. "əm-rēši" -> ["əm", "rēši"])
+// while skipping standalone dashes like " - " so punctuation never steals a word timestamp.
 function splitTokensForStamping(text: string): string[] {
   const out: string[] = [];
   for (const raw of (text || '').split(/\s+/).filter(Boolean)) {
+    if (/^[-–—]+$/.test(raw)) continue;
     const parts = raw.split('-').filter((p) => p.length > 0);
     if (parts.length > 1) {
       out.push(...parts);
-    } else {
-      out.push(raw);
+    } else if (parts.length === 1) {
+      out.push(parts[0]);
     }
   }
   return out;
@@ -936,7 +938,7 @@ ${options.contextText ? `- Transcript / WhatsApp context: "${options.contextText
 Instructions:
 1. Note that speakers often discuss the word in Hebrew first and then pronounce the Naghada Lishan Didan word once or twice (sometimes in singular & plural, or inside an example sentence).
 2. Find EVERY distinct spoken occurrence of the target word (or its close inflected form) in the audio.
-3. For each occurrence, give tight, accurate startSec and endSec boundaries covering ONLY the spoken word itself (add ~0.04s natural breath padding so consonants aren't clipped, without including unrelated surrounding Hebrew explanation).
+3. For each occurrence, give razor-tight, phonetically exact startSec and endSec boundaries covering ONLY the spoken target word itself: startSec MUST be at the exact acoustic onset of the first phoneme (NEVER 0.2s–0.5s early in silence or the end of the preceding word), and endSec MUST stop right as the final phoneme decays (never bleeding into the next word or trailing silence).
 4. If the target word is a consonantal root (e.g. "x-b-q"), locate the inflected verb form(s) derived from that root.
 5. Also include a concise "transcript" of what is heard in the clip.
 
@@ -1006,7 +1008,13 @@ export async function timestampExistingTranscript(options: {
   audioBuffer: Buffer;
   mimeType: string;
   filename: string;
-  segments: Array<{ id: string; ld: string; start?: number; end?: number }>;
+  segments: Array<{
+    id: string;
+    ld: string;
+    start?: number;
+    end?: number;
+    anchors?: Array<{ word: string; start: number; end: number }>;
+  }>;
   durationSec?: number;
   provider?: 'gemini' | 'groq';
   fewShotContext?: string;
@@ -1021,6 +1029,26 @@ export async function timestampExistingTranscript(options: {
       ld: String(s.ld || '').trim(),
       start: typeof s.start === 'number' && Number.isFinite(s.start) ? Math.max(0, s.start) : undefined,
       end: typeof s.end === 'number' && Number.isFinite(s.end) ? Math.max(0, s.end) : undefined,
+      anchors: Array.isArray(s.anchors)
+        ? s.anchors
+            .filter(
+              (a) =>
+                a &&
+                typeof a.word === 'string' &&
+                a.word.trim().length > 0 &&
+                typeof a.start === 'number' &&
+                Number.isFinite(a.start) &&
+                typeof a.end === 'number' &&
+                Number.isFinite(a.end) &&
+                a.end > a.start,
+            )
+            .map((a) => ({
+              word: a.word.trim(),
+              start: Math.max(0, Number(a.start.toFixed(2))),
+              end: Math.max(0.05, Number(a.end.toFixed(2))),
+            }))
+            .sort((a, b) => a.start - b.start)
+        : [],
     }))
     .filter((s) => s.id && s.ld);
 
@@ -1124,9 +1152,17 @@ export async function timestampExistingTranscript(options: {
         s.start !== undefined && s.end !== undefined && s.end > s.start
           ? ` (approx window ${s.start.toFixed(2)}s–${s.end.toFixed(2)}s)`
           : '';
-      return `${idx + 1}. [id=${s.id}]${hint}: ${s.ld}`;
+      const anchorLine =
+        s.anchors.length > 0
+          ? `\n   VERIFIED GROUND-TRUTH WORD CUTS (exact clock anchors for this segment): ${s.anchors
+              .map((a) => `"${a.word}"=${a.start.toFixed(2)}s–${a.end.toFixed(2)}s`)
+              .join(', ')}`
+          : '';
+      return `${idx + 1}. [id=${s.id}]${hint}: ${s.ld}${anchorLine}`;
     })
     .join('\n');
+
+  const hasAnyAnchors = validSegs.some((s) => s.anchors.length > 0);
 
   const prompt = `Listen carefully with precise timing to this Naghada Jewish Neo-Aramaic (Lishan Didan) audio recording${
     maxDur ? ` (total duration: ${maxDur.toFixed(2)}s)` : ''
@@ -1136,10 +1172,15 @@ Your task is FORCED ALIGNMENT (timestamping): align the EXISTING transcript segm
 CRITICAL RULES:
 1. Do NOT rewrite, translate, or alter the spelling of the words in the existing transcript — keep every word token in each segment in the exact order given.
 2. Split hyphenated words at every '-' (e.g. "əm-rēši" → two separate word entries "əm" and "rēši") and timestamp each hyphen-separated part individually.
-3. Acoustic onset precision: set each word's "start" at the EXACT moment the speaker's first phoneme of that word actually begins sounding in the audio — NEVER 0.3s–0.6s early during the preceding silence, breath, or pause! Set "end" when the final phoneme of that word finishes sounding.
-4. Any "(approx window ...)" bracket is only a rough search hint — always measure exact timestamps strictly from the actual audio waveform timing, not from the rough bracket.
-5. For each segment id, output accurate "start" and "end" times in seconds (0.01s precision) AND a "words" array with exact {"word", "start", "end"} for every word token (splitting on both spaces and hyphens '-') in that segment.
-6. Timestamps must be monotonically non-decreasing within each segment and stay within the audio duration.
+3. Exact acoustic onset (NO DELAY): set each word's "start" at the VERY FIRST audible millisecond of that word's initial consonant or vowel onset — do NOT lag behind into the middle of the word or stressed vowel! Set "end" right when the word finishes sounding.
+4.${
+    hasAnyAnchors
+      ? ` VERIFIED WORD CUTS AS HARD CLOCK ANCHORS: where "VERIFIED GROUND-TRUTH WORD CUTS" are provided, those timestamps were manually verified on the waveform. You MUST lock those exact words to their given [start, end] times and calibrate every word before, between, and after them strictly to that same clock so there is zero delay or drift!`
+      : ` Measure exact timestamps directly from the audio timing — do not drift late as the sentence progresses.`
+  }
+5. Any "(approx window ...)" bracket is only a rough search hint — measure exact timestamps strictly from the actual audio timing and verified cuts.
+6. For each segment id, output accurate "start" and "end" times in seconds (0.01s precision) AND a "words" array with exact {"word", "start", "end"} for every word token (splitting on both spaces and hyphens '-') in that segment.
+7. Timestamps must be monotonically non-decreasing within each segment and stay within the audio duration.
 
 Existing transcript segments to timestamp:
 ${segLines}
@@ -1180,7 +1221,7 @@ Return ONLY valid JSON:
         config: {
           systemInstruction: buildNaghadaContextPrompt(options.fewShotContext),
           responseMimeType: 'application/json',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         },
       });
 

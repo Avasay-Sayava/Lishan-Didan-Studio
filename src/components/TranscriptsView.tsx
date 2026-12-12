@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
   BookmarkPlus,
@@ -34,11 +34,23 @@ import type {
   WordTiming,
 } from '../../shared/types';
 import { api, resolvePlayableAudio } from '../lib/api';
-import { alignWordTimingsToAudioBuffer, decodeAudioBlobCached } from '../lib/audioSlice';
+import {
+  alignWordTimingsToAudioBuffer,
+  decodeAudioBlobCached,
+  refineWordCutToAudioBuffer,
+} from '../lib/audioSlice';
 import { useAudioCuts } from '../lib/audioCutContext';
 import { foldClientSearch } from '../lib/conjugator';
 import { getSegmentAudioRef, isMultiClipRecording, localStore } from '../lib/localStore';
+import {
+  buildBidiDisplayRuns,
+  computeWordKaraokeState,
+  isHebrewDominant,
+  splitSentenceForTimingOrIgt,
+  type DisplayTokenGroup,
+} from '../lib/transcriptTokens';
 import type { EntityIndex } from '../lib/entityResolver';
+import { AutoResizeTextarea } from './AutoResizeTextarea';
 import { EntityRefLink } from './EntityRefLink';
 import type { WordClipAlignerInitial } from './WordClipAlignerModal';
 
@@ -68,59 +80,22 @@ function fmtSec(s?: number): string {
   return `${m}:${rem}`;
 }
 
-function isHebrewDominant(text?: string): boolean {
-  if (!text) return false;
-  const heb = (text.match(/[\u0590-\u05FF]/g) || []).length;
-  if (heb === 0) return false;
-  const lat = (text.match(/[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]/g) || []).length;
-  return heb >= lat;
-}
-
-// Split hyphenated Naghada clitic/preposition complexes (e.g. "əm-rēši" -> ["əm", "rēši"])
-// into individually clickable sub-words while preserving proportional timings and visual "-" joiner.
-interface ClickableSubToken {
-  display: string;
-  clean: string;
-  timed?: WordTiming;
-}
-
-function splitHyphenSubTokens(rawText: string, timed?: WordTiming): ClickableSubToken[] {
-  const parts = rawText.split('-');
-  if (parts.length <= 1 || parts.some((p) => p.length === 0)) {
-    const clean = rawText.replace(/^[,.;:!?()[\]"'״׳—–]+|[,.;:!?()[\]"'״׳—–]+$/g, '');
-    return [{ display: rawText, clean, timed }];
+function parseTimeInput(raw: string): number | null {
+  const cleaned = raw.trim().replace(/s$/i, '').trim();
+  if (!cleaned) return null;
+  if (cleaned.includes(':')) {
+    const parts = cleaned.split(':').map((p) => Number(p.trim()));
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) return Number((parts[0] * 60 + parts[1]).toFixed(2));
+    if (parts.length === 3) return Number((parts[0] * 3600 + parts[1] * 60 + parts[2]).toFixed(2));
+    return null;
   }
-  const totalChars = Math.max(1, parts.reduce((acc, p) => acc + p.length, 0));
-  const dur = timed ? Math.max(0.05, timed.end - timed.start) : 0;
-  let offset = timed ? timed.start : 0;
-
-  return parts.map((part, idx) => {
-    const clean = part.replace(/^[,.;:!?()[\]"'״׳—–]+|[,.;:!?()[\]"'״׳—–]+$/g, '');
-    let subTimed: WordTiming | undefined;
-    if (timed) {
-      const share = dur * (part.length / totalChars);
-      const start = Number(offset.toFixed(2));
-      const end = idx === parts.length - 1 ? timed.end : Number((offset + share).toFixed(2));
-      offset += share;
-      subTimed = { word: clean || part, start, end, confidence: timed.confidence };
-    }
-    return { display: part, clean, timed: subTimed };
-  });
+  const n = Number(cleaned);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Number(n.toFixed(2));
 }
 
-// Split a sentence into flat atomic tokens (including splitting hyphenated clitics like əm-rēši)
-function splitSentenceForTimingOrIgt(ld: string): string[] {
-  const out: string[] = [];
-  for (const w of (ld || '').split(/\s+/).filter(Boolean)) {
-    const parts = w.split('-').filter(Boolean);
-    if (parts.length > 1) {
-      out.push(...parts);
-    } else {
-      out.push(w);
-    }
-  }
-  return out;
-}
+// Tokenization & bidi helpers live in ../lib/transcriptTokens.ts so hyphens and mixed RTL/LTR stay consistent across views.
 
 export function TranscriptsView({
   transcripts,
@@ -206,6 +181,15 @@ export function TranscriptsView({
     lang: 'en' | 'he';
     value: string;
   } | null>(null);
+  const [showEditDetails, setShowEditDetails] = useState(false);
+
+  // Inline Chunk Start/End Time Range Editor
+  const [timeEdit, setTimeEdit] = useState<{
+    segId: string;
+    startText: string;
+    endText: string;
+  } | null>(null);
+  const previewStopAtRef = useRef<number | null>(null);
 
   // Clicked token inspector
   const [inspected, setInspected] = useState<{
@@ -434,13 +418,20 @@ export function TranscriptsView({
       if (loopSeg && a.currentTime >= loopSeg.end) {
         a.currentTime = loopSeg.start;
       }
+      if (previewStopAtRef.current !== null && a.currentTime >= previewStopAtRef.current) {
+        previewStopAtRef.current = null;
+        a.pause();
+      }
     };
     const onMeta = () => {
       setDuration(a.duration || 0);
       applyPendingSeek();
     };
     const onPlay = () => setPlaying(true);
-    const onPause = () => setPlaying(false);
+    const onPause = () => {
+      previewStopAtRef.current = null;
+      setPlaying(false);
+    };
     a.addEventListener('timeupdate', onTime);
     a.addEventListener('loadedmetadata', onMeta);
     a.addEventListener('canplay', applyPendingSeek);
@@ -463,6 +454,11 @@ export function TranscriptsView({
       const a = audioRef.current;
       if (a && !a.paused) {
         setCurTime(a.currentTime);
+        if (previewStopAtRef.current !== null && a.currentTime >= previewStopAtRef.current) {
+          previewStopAtRef.current = null;
+          a.pause();
+          return;
+        }
         if (loopSeg && a.currentTime >= loopSeg.end) {
           a.currentTime = loopSeg.start;
         }
@@ -512,13 +508,15 @@ export function TranscriptsView({
     return () => window.removeEventListener('keydown', onKey);
   }, [resolvedAudioSrc, timingSegId, timingIdx, timingTokens]);
 
-  const seekAndPlay = (sec: number) => {
+  const seekAndPlay = (sec: number, stopAtSec?: number) => {
     const a = audioRef.current;
     if (!a || !resolvedAudioSrc) {
       onNotify('Attach the local audio file or folder first to play.', 'error');
       return;
     }
     const target = Math.max(0, sec);
+    previewStopAtRef.current =
+      typeof stopAtSec === 'number' && Number.isFinite(stopAtSec) && stopAtSec > target ? stopAtSec : null;
     a.currentTime = target;
     setCurTime(target);
     void a.play();
@@ -622,8 +620,22 @@ export function TranscriptsView({
     if (!inspected || !selectedRec) return;
     try {
       const segAudio = getSegmentAudioRef(inspected.seg, selectedRec);
-      const safeStart = Number.isFinite(inspected.startSec) ? inspected.startSec : 0;
-      const safeEnd = Number.isFinite(inspected.endSec) ? inspected.endSec : 0;
+      let safeStart = Number.isFinite(inspected.startSec) ? inspected.startSec : 0;
+      let safeEnd = Number.isFinite(inspected.endSec) ? inspected.endSec : 0;
+      // Acoustically tighten single-word pin boundaries against decoded waveform if available
+      if (safeEnd > safeStart + 0.05 && safeEnd - safeStart <= 3.5) {
+        try {
+          const blobObj = await api.getAudioBlobByRef(segAudio);
+          if (blobObj) {
+            const buf = await decodeAudioBlobCached(blobObj.blob, blobObj.filename || segAudio.filename || selectedRec.id);
+            const refined = refineWordCutToAudioBuffer(buf, safeStart, safeEnd, { maxLeadShiftSec: 0.35 });
+            safeStart = refined.startSec;
+            safeEnd = refined.endSec;
+          }
+        } catch {
+          // Keep existing timestamps if audio cannot be decoded
+        }
+      }
       const { attestation } = await api.saveAttestation({
         target: match.slot,
         recordingId: selectedRec.id,
@@ -641,7 +653,7 @@ export function TranscriptsView({
       });
       onAttestationSaved(attestation);
       onNotify(
-        `Pinned audio cut (${safeStart.toFixed(1)}s–${safeEnd.toFixed(1)}s) → ${match.slot.surface} (${match.entryId})`,
+        `Pinned audio cut (${safeStart.toFixed(2)}s–${safeEnd.toFixed(2)}s) → ${match.slot.surface} (${match.entryId})`,
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to pin audio cut', 'error');
@@ -712,6 +724,61 @@ export function TranscriptsView({
       onNotify(`Saved segment ${editDraft.id}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to save segment', 'error');
+    }
+  };
+
+  const openTimeEdit = (seg: TranscriptSegment) => {
+    if (timeEdit?.segId === seg.id) {
+      setTimeEdit(null);
+      return;
+    }
+    setTimeEdit({
+      segId: seg.id,
+      startText: fmtSec(seg.start),
+      endText: fmtSec(seg.end),
+    });
+  };
+
+  const nudgeTimeEdit = (seg: TranscriptSegment, which: 'start' | 'end', delta: number) => {
+    setTimeEdit((prev) => {
+      if (!prev || prev.segId !== seg.id) return prev;
+      const fallback = which === 'start' ? seg.start : seg.end;
+      const cur = parseTimeInput(which === 'start' ? prev.startText : prev.endText) ?? fallback ?? 0;
+      const maxLim = duration > 0 ? duration : Infinity;
+      const next = Math.max(0, Math.min(maxLim, Number((cur + delta).toFixed(2))));
+      return which === 'start'
+        ? { ...prev, startText: fmtSec(next) }
+        : { ...prev, endText: fmtSec(next) };
+    });
+  };
+
+  const saveTimeEdit = async (seg: TranscriptSegment) => {
+    if (!selectedRec || !timeEdit || timeEdit.segId !== seg.id) return;
+    const parsedStart = parseTimeInput(timeEdit.startText);
+    const parsedEnd = parseTimeInput(timeEdit.endText);
+    if (parsedStart === null || parsedEnd === null) {
+      onNotify('Enter valid start & end times (e.g. 0:29.3 or 29.3)', 'error');
+      return;
+    }
+    const maxLim = duration > 0 ? duration : Infinity;
+    const safeStart = Math.max(0, Math.min(maxLim, Number(parsedStart.toFixed(2))));
+    const safeEnd = Math.max(safeStart + 0.1, Math.min(maxLim, Number(parsedEnd.toFixed(2))));
+    const updatedSeg: TranscriptSegment = { ...seg, start: safeStart, end: safeEnd };
+
+    setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const nextRec: TranscriptRecording = {
+      ...selectedRec,
+      segments: selectedRec.segments.map((s) => (s.id === seg.id ? updatedSeg : s)),
+    };
+    try {
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      if (loopSeg?.id === seg.id) setLoopSeg(updatedSeg);
+      if (editDraft?.id === seg.id) setEditDraft((d) => (d ? { ...d, start: safeStart, end: safeEnd } : d));
+      setTimeEdit(null);
+      onNotify(`Updated chunk range to ${fmtSec(safeStart)}–${fmtSec(safeEnd)}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to update chunk range', 'error');
     }
   };
 
@@ -1093,6 +1160,25 @@ export function TranscriptsView({
     }
   };
 
+  const buildAnchorsForSegment = (seg: TranscriptSegment, rec: TranscriptRecording, audioFilename?: string, isSegmentOwn?: boolean) => {
+    const cuts = getCutsForSegment(rec.id, seg.id, audioFilename);
+    const hasBounds = !isSegmentOwn && Number.isFinite(seg.start) && Number.isFinite(seg.end) && seg.end > seg.start;
+    return cuts
+      .filter((c) => {
+        if (!c.target?.surface?.trim() || c.endSec <= c.startSec + 0.02) return false;
+        if (c.segmentId === seg.id) return true;
+        if (hasBounds) {
+          return c.startSec >= seg.start - 1.5 && c.endSec <= seg.end + 1.5;
+        }
+        return true;
+      })
+      .map((c) => ({
+        word: c.target.surface.trim(),
+        start: c.startSec,
+        end: c.endSec,
+      }));
+  };
+
   const handleAiTimestampSegment = async (seg: TranscriptSegment) => {
     if (!selectedRec) return;
     if (!seg.ld?.trim()) {
@@ -1104,6 +1190,7 @@ export function TranscriptsView({
       const ref = getSegmentAudioRef(seg, selectedRec);
       const stored = await api.getAudioBlobByRef(ref);
       if (!stored) throw new Error(`Audio missing for ${ref.filename || seg.id}`);
+      const anchors = buildAnchorsForSegment(seg, selectedRec, ref.filename || stored.filename, ref.isSegmentOwn);
       const res = await api.aiTimestampTranscript({
         file: stored.blob,
         filename: stored.filename,
@@ -1113,6 +1200,7 @@ export function TranscriptsView({
             ld: seg.ld,
             start: ref.isSegmentOwn ? undefined : seg.start,
             end: ref.isSegmentOwn ? undefined : seg.end,
+            anchors,
           },
         ],
         durationSec: !ref.isSegmentOwn && duration > 0 ? duration : undefined,
@@ -1138,7 +1226,9 @@ export function TranscriptsView({
       onTranscriptSaved(transcript);
       if (stampsSegId === seg.id) setStampsDraft(aligned.words);
       onNotify(
-        `Stamped ${aligned.words.length} word(s) on ${seg.id} (${aligned.start.toFixed(2)}s–${aligned.end.toFixed(2)}s) via ${res.provider}/${res.model}`,
+        `Stamped ${aligned.words.length} word(s) on ${seg.id} (${aligned.start.toFixed(2)}s–${aligned.end.toFixed(2)}s)${
+          anchors.length > 0 ? ` using ${anchors.length} cut anchor${anchors.length === 1 ? '' : 's'}` : ''
+        } via ${res.provider}/${res.model}`,
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'AI timestamping failed', 'error');
@@ -1169,10 +1259,11 @@ export function TranscriptsView({
           const ref = getSegmentAudioRef(seg, selectedRec);
           const stored = await api.getAudioBlobByRef(ref);
           if (!stored) continue;
+          const anchors = buildAnchorsForSegment(seg, selectedRec, ref.filename || stored.filename, true);
           const res = await api.aiTimestampTranscript({
             file: stored.blob,
             filename: stored.filename,
-            segments: [{ id: seg.id, ld: seg.ld }],
+            segments: [{ id: seg.id, ld: seg.ld, anchors }],
             provider: aiAudioProvider,
           });
           if (res.segments[0]) {
@@ -1210,6 +1301,7 @@ export function TranscriptsView({
           ld: s.ld,
           start: Number.isFinite(s.start) && s.end > s.start ? s.start : undefined,
           end: Number.isFinite(s.end) && s.end > s.start ? s.end : undefined,
+          anchors: buildAnchorsForSegment(s, selectedRec, stored.filename, false),
         })),
         durationSec: duration > 0 ? duration : undefined,
         provider: aiAudioProvider,
@@ -1622,6 +1714,7 @@ export function TranscriptsView({
                   setMobileListOpen(false);
                   setLoopSeg(null);
                   setTimingSegId(null);
+                  setTimeEdit(null);
                   setRenamingRec(false);
                   setConfirmDeleteRecId(null);
                 }}
@@ -2194,13 +2287,8 @@ export function TranscriptsView({
               const isActive = segAudioRef.isSegmentOwn
                 ? activeSegId === seg.id && Boolean(resolvedAudioSrc)
                 : Boolean(resolvedAudioSrc) && curTime >= seg.start && curTime <= seg.end;
-              const isHebSeg = isHebrewDominant(seg.ld);
-              const tokens = seg.words?.length
-                ? seg.words.map((w, i) => ({ text: w.word, timed: w, key: `${seg.id}-w-${i}` }))
-                : (seg.ld || '')
-                    .split(/\s+/)
-                    .filter(Boolean)
-                    .map((t, i) => ({ text: t, timed: undefined, key: `${seg.id}-t-${i}` }));
+              const { baseDir: segBaseDir, runs: bidiRuns } = buildBidiDisplayRuns(seg.id, seg.ld, seg.words);
+              const isHebSeg = segBaseDir === 'rtl';
 
               return (
                 <div
@@ -2237,8 +2325,22 @@ export function TranscriptsView({
                           ? segAudioRef.filename || seg.id
                           : `${fmtSec(seg.start)}–${fmtSec(seg.end)}`}
                       </button>
+                      {!segAudioRef.isSegmentOwn && (
+                        <button
+                          type="button"
+                          onClick={() => openTimeEdit(seg)}
+                          title="Edit chunk start & end time"
+                          className={`p-0.5 rounded transition-colors cursor-pointer ${
+                            timeEdit?.segId === seg.id
+                              ? 'bg-[#0F5C6E] text-white'
+                              : 'text-[#8A867C] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8]'
+                          }`}
+                        >
+                          <Pencil className="w-2.5 h-2.5" />
+                        </button>
+                      )}
                       {seg.date && <span>{seg.date}</span>}
-                      <span>{seg.sender || selectedRec.speaker}</span>
+                      <span dir="auto" className="font-sans">{seg.sender || selectedRec.speaker}</span>
                       {!segAudioRef.isSegmentOwn && <span>· {seg.id}</span>}
                       {seg.words?.length ? (
                         <span className="text-emerald-700 dark:text-emerald-400">· {seg.words.length} stamped</span>
@@ -2358,10 +2460,11 @@ export function TranscriptsView({
                         onClick={() => {
                           setEditingSegId(seg.id);
                           setEditDraft(structuredClone(seg));
+                          setShowEditDetails(false);
                           setConfirmDeleteSegId(null);
                           setConfirmClearTextSegId(null);
                         }}
-                        title="Edit segment text, speaker, timestamps"
+                        title="Edit transcription text"
                         className="h-5 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer"
                       >
                         <Edit3 className="w-2.5 h-2.5" /> Edit
@@ -2430,7 +2533,149 @@ export function TranscriptsView({
                     </div>
                   </div>
 
-                  {!isEditing && seg.notes && (
+                  {timeEdit?.segId === seg.id && !segAudioRef.isSegmentOwn && (() => {
+                    const draftStart = parseTimeInput(timeEdit.startText);
+                    const draftEnd = parseTimeInput(timeEdit.endText);
+                    const draftDur =
+                      draftStart !== null && draftEnd !== null && draftEnd > draftStart
+                        ? (draftEnd - draftStart).toFixed(1)
+                        : null;
+                    return (
+                      <div className="p-2 rounded border border-[#0F5C6E]/45 bg-[#FAF9F5] dark:bg-[#14171A] flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] font-mono">
+                        {/* Start time controls */}
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-[#6C6960] dark:text-[#8E959E] text-[10.5px]">Start</span>
+                          <input
+                            type="text"
+                            value={timeEdit.startText}
+                            onChange={(e) =>
+                              setTimeEdit((prev) => (prev ? { ...prev, startText: e.target.value } : prev))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void saveTimeEdit(seg);
+                              }
+                              if (e.key === 'Escape') setTimeEdit(null);
+                            }}
+                            placeholder="0:00.0"
+                            className="w-[66px] h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] text-[#171614] dark:text-[#ECEEEB] focus:border-[#0F5C6E] focus:outline-none"
+                          />
+                          {([-0.5, -0.1, 0.1, 0.5] as const).map((d) => (
+                            <button
+                              key={`s${d}`}
+                              type="button"
+                              onClick={() => nudgeTimeEdit(seg, 'start', d)}
+                              className="h-6 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[10px] cursor-pointer"
+                            >
+                              {d > 0 ? `+${d}` : d}
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTimeEdit((prev) => (prev ? { ...prev, startText: fmtSec(curTime) } : prev))
+                            }
+                            title={`Set start to current audio playhead (${fmtSec(curTime)})`}
+                            className="h-6 px-1.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[10px] cursor-pointer"
+                          >
+                            Now
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const s = draftStart ?? seg.start;
+                              const e = draftEnd ?? seg.end;
+                              seekAndPlay(s, e > s ? e : undefined);
+                            }}
+                            title="Play from drafted start to drafted end"
+                            className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center cursor-pointer"
+                          >
+                            <Play className="w-2.5 h-2.5 fill-current" />
+                          </button>
+                        </div>
+
+                        {/* End time controls */}
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-[#6C6960] dark:text-[#8E959E] text-[10.5px]">End</span>
+                          <input
+                            type="text"
+                            value={timeEdit.endText}
+                            onChange={(e) =>
+                              setTimeEdit((prev) => (prev ? { ...prev, endText: e.target.value } : prev))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void saveTimeEdit(seg);
+                              }
+                              if (e.key === 'Escape') setTimeEdit(null);
+                            }}
+                            placeholder="0:00.0"
+                            className="w-[66px] h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] text-[#171614] dark:text-[#ECEEEB] focus:border-[#0F5C6E] focus:outline-none"
+                          />
+                          {([-0.5, -0.1, 0.1, 0.5] as const).map((d) => (
+                            <button
+                              key={`e${d}`}
+                              type="button"
+                              onClick={() => nudgeTimeEdit(seg, 'end', d)}
+                              className="h-6 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[10px] cursor-pointer"
+                            >
+                              {d > 0 ? `+${d}` : d}
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTimeEdit((prev) => (prev ? { ...prev, endText: fmtSec(curTime) } : prev))
+                            }
+                            title={`Set end to current audio playhead (${fmtSec(curTime)})`}
+                            className="h-6 px-1.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[10px] cursor-pointer"
+                          >
+                            Now
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const s = draftStart ?? seg.start;
+                              const e = draftEnd ?? seg.end;
+                              const tailStart = Math.max(s, e - 1.5);
+                              seekAndPlay(tailStart, e);
+                            }}
+                            title="Preview last 1.5s up to drafted end"
+                            className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center gap-0.5 text-[10px] cursor-pointer"
+                          >
+                            <Play className="w-2.5 h-2.5 fill-current" /> Tail
+                          </button>
+                        </div>
+
+                        {/* Duration + Save / Cancel */}
+                        <div className="flex items-center gap-1.5 ml-auto">
+                          {draftDur && (
+                            <span className="text-[10px] text-[#6C6960] dark:text-[#8E959E] tabular-nums">
+                              {draftDur}s
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void saveTimeEdit(seg)}
+                            className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[10.5px] font-sans font-medium cursor-pointer"
+                          >
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTimeEdit(null)}
+                            className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[10.5px] font-sans cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {seg.notes && !(isEditing && showEditDetails) && (
                     <div className="text-[11px] text-[#6C6960] dark:text-[#8E959E] bg-[#FAF9F5] dark:bg-[#16191D] px-2 py-1 rounded border border-[#ECEAE2] dark:border-[#232830]">
                       {seg.notes}
                     </div>
@@ -2443,287 +2688,470 @@ export function TranscriptsView({
                   )}
 
                   {isEditing ? (
-                    <div className="space-y-2 pt-1">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="text-[#6C6960] dark:text-[#8E959E]">Speaker:</span>
-                        {speakers.length > 0 && (
-                          <select
-                            value={speakers.some((sp) => sp.name === editDraft.sender) ? editDraft.sender : ''}
-                            onChange={(e) => {
-                              if (e.target.value) setEditDraft({ ...editDraft, sender: e.target.value });
-                            }}
-                            className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
-                          >
-                            <option value="">Choose from registry…</option>
-                            {speakers.map((sp) => (
-                              <option key={sp.id} value={sp.name}>
-                                {sp.name} ({sp.accessTier})
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                        <input
-                          value={editDraft.sender || ''}
-                          onChange={(e) => setEditDraft({ ...editDraft, sender: e.target.value })}
-                          placeholder="Speaker name"
-                          className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] flex-1 min-w-[140px] max-w-xs"
-                        />
-                        {!segAudioRef.isSegmentOwn && (
-                          <div className="inline-flex items-center gap-1 font-mono text-[11px]">
-                            <input
-                              type="number"
-                              step="0.1"
-                              min={0}
-                              value={Number.isFinite(editDraft.start) ? editDraft.start : 0}
-                              onChange={(e) => setEditDraft({ ...editDraft, start: Number(e.target.value) || 0 })}
-                              title="Start (sec)"
-                              className="w-16 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
-                            />
-                            <span>–</span>
-                            <input
-                              type="number"
-                              step="0.1"
-                              min={0}
-                              value={Number.isFinite(editDraft.end) ? editDraft.end : 0}
-                              onChange={(e) => setEditDraft({ ...editDraft, end: Number(e.target.value) || 0 })}
-                              title="End (sec)"
-                              className="w-16 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
-                            />
-                            <span className="text-[#8A867C]">s</span>
-                          </div>
-                        )}
-                      </div>
-                      <textarea
-                        dir="auto"
-                        rows={3}
+                    <div className="space-y-1.5 pt-0.5">
+                      <AutoResizeTextarea
+                        dir={isHebrewDominant(editDraft.ld) ? 'rtl' : 'ltr'}
                         value={editDraft.ld}
                         onChange={(e) => setEditDraft({ ...editDraft, ld: e.target.value })}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                            e.preventDefault();
+                            void saveSegmentEdit();
+                          }
+                          if (e.key === 'Escape') {
+                            setEditingSegId(null);
+                            setEditDraft(null);
+                            setShowEditDetails(false);
+                          }
+                        }}
+                        autoFocus
                         placeholder="Naghada Lishan Didan transcript…"
-                        className="w-full p-2 text-xs rounded border border-[#0F5C6E] bg-white dark:bg-[#171A1E]"
+                        className={`w-full px-2.5 py-2 text-[13.5px] leading-relaxed rounded border border-[#0F5C6E] bg-white dark:bg-[#171A1E] text-[#171614] dark:text-[#ECEEEB] focus:outline-none ${
+                          isHebrewDominant(editDraft.ld) ? 'font-hebrew text-right' : ''
+                        }`}
                       />
-                      <textarea
-                        rows={2}
-                        value={editDraft.en || ''}
-                        onChange={(e) => setEditDraft({ ...editDraft, en: e.target.value })}
-                        placeholder="English translation (optional)…"
-                        className="w-full p-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
-                      />
-                      <textarea
-                        dir="rtl"
-                        rows={2}
-                        value={editDraft.he || ''}
-                        onChange={(e) => setEditDraft({ ...editDraft, he: e.target.value })}
-                        placeholder="תרגום עברי (אופציונלי)…"
-                        className="w-full p-2 text-xs font-hebrew rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
-                      />
-                      <input
-                        dir="auto"
-                        value={editDraft.notes || ''}
-                        onChange={(e) => setEditDraft({ ...editDraft, notes: e.target.value })}
-                        placeholder="Segment note / context…"
-                        className="w-full h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
-                      />
-                      <div className="flex items-center gap-2">
+                      {showEditDetails && (
+                        <div className="p-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A] space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[#6C6960] dark:text-[#8E959E]">Speaker:</span>
+                            {speakers.length > 0 && (
+                              <select
+                                value={speakers.some((sp) => sp.name === editDraft.sender) ? editDraft.sender : ''}
+                                onChange={(e) => {
+                                  if (e.target.value) setEditDraft({ ...editDraft, sender: e.target.value });
+                                }}
+                                className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                              >
+                                <option value="">Choose from registry…</option>
+                                {speakers.map((sp) => (
+                                  <option key={sp.id} value={sp.name}>
+                                    {sp.name} ({sp.accessTier})
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            <input
+                              value={editDraft.sender || ''}
+                              onChange={(e) => setEditDraft({ ...editDraft, sender: e.target.value })}
+                              placeholder="Speaker name"
+                              className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] flex-1 min-w-[140px] max-w-xs"
+                            />
+                            {!segAudioRef.isSegmentOwn && (
+                              <div className="inline-flex items-center gap-1 font-mono text-[11px]">
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min={0}
+                                  value={Number.isFinite(editDraft.start) ? editDraft.start : 0}
+                                  onChange={(e) => setEditDraft({ ...editDraft, start: Number(e.target.value) || 0 })}
+                                  title="Start (sec)"
+                                  className="w-16 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                                />
+                                <span>–</span>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  min={0}
+                                  value={Number.isFinite(editDraft.end) ? editDraft.end : 0}
+                                  onChange={(e) => setEditDraft({ ...editDraft, end: Number(e.target.value) || 0 })}
+                                  title="End (sec)"
+                                  className="w-16 h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                                />
+                                <span className="text-[#8A867C]">s</span>
+                              </div>
+                            )}
+                          </div>
+                          <input
+                            dir="auto"
+                            value={editDraft.notes || ''}
+                            onChange={(e) => setEditDraft({ ...editDraft, notes: e.target.value })}
+                            placeholder="Segment note / context…"
+                            className="w-full h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                          />
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           onClick={saveSegmentEdit}
-                          className="h-7 px-3 rounded bg-[#0F5C6E] text-white text-xs font-medium cursor-pointer"
+                          className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white text-[11px] font-medium cursor-pointer"
                         >
-                          Save Segment
+                          Save
                         </button>
                         <button
                           type="button"
                           onClick={() => {
                             setEditingSegId(null);
                             setEditDraft(null);
+                            setShowEditDetails(false);
                           }}
-                          className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer"
+                          className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
                         >
                           Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowEditDetails((v) => !v)}
+                          className="ml-auto h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[10.5px] text-[#6C6960] dark:text-[#8E959E] hover:border-[#0F5C6E] cursor-pointer"
+                        >
+                          {showEditDetails ? 'Hide Details' : 'Speaker / Time'}
                         </button>
                       </div>
                     </div>
                   ) : (
-                    <>
-                      {/* Clickable Naghada/Hebrew Tokens — Proper RTL Word Order + Animated Karaoke Highlight */}
-                      <div
-                        dir={isHebSeg ? 'rtl' : 'ltr'}
-                        className={`text-[13.5px] leading-relaxed flex flex-wrap gap-x-1 gap-y-0.5 ${
-                          isHebSeg ? 'font-hebrew text-right' : ''
-                        }`}
-                      >
-                        {tokens.map((t) => {
-                          const subTokens = splitHyphenSubTokens(t.text, t.timed);
-                          const segIsLoadedAudio = segAudioRef.isSegmentOwn ? activeSegId === seg.id : true;
-                          if (subTokens.length === 1) {
-                            const sub = subTokens[0];
-                            const isUncertain = t.text.includes('[?]');
+                    /* Clickable Naghada/Hebrew Tokens — Inline Bidi Runs (<bdi>) + Zero-Shift Natural Karaoke + Cumulative Hyphenated Chains */
+                    (() => {
+                      const segIsLoadedAudio = segAudioRef.isSegmentOwn ? activeSegId === seg.id : true;
+                      const activeChains = new Map<string, { maxActiveIdx: number; intensity: number }>();
+                      for (const run of bidiRuns) {
+                        for (const grp of run.groups) {
+                          for (const sub of grp.subs) {
+                            if (!sub.chainId || typeof sub.chainIndex !== 'number') continue;
                             const tokenCut = sub.clean ? segCutByFold.get(foldClientSearch(sub.clean)) : undefined;
                             const effectiveTimed: WordTiming | undefined =
                               sub.timed ||
                               (tokenCut
                                 ? { word: sub.display, start: tokenCut.startSec, end: tokenCut.endSec }
                                 : undefined);
-                            const isWordActive =
-                              Boolean(effectiveTimed) &&
-                              Boolean(resolvedAudioSrc) &&
-                              segIsLoadedAudio &&
-                              curTime >= effectiveTimed!.start &&
-                              curTime <= effectiveTimed!.end;
-                            const isCutPlaying = Boolean(tokenCut && activePlayback?.attestation.id === tokenCut.id);
-                            const wordPct =
-                              isWordActive && effectiveTimed
-                                ? Math.max(
-                                    0,
-                                    Math.min(
-                                      100,
-                                      ((curTime - effectiveTimed.start) /
-                                        Math.max(0.05, effectiveTimed.end - effectiveTimed.start)) *
-                                        100,
-                                    ),
-                                  )
-                                : 0;
-                            return (
-                              <button
-                                key={t.key}
-                                type="button"
-                                onClick={() => void handleTokenClick(sub.display, seg, effectiveTimed)}
-                                title={
-                                  tokenCut
-                                    ? `Saved cut (${tokenCut.startSec.toFixed(2)}s–${tokenCut.endSec.toFixed(2)}s) · Click to jump & inspect`
-                                    : effectiveTimed
-                                      ? `${effectiveTimed.start.toFixed(2)}s–${effectiveTimed.end.toFixed(2)}s · Click to jump & inspect`
-                                      : 'Click to inspect & jump to segment'
-                                }
-                                className={`relative overflow-hidden px-1 rounded transition-all duration-100 cursor-pointer ${
-                                  isWordActive || isCutPlaying
-                                    ? `bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0B3F4C] dark:text-white font-semibold ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8] shadow-sm ${
-                                        playing || isCutPlaying ? 'scale-[1.04] animate-word-pulse' : ''
-                                      }`
-                                    : isUncertain
-                                      ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
-                                      : tokenCut
-                                        ? 'underline decoration-dotted decoration-[#0F5C6E]/70 dark:decoration-[#38BDF8]/70 underline-offset-4 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
-                                        : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
-                                }`}
-                              >
-                                {isWordActive && (
-                                  <span
-                                    className={`pointer-events-none absolute inset-y-0 ${
-                                      isHebSeg ? 'right-0' : 'left-0'
-                                    } bg-[#0F5C6E]/30 dark:bg-[#38BDF8]/35 transition-[width] duration-75`}
-                                    style={{ width: `${wordPct}%` }}
-                                  />
-                                )}
-                                <span className="relative">{sub.display}</span>
-                              </button>
+                            const karaoke = computeWordKaraokeState(
+                              curTime,
+                              effectiveTimed?.start,
+                              effectiveTimed?.end,
+                              Boolean(effectiveTimed) && Boolean(resolvedAudioSrc) && segIsLoadedAudio,
                             );
+                            const isCutPlaying = Boolean(tokenCut && activePlayback?.attestation.id === tokenCut.id);
+                            const inst = isCutPlaying ? 1 : karaoke.active ? karaoke.intensity : 0;
+                            if (inst > 0) {
+                              const prev = activeChains.get(sub.chainId);
+                              if (!prev || sub.chainIndex > prev.maxActiveIdx) {
+                                activeChains.set(sub.chainId, {
+                                  maxActiveIdx: sub.chainIndex,
+                                  intensity: Math.max(prev?.intensity ?? 0, inst),
+                                });
+                              } else {
+                                prev.intensity = Math.max(prev.intensity, inst);
+                              }
+                            }
                           }
+                        }
+                      }
 
+                      const renderTokenGroup = (group: DisplayTokenGroup) => {
+                        if (group.isStandalonePunct) {
                           return (
-                            <span key={t.key} className="inline-flex items-baseline">
-                              {subTokens.map((sub, sIdx) => {
-                                const isUncertain = sub.display.includes('[?]');
-                                const tokenCut = sub.clean ? segCutByFold.get(foldClientSearch(sub.clean)) : undefined;
-                                const effectiveTimed: WordTiming | undefined =
-                                  sub.timed ||
-                                  (tokenCut
-                                    ? { word: sub.display, start: tokenCut.startSec, end: tokenCut.endSec }
-                                    : undefined);
-                                const isSubActive =
-                                  Boolean(effectiveTimed) &&
-                                  Boolean(resolvedAudioSrc) &&
-                                  segIsLoadedAudio &&
-                                  curTime >= effectiveTimed!.start &&
-                                  curTime <= effectiveTimed!.end;
-                                const isCutPlaying = Boolean(tokenCut && activePlayback?.attestation.id === tokenCut.id);
-                                const subPct =
-                                  isSubActive && effectiveTimed
-                                    ? Math.max(
-                                        0,
-                                        Math.min(
-                                          100,
-                                          ((curTime - effectiveTimed.start) /
-                                            Math.max(0.05, effectiveTimed.end - effectiveTimed.start)) *
-                                            100,
-                                        ),
-                                      )
-                                    : 0;
-                                return (
-                                  <span key={`${t.key}-h-${sIdx}`} className="inline-flex items-baseline">
-                                    {sIdx > 0 && (
-                                      <span className="text-[#8A867C] select-none px-0">-</span>
-                                    )}
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleTokenClick(sub.display, seg, effectiveTimed)}
-                                      title={
-                                        tokenCut
-                                          ? `Saved cut "${sub.clean || sub.display}" (${tokenCut.startSec.toFixed(2)}s–${tokenCut.endSec.toFixed(2)}s) · Click to jump & inspect`
-                                          : effectiveTimed
-                                            ? `${sub.clean || sub.display} (${effectiveTimed.start.toFixed(2)}s–${effectiveTimed.end.toFixed(2)}s) · Click to jump & inspect`
-                                            : `Inspect "${sub.clean || sub.display}" (part of ${t.text})`
-                                      }
-                                      className={`relative overflow-hidden px-0.5 rounded transition-all duration-100 cursor-pointer ${
-                                        isSubActive || isCutPlaying
-                                          ? `bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0B3F4C] dark:text-white font-semibold ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8] shadow-sm ${
-                                              playing || isCutPlaying ? 'scale-[1.04] animate-word-pulse' : ''
-                                            }`
-                                          : isUncertain
-                                            ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
-                                            : tokenCut
-                                              ? 'underline decoration-dotted decoration-[#0F5C6E]/70 dark:decoration-[#38BDF8]/70 underline-offset-4 hover:bg-[#0F5C6E]/15 dark:hover:bg-[#38BDF8]/20 text-[#171614] dark:text-[#ECEEEB]'
-                                              : 'hover:bg-[#0F5C6E]/15 dark:hover:bg-[#38BDF8]/20 text-[#171614] dark:text-[#ECEEEB]'
-                                      }`}
-                                    >
-                                      {isSubActive && (
-                                        <span
-                                          className={`pointer-events-none absolute inset-y-0 ${
-                                            isHebSeg ? 'right-0' : 'left-0'
-                                          } bg-[#0F5C6E]/30 dark:bg-[#38BDF8]/35 transition-[width] duration-75`}
-                                          style={{ width: `${subPct}%` }}
-                                        />
-                                      )}
-                                      <span className="relative">{sub.display}</span>
-                                    </button>
-                                  </span>
-                                );
-                              })}
+                            <span className="text-[#8A867C] select-none px-0.5">
+                              {group.rawText}
                             </span>
                           );
-                        })}
-                      </div>
+                        }
+                        const subTokens = group.subs;
+                        if (
+                          subTokens.length === 1 &&
+                          !subTokens[0].separatorBefore &&
+                          !subTokens[0].separatorAfter
+                        ) {
+                          const sub = subTokens[0];
+                          const isUncertain = group.rawText.includes('[?]');
+                          const tokenCut = sub.clean ? segCutByFold.get(foldClientSearch(sub.clean)) : undefined;
+                          const effectiveTimed: WordTiming | undefined =
+                            sub.timed ||
+                            (tokenCut
+                              ? { word: sub.display, start: tokenCut.startSec, end: tokenCut.endSec }
+                              : undefined);
+                          const karaoke = computeWordKaraokeState(
+                            curTime,
+                            effectiveTimed?.start,
+                            effectiveTimed?.end,
+                            Boolean(effectiveTimed) && Boolean(resolvedAudioSrc) && segIsLoadedAudio,
+                          );
+                          const isCutPlaying = Boolean(tokenCut && activePlayback?.attestation.id === tokenCut.id);
+                          const chainInfo = sub.chainId ? activeChains.get(sub.chainId) : undefined;
+                          const isPriorInChain = Boolean(
+                            chainInfo && typeof sub.chainIndex === 'number' && chainInfo.maxActiveIdx > sub.chainIndex,
+                          );
+                          const showGlow = isPriorInChain || karaoke.active || isCutPlaying;
+                          const glowIntensity = isCutPlaying
+                            ? 1
+                            : isPriorInChain
+                              ? Math.max(chainInfo!.intensity, karaoke.intensity)
+                              : karaoke.intensity;
+                          const sweepProgress = isPriorInChain
+                            ? 1
+                            : isCutPlaying
+                              ? Math.max(0, Math.min(1, activePlayback?.progress ?? 1))
+                              : karaoke.progress;
+                          return (
+                            <button
+                              type="button"
+                              dir={sub.dir}
+                              onClick={() => void handleTokenClick(sub.display, seg, effectiveTimed)}
+                              title={
+                                tokenCut
+                                  ? `Saved cut (${tokenCut.startSec.toFixed(2)}s–${tokenCut.endSec.toFixed(2)}s) · Click to view cuts & inspect`
+                                  : effectiveTimed
+                                    ? `${effectiveTimed.start.toFixed(2)}s–${effectiveTimed.end.toFixed(2)}s · Click to jump & inspect`
+                                    : 'Click to inspect & jump to segment'
+                              }
+                              className={`inline-block relative align-baseline px-1 rounded transition-colors duration-150 cursor-pointer ${
+                                showGlow
+                                  ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
+                                  : isUncertain
+                                    ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
+                                    : tokenCut
+                                      ? 'underline decoration-dotted decoration-[#0F5C6E]/80 dark:decoration-[#38BDF8]/80 underline-offset-4 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
+                                      : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
+                              }`}
+                            >
+                              {showGlow && (
+                                <span
+                                  className="pointer-events-none absolute inset-0"
+                                  style={{ opacity: glowIntensity }}
+                                >
+                                  <span
+                                    className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8] rounded-full"
+                                    style={{
+                                      transform: `scaleX(${sweepProgress})`,
+                                      transformOrigin: sub.dir === 'rtl' ? 'right center' : 'left center',
+                                      willChange: 'transform',
+                                    }}
+                                  />
+                                </span>
+                              )}
+                              <span className="relative">{sub.display}</span>
+                            </button>
+                          );
+                        }
+
+                        // Multi-part or hyphen-attached complex (e.g. g-bet-mədraš or ה-əlha):
+                        // whenever part N is active, all preceding parts (0..N-1) and their connecting '-' stay lit together.
+                        const subStates = subTokens.map((sub) => {
+                          const tokenCut = sub.clean ? segCutByFold.get(foldClientSearch(sub.clean)) : undefined;
+                          const effectiveTimed: WordTiming | undefined =
+                            sub.timed ||
+                            (tokenCut
+                              ? { word: sub.display, start: tokenCut.startSec, end: tokenCut.endSec }
+                              : undefined);
+                          const karaoke = computeWordKaraokeState(
+                            curTime,
+                            effectiveTimed?.start,
+                            effectiveTimed?.end,
+                            Boolean(effectiveTimed) && Boolean(resolvedAudioSrc) && segIsLoadedAudio,
+                          );
+                          const isCutPlaying = Boolean(tokenCut && activePlayback?.attestation.id === tokenCut.id);
+                          return { sub, tokenCut, effectiveTimed, karaoke, isCutPlaying };
+                        });
+
+                        const groupDir = group.dir === 'neutral' ? segBaseDir : group.dir;
+                        return (
+                          <span dir={groupDir} className="inline-flex items-baseline whitespace-nowrap">
+                            {subStates.map(({ sub, tokenCut, effectiveTimed, karaoke, isCutPlaying }, sIdx) => {
+                              const isUncertain = sub.display.includes('[?]');
+                              const chainInfo = sub.chainId ? activeChains.get(sub.chainId) : undefined;
+                              const cIdx = typeof sub.chainIndex === 'number' ? sub.chainIndex : sIdx;
+                              const isPriorInChain = Boolean(chainInfo && chainInfo.maxActiveIdx > cIdx);
+                              const showGlow = isPriorInChain || karaoke.active || isCutPlaying;
+                              const glowIntensity = isCutPlaying
+                                ? 1
+                                : isPriorInChain
+                                  ? Math.max(chainInfo!.intensity, karaoke.intensity)
+                                  : karaoke.intensity;
+                              const sweepProgress = isPriorInChain
+                                ? 1
+                                : isCutPlaying
+                                  ? Math.max(0, Math.min(1, activePlayback?.progress ?? 1))
+                                  : karaoke.progress;
+                              const hyphenBeforeLit = Boolean(
+                                sub.separatorBefore && cIdx > 0 && chainInfo && chainInfo.maxActiveIdx >= cIdx,
+                              );
+                              const hyphenAfterLit = Boolean(
+                                sub.separatorAfter && chainInfo && chainInfo.maxActiveIdx > cIdx,
+                              );
+                              return (
+                                <span key={`${group.key}-h-${sIdx}`} className="inline-flex items-baseline">
+                                  {sub.separatorBefore && (
+                                    <span
+                                      className={`relative select-none transition-colors duration-150 ${
+                                        hyphenBeforeLit
+                                          ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
+                                          : 'text-[#8A867C]'
+                                      }`}
+                                    >
+                                      {hyphenBeforeLit && chainInfo && (
+                                        <span
+                                          className="pointer-events-none absolute inset-0"
+                                          style={{ opacity: chainInfo.intensity }}
+                                        >
+                                          <span className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8]" />
+                                        </span>
+                                      )}
+                                      <span className="relative">{sub.separatorBefore}</span>
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    dir={sub.dir}
+                                    onClick={() => void handleTokenClick(sub.display, seg, effectiveTimed)}
+                                    title={
+                                      tokenCut
+                                        ? `Saved cut "${sub.clean || sub.display}" (${tokenCut.startSec.toFixed(2)}s–${tokenCut.endSec.toFixed(2)}s) · Click to view cuts & inspect`
+                                        : effectiveTimed
+                                          ? `${sub.clean || sub.display} (${effectiveTimed.start.toFixed(2)}s–${effectiveTimed.end.toFixed(2)}s) · Click to jump & inspect`
+                                          : `Inspect "${sub.clean || sub.display}" (part of ${group.rawText})`
+                                    }
+                                    className={`inline-block relative align-baseline px-0.5 rounded transition-colors duration-150 cursor-pointer ${
+                                      showGlow
+                                        ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
+                                        : isUncertain
+                                          ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
+                                          : tokenCut
+                                            ? 'underline decoration-dotted decoration-[#0F5C6E]/80 dark:decoration-[#38BDF8]/80 underline-offset-4 hover:bg-[#0F5C6E]/15 dark:hover:bg-[#38BDF8]/20 text-[#171614] dark:text-[#ECEEEB]'
+                                            : 'hover:bg-[#0F5C6E]/15 dark:hover:bg-[#38BDF8]/20 text-[#171614] dark:text-[#ECEEEB]'
+                                    }`}
+                                  >
+                                    {showGlow && (
+                                      <span
+                                        className="pointer-events-none absolute inset-0"
+                                        style={{ opacity: glowIntensity }}
+                                      >
+                                        <span
+                                          className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8] rounded-full"
+                                          style={{
+                                            transform: `scaleX(${sweepProgress})`,
+                                            transformOrigin: sub.dir === 'rtl' ? 'right center' : 'left center',
+                                            willChange: 'transform',
+                                          }}
+                                        />
+                                      </span>
+                                    )}
+                                    <span className="relative">{sub.display}</span>
+                                  </button>
+                                  {sub.separatorAfter && (
+                                    <span
+                                      className={`relative select-none transition-colors duration-150 ${
+                                        hyphenAfterLit
+                                          ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
+                                          : 'text-[#8A867C]'
+                                      }`}
+                                    >
+                                      {hyphenAfterLit && chainInfo && (
+                                        <span
+                                          className="pointer-events-none absolute inset-0"
+                                          style={{ opacity: chainInfo.intensity }}
+                                        >
+                                          <span className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8]" />
+                                        </span>
+                                      )}
+                                      <span className="relative">{sub.separatorAfter}</span>
+                                    </span>
+                                  )}
+                                </span>
+                              );
+                            })}
+                          </span>
+                        );
+                      };
+
+                      return (
+                        <div className="flex items-start justify-between gap-2 group">
+                          <div
+                            dir={segBaseDir}
+                            className={`font-lang-scaled text-[14px] leading-[1.8] flex-1 min-w-0 break-words ${
+                              isHebSeg ? 'text-right' : 'text-left'
+                            }`}
+                          >
+                            {bidiRuns.map((run) => {
+                              if (run.isLineBreak) {
+                                return <br key={run.key} />;
+                              }
+                              const runContent = run.groups.map((group, gIdx) => (
+                                <Fragment key={group.key}>
+                                  {gIdx > 0 && !group.noSpaceBefore ? ' ' : null}
+                                  {renderTokenGroup(group)}
+                                </Fragment>
+                              ));
+                              if (run.dir !== segBaseDir) {
+                                return (
+                                  <Fragment key={run.key}>
+                                    {run.spaceBefore ? ' ' : null}
+                                    {run.leadingPunctBeforeRun ? (
+                                      <span className="text-[#171614] dark:text-[#ECEEEB]">
+                                        {run.leadingPunctBeforeRun}
+                                      </span>
+                                    ) : null}
+                                    <bdi dir={run.dir} className="font-lang">
+                                      {runContent}
+                                    </bdi>
+                                    {run.trailingPunctAfterRun ? (
+                                      <span className="text-[#171614] dark:text-[#ECEEEB]">
+                                        {run.trailingPunctAfterRun}
+                                      </span>
+                                    ) : null}
+                                  </Fragment>
+                                );
+                              }
+                              return (
+                                <Fragment key={run.key}>
+                                  {run.spaceBefore ? ' ' : null}
+                                  {runContent}
+                                </Fragment>
+                              );
+                            })}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingSegId(seg.id);
+                              setEditDraft(structuredClone(seg));
+                              setShowEditDetails(false);
+                              setConfirmDeleteSegId(null);
+                              setConfirmClearTextSegId(null);
+                            }}
+                            title="Edit transcription"
+                            className="p-0.5 text-[#8A867C] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] opacity-60 group-hover:opacity-100 shrink-0 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                        </div>
+                      );
+                    })()
+                  )}
+
                       {inlineTrEdit?.segId === seg.id && inlineTrEdit.lang === 'en' ? (
-                        <div className="flex items-center gap-1.5 text-xs">
-                          <input
+                        <div className="space-y-1 text-xs">
+                          <AutoResizeTextarea
                             value={inlineTrEdit.value}
                             onChange={(e) => setInlineTrEdit({ ...inlineTrEdit, value: e.target.value })}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter') void handleSaveInlineTranslation();
+                              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleSaveInlineTranslation();
+                              }
                               if (e.key === 'Escape') setInlineTrEdit(null);
                             }}
                             autoFocus
                             placeholder="English translation…"
-                            className="flex-1 h-7 px-2 rounded border border-[#0F5C6E] bg-white dark:bg-[#171A1E]"
+                            className="w-full px-2 py-1.5 leading-snug rounded border border-[#0F5C6E] bg-white dark:bg-[#171A1E] focus:outline-none"
                           />
-                          <button
-                            type="button"
-                            onClick={() => void handleSaveInlineTranslation()}
-                            className="h-7 px-2 rounded bg-[#0F5C6E] text-white text-[11px] cursor-pointer"
-                          >
-                            Save
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setInlineTrEdit(null)}
-                            className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
-                          >
-                            Cancel
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveInlineTranslation()}
+                              className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setInlineTrEdit(null)}
+                              className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         </div>
                       ) : seg.en ? (
                         <div className="flex items-start justify-between gap-2 group">
-                          <p className="text-xs text-[#57544C] dark:text-[#9CA3AF] leading-snug flex-1">
+                          <p className="font-lang text-xs text-[#57544C] dark:text-[#9CA3AF] leading-snug whitespace-pre-wrap flex-1">
                             {seg.en}
                           </p>
                           <div className="inline-flex items-center gap-0.5 opacity-60 group-hover:opacity-100 shrink-0">
@@ -2747,39 +3175,44 @@ export function TranscriptsView({
                         </div>
                       ) : null}
                       {inlineTrEdit?.segId === seg.id && inlineTrEdit.lang === 'he' ? (
-                        <div className="flex items-center gap-1.5 text-xs">
-                          <input
+                        <div className="space-y-1 text-xs">
+                          <AutoResizeTextarea
                             dir="rtl"
                             value={inlineTrEdit.value}
                             onChange={(e) => setInlineTrEdit({ ...inlineTrEdit, value: e.target.value })}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter') void handleSaveInlineTranslation();
+                              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleSaveInlineTranslation();
+                              }
                               if (e.key === 'Escape') setInlineTrEdit(null);
                             }}
                             autoFocus
                             placeholder="תרגום עברי…"
-                            className="flex-1 h-7 px-2 font-hebrew rounded border border-[#0F5C6E] bg-white dark:bg-[#171A1E]"
+                            className="w-full px-2 py-1.5 leading-snug font-hebrew text-right rounded border border-[#0F5C6E] bg-white dark:bg-[#171A1E] focus:outline-none"
                           />
-                          <button
-                            type="button"
-                            onClick={() => void handleSaveInlineTranslation()}
-                            className="h-7 px-2 rounded bg-[#0F5C6E] text-white text-[11px] cursor-pointer"
-                          >
-                            Save
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setInlineTrEdit(null)}
-                            className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
-                          >
-                            Cancel
-                          </button>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveInlineTranslation()}
+                              className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setInlineTrEdit(null)}
+                              className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
                         </div>
                       ) : seg.he ? (
                         <div className="flex items-start justify-between gap-2 group">
                           <p
                             dir="rtl"
-                            className="text-xs font-hebrew text-[#0F5C6E] dark:text-[#7DD3FC] leading-snug flex-1"
+                            className="text-xs font-hebrew text-[#0F5C6E] dark:text-[#7DD3FC] leading-snug whitespace-pre-wrap flex-1"
                           >
                             {seg.he}
                           </p>
@@ -2804,93 +3237,7 @@ export function TranscriptsView({
                         </div>
                       ) : null}
 
-                      {/* Playable Precomputed Word Cuts linked to this segment */}
-                      {segCuts.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                          <span className="text-[10px] font-mono uppercase tracking-wider text-[#6C6960] dark:text-[#8E959E] mr-0.5">
-                            Cuts:
-                          </span>
-                          {segCuts.map((cut) => {
-                            const isPlayingThis = activePlayback?.attestation.id === cut.id;
-                            return (
-                              <span
-                                key={cut.id}
-                                className={`inline-flex items-center rounded border text-[11px] overflow-hidden transition-colors ${
-                                  isPlayingThis
-                                    ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E] text-white'
-                                    : 'border-[#0F5C6E]/35 dark:border-[#38BDF8]/35 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/12 text-[#0F5C6E] dark:text-[#38BDF8]'
-                                }`}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => (isPlayingThis ? stopPlayback() : playAttestation(cut))}
-                                  title={`Play exact cut "${cut.target.surface}" (${cut.startSec.toFixed(2)}s–${cut.endSec.toFixed(2)}s)`}
-                                  className="px-1.5 py-0.5 inline-flex items-center gap-1 hover:bg-[#0F5C6E]/15 cursor-pointer"
-                                >
-                                  {isPlayingThis ? (
-                                    <span className="inline-flex items-end gap-[1.5px] h-2.5 w-2.5 shrink-0">
-                                      <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
-                                      <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
-                                      <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
-                                    </span>
-                                  ) : (
-                                    <Play className="w-2.5 h-2.5 fill-current shrink-0" />
-                                  )}
-                                  <span className="font-medium">{cut.target.surface}</span>
-                                  <span className="font-mono text-[9.5px] opacity-80">
-                                    {cut.startSec.toFixed(1)}–{cut.endSec.toFixed(1)}s
-                                  </span>
-                                </button>
-                                {onOpenWordClipAligner && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      onOpenWordClipAligner({
-                                        attestation: cut,
-                                        targetWord: cut.target.surface,
-                                        entryType:
-                                          cut.target.kind === 'root_base' || cut.target.entryId.startsWith('r')
-                                            ? 'root'
-                                            : 'word',
-                                        entryId: cut.target.entryId,
-                                        slotKind: cut.target.kind,
-                                        formKey: cut.target.formKey,
-                                        stemId: cut.target.stemId,
-                                        baseKey: cut.target.baseKey,
-                                        recordingId: cut.recordingId,
-                                        segmentId: cut.segmentId,
-                                        audioFilename: cut.audioFilename || segAudioRef.filename,
-                                        audioUrl: cut.audioUrl || segAudioRef.audioUrl,
-                                        driveFileId: cut.driveFileId || segAudioRef.driveFileId,
-                                        speaker: cut.speaker || seg.sender || selectedRec.speaker || 'Grandma',
-                                        startSec: cut.startSec,
-                                        endSec: cut.endSec,
-                                        contextLd: cut.contextLd || seg.ld,
-                                        contextHe: cut.contextHe || seg.he,
-                                        contextEn: cut.contextEn || seg.en,
-                                      })
-                                    }
-                                    title="Trim or edit this saved cut"
-                                    className="px-1 py-0.5 border-l border-current/20 hover:bg-[#0F5C6E]/15 cursor-pointer"
-                                  >
-                                    <Scissors className="w-2.5 h-2.5" />
-                                  </button>
-                                )}
-                                {deleteAttestation && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void deleteAttestation(cut.id)}
-                                    title={`Delete saved cut "${cut.target.surface}"`}
-                                    className="px-1 py-0.5 border-l border-current/20 hover:bg-red-500/20 hover:text-red-500 cursor-pointer"
-                                  >
-                                    <X className="w-2.5 h-2.5" />
-                                  </button>
-                                )}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      )}
+                      {/* Cuts are shown in the Right Word Inspector when clicking a word */}
 
                       {/* Inline Word-Timestamp ("Stamps") Editor — Edit, Shift, Waveform-Align, Add, AI-Align, or Delete */}
                       {stampsSegId === seg.id && (
@@ -3223,8 +3570,6 @@ export function TranscriptsView({
                           </div>
                         </div>
                       )}
-                    </>
-                  )}
                 </div>
               );
             })}
@@ -3236,20 +3581,28 @@ export function TranscriptsView({
             const inspectedFold = foldClientSearch(inspected.token);
             const matchedEntryIds = new Set(inspected.matches.map((m) => m.entryId));
             const segAllCuts = getCutsForSegment(selectedRec.id, inspected.seg.id, inspectedRef.filename);
-            const isNarrowStamp =
-              inspected.endSec > inspected.startSec && inspected.endSec - inspected.startSec < 12;
+            const hasExactWordSpan =
+              inspected.endSec > inspected.startSec && inspected.endSec - inspected.startSec < 4.5;
+            const segTokenFolds = new Set(
+              splitSentenceForTimingOrIgt(inspected.seg.ld || '')
+                .map((tok) => foldClientSearch(tok.replace(/^[,.;:!?()[\]"'״׳—–]+|[,.;:!?()[\]"'״׳—–]+$/g, '')))
+                .filter(Boolean),
+            );
 
-            // Match exact surface cuts AND sibling cuts in the same segment (e.g. "axnan" saved on w0385 when inspecting "axni")
+            // Match ONLY cuts for the selected word: exact surface match, OR a genuine mislabeled sibling
+            // (same Glossary entry or real overlapping time span — never unrelated neighbor words like yāle).
             const segSiblingCuts = segAllCuts
               .filter((c) => {
-                if (foldClientSearch(c.target.surface) === inspectedFold) return true;
-                if (matchedEntryIds.has(c.target.entryId)) return true;
-                if (
-                  isNarrowStamp &&
-                  c.endSec >= inspected.startSec - 1.5 &&
-                  c.startSec <= inspected.endSec + 1.5
-                ) {
-                  return true;
+                const cFold = foldClientSearch(c.target.surface);
+                if (cFold === inspectedFold) return true;
+                const overlap = Math.max(0, Math.min(c.endSec, inspected.endSec) - Math.max(c.startSec, inspected.startSec));
+                const minSpan = Math.max(0.05, Math.min(c.endSec - c.startSec, inspected.endSec - inspected.startSec));
+                const overlapRatio = hasExactWordSpan ? overlap / minSpan : 0;
+                if (hasExactWordSpan && overlapRatio >= 0.45) return true;
+                if (matchedEntryIds.has(c.target.entryId)) {
+                  // Only treat as sibling mislabel (e.g. axnan -> axni) if it overlaps OR its label isn't another word in this segment
+                  if (hasExactWordSpan) return overlapRatio >= 0.2;
+                  return !segTokenFolds.has(cFold);
                 }
                 return false;
               })
@@ -3281,7 +3634,7 @@ export function TranscriptsView({
                   <div>
                     <div
                       dir="auto"
-                      className="text-base font-semibold text-[#171614] dark:text-white"
+                      className="font-lang text-base font-semibold text-[#171614] dark:text-white"
                     >
                       {inspected.token}
                     </div>

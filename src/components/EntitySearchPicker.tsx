@@ -60,9 +60,9 @@ export const EntitySearchPicker: React.FC<EntitySearchPickerProps> = ({
             >
               <div className="min-w-0 flex items-center gap-2">
                 <span
-                  className={`font-semibold text-xs ${
+                  className={`font-lang font-semibold text-[13px] ${
                     ref.targetType === 'root'
-                      ? 'font-mono text-[#0F5C6E] dark:text-[#38BDF8]'
+                      ? 'tracking-wide text-[#0F5C6E] dark:text-[#38BDF8]'
                       : 'text-[#171614] dark:text-white'
                   }`}
                 >

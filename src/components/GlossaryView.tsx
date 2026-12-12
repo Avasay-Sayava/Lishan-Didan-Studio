@@ -779,7 +779,7 @@ export function GlossaryView({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-baseline gap-1.5">
-                        <span className="font-semibold text-[13.5px] text-[#171614] dark:text-white truncate">
+                        <span className="font-lang font-semibold text-[14px] text-[#171614] dark:text-white truncate">
                           {w.word}
                         </span>
                         <span className="text-[11px] text-[#6C6960] dark:text-[#8E959E] truncate">
@@ -859,7 +859,7 @@ export function GlossaryView({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-baseline gap-1.5">
-                        <span className="font-mono font-semibold text-[13.5px] text-[#171614] dark:text-white">
+                        <span className="font-lang tracking-wide font-semibold text-[14px] text-[#171614] dark:text-white">
                           {r.root}
                         </span>
                         {stemLabels && (
@@ -1080,7 +1080,7 @@ export function GlossaryView({
                               placeholder="e.g. āna, bēla, +arʾa"
                               className={`relative w-full h-9 px-2.5 text-base font-semibold rounded border bg-white/90 dark:bg-[#171A1E]/90 focus:outline-none focus:border-[#0F5C6E] transition-all ${
                                 activeHead
-                                  ? 'border-[#0F5C6E] dark:border-[#38BDF8] animate-word-pulse'
+                                  ? 'border-[#0F5C6E] dark:border-[#38BDF8]'
                                   : 'border-[#D8D4C8] dark:border-[#2C323B]'
                               }`}
                             />
@@ -1098,7 +1098,7 @@ export function GlossaryView({
                                 title={`Play "${att.target.surface}" (${att.speaker}, ${att.startSec.toFixed(2)}s–${att.endSec.toFixed(2)}s)`}
                                 className={`h-9 px-2 rounded border inline-flex items-center gap-1 text-xs font-mono shrink-0 cursor-pointer transition-all ${
                                   isThisPlaying
-                                    ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white animate-word-pulse'
+                                    ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
                                     : 'border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10'
                                 }`}
                               >
@@ -1399,7 +1399,7 @@ export function GlossaryView({
                                 key={`${fKey}-${idx}`}
                                 className={`relative overflow-hidden inline-flex items-center gap-1 px-2 py-0.5 rounded border transition-all ${
                                   isFormPlaying
-                                    ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12 animate-word-pulse'
+                                    ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12'
                                     : 'border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#181B20]'
                                 }`}
                               >
@@ -1409,7 +1409,7 @@ export function GlossaryView({
                                     style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
                                   />
                                 )}
-                                <span className="relative font-medium text-[#171614] dark:text-white">{surface}</span>
+                                <span className="relative font-lang font-medium text-[13px] text-[#171614] dark:text-white">{surface}</span>
                                 {formAtts.length > 0 && (
                                   <button
                                     type="button"
@@ -1729,9 +1729,9 @@ export function GlossaryView({
                                 setDirty(true);
                               }}
                               placeholder="e.g. ∅-d-y, +r-x-š, h-w-y/∅"
-                              className={`relative w-full h-9 px-2.5 text-base font-mono font-semibold rounded border bg-white/90 dark:bg-[#171A1E]/90 ${
+                              className={`relative w-full h-9 px-2.5 text-base font-lang tracking-wide font-semibold rounded border bg-white/90 dark:bg-[#171A1E]/90 ${
                                 isRootPlaying
-                                  ? 'border-[#0F5C6E] dark:border-[#38BDF8] animate-word-pulse'
+                                  ? 'border-[#0F5C6E] dark:border-[#38BDF8]'
                                   : 'border-[#D8D4C8] dark:border-[#2C323B]'
                               }`}
                             />
@@ -1747,7 +1747,7 @@ export function GlossaryView({
                               title={`Play cut "${bestRootCut.target.surface}" (${bestRootCut.speaker}, ${bestRootCut.startSec.toFixed(2)}s–${bestRootCut.endSec.toFixed(2)}s)`}
                               className={`h-9 px-2 rounded border inline-flex items-center gap-1 text-xs font-mono shrink-0 cursor-pointer transition-all ${
                                 isRootPlaying
-                                  ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white animate-word-pulse'
+                                  ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
                                   : 'border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10'
                               }`}
                             >

@@ -34,6 +34,7 @@ import {
   encodeSliceUnderLimit,
   encodeWholeBufferUnderLimit,
   MAX_AI_AUDIO_BYTES,
+  refineWordCutToAudioBuffer,
   wavFilenameFor,
 } from './audioSlice';
 
@@ -377,6 +378,8 @@ export const api = {
   ) => localStore.updateWhatsAppMessage(id, patch),
   deleteWhatsAppMessage: (id: string) => localStore.deleteWhatsAppMessage(id),
   clearWhatsAppChat: () => localStore.clearWhatsAppChat(),
+  deleteWhatsAppMonth: (month: string, options?: { deleteMessages?: boolean; deleteRecordings?: boolean }) =>
+    localStore.deleteWhatsAppMonth(month, options),
   resetWhatsAppAnalysis: (month?: string) => localStore.resetWhatsAppAnalysis(month),
   relinkWhatsAppAudio: () => localStore.relinkWhatsAppAudio(),
   linkAudioToWhatsAppMessage: (msgId: string, audioFilename: string, recordingId?: string, segmentId?: string) =>
@@ -643,13 +646,37 @@ export const api = {
       };
     };
 
+    const refineMatches = async (
+      matches: WordBoundaryMatch[],
+      knownBuf?: AudioBuffer,
+    ): Promise<WordBoundaryMatch[]> => {
+      if (!matches.length) return matches;
+      let buf = knownBuf;
+      if (!buf) {
+        try {
+          buf = await decodeAudioBlobCached(payload.file, origName);
+        } catch {
+          return matches;
+        }
+      }
+      return matches.map((m) => {
+        const refined = refineWordCutToAudioBuffer(buf!, m.startSec, m.endSec);
+        return {
+          ...m,
+          startSec: refined.startSec,
+          endSec: refined.endSec,
+        };
+      });
+    };
+
     const hasFocusWindow =
       typeof payload.windowStartSec === 'number' &&
       typeof payload.windowEndSec === 'number' &&
       payload.windowEndSec > payload.windowStartSec;
 
     if (payload.file.size <= MAX_AI_AUDIO_BYTES && !(hasFocusWindow && payload.file.size > 2 * 1024 * 1024)) {
-      return sendSlice(payload.file, origName, 0, payload.durationSec);
+      const res = await sendSlice(payload.file, origName, 0, payload.durationSec);
+      return { ...res, matches: await refineMatches(res.matches || []) };
     }
 
     const buf = await decodeAudioBlobCached(payload.file, origName);
@@ -664,7 +691,8 @@ export const api = {
           `Sliced focused window (${focused.offsetSec.toFixed(1)}s–${(focused.offsetSec + focused.durationSec).toFixed(1)}s, ${(focused.blob.size / 1024).toFixed(0)} KB) to locate "${payload.targetWord}"`,
           { category: 'audio', level: 'info', source: 'ai-locate' },
         );
-        return sendSlice(focused.blob, wavFilenameFor(origName, 'window'), focused.offsetSec, focused.durationSec);
+        const res = await sendSlice(focused.blob, wavFilenameFor(origName, 'window'), focused.offsetSec, focused.durationSec);
+        return { ...res, matches: await refineMatches(res.matches || [], buf) };
       }
     }
 
@@ -674,7 +702,8 @@ export const api = {
     );
     const compact = encodeWholeBufferUnderLimit(buf, MAX_AI_AUDIO_BYTES);
     if (compact) {
-      return sendSlice(compact.blob, wavFilenameFor(origName, 'speech'), 0, compact.durationSec);
+      const res = await sendSlice(compact.blob, wavFilenameFor(origName, 'speech'), 0, compact.durationSec);
+      return { ...res, matches: await refineMatches(res.matches || [], buf) };
     }
 
     // Very long file: scan in 3.5-min overlapping windows and merge matches
@@ -715,7 +744,7 @@ export const api = {
     return {
       provider: lastProvider,
       model: lastModel,
-      matches: deduped,
+      matches: await refineMatches(deduped, buf),
       transcript: transcripts.join(' ') || undefined,
     };
   },
@@ -723,16 +752,34 @@ export const api = {
   aiTimestampTranscript: async (payload: {
     file: File | Blob;
     filename?: string;
-    segments: Array<{ id: string; ld: string; start?: number; end?: number }>;
+    segments: Array<{
+      id: string;
+      ld: string;
+      start?: number;
+      end?: number;
+      anchors?: Array<{ word: string; start: number; end: number }>;
+    }>;
     durationSec?: number;
     provider?: 'gemini' | 'groq';
   }) => {
     const origName = payload.filename || 'clip.mp3';
+    const anchorsBySegId = new Map<string, Array<{ word: string; start: number; end: number }>>();
+    for (const s of payload.segments) {
+      if (s.anchors?.length) {
+        anchorsBySegId.set(s.id, s.anchors);
+      }
+    }
 
     const sendWindow = async (
       blob: Blob,
       fname: string,
-      segs: Array<{ id: string; ld: string; start?: number; end?: number }>,
+      segs: Array<{
+        id: string;
+        ld: string;
+        start?: number;
+        end?: number;
+        anchors?: Array<{ word: string; start: number; end: number }>;
+      }>,
       offsetSec: number,
       durSec?: number,
     ) => {
@@ -747,6 +794,23 @@ export const api = {
           typeof s.end === 'number' && Number.isFinite(s.end)
             ? Number(Math.max(0, s.end - offsetSec).toFixed(2))
             : undefined,
+        anchors: (s.anchors || [])
+          .map((a) => ({
+            word: a.word,
+            start: Number((a.start - offsetSec).toFixed(2)),
+            end: Number((a.end - offsetSec).toFixed(2)),
+          }))
+          .filter(
+            (a) =>
+              a.end > Math.max(0, a.start + 0.02) &&
+              a.start >= -0.05 &&
+              (!durSec || a.start <= durSec + 0.2),
+          )
+          .map((a) => ({
+            ...a,
+            start: Math.max(0, a.start),
+            end: durSec ? Math.min(durSec, Math.max(a.start + 0.04, a.end)) : Math.max(a.start + 0.04, a.end),
+          })),
       }));
       const fd = new FormData();
       fd.append('audio', blob, fname);
@@ -790,10 +854,17 @@ export const api = {
         }
       }
       const shifts: number[] = [];
+      let totalAnchorsApplied = 0;
       const alignedSegs = res.segments.map((seg) => {
         if (!seg.words?.length) return seg;
-        const { words: alignedWords, shiftSec } = alignWordTimingsToAudioBuffer(audioBuf!, seg.words);
+        const segAnchors = anchorsBySegId.get(seg.id);
+        const { words: alignedWords, shiftSec, anchorsApplied } = alignWordTimingsToAudioBuffer(
+          audioBuf!,
+          seg.words,
+          { anchors: segAnchors },
+        );
         if (Math.abs(shiftSec) >= 0.03) shifts.push(shiftSec);
+        totalAnchorsApplied += anchorsApplied;
         if (!alignedWords.length) return seg;
         const nextStart = Number(Math.max(0, alignedWords[0].start).toFixed(2));
         const nextEnd = Number(
@@ -806,11 +877,15 @@ export const api = {
           words: alignedWords,
         };
       });
-      if (shifts.length > 0) {
-        const avgShift = shifts.reduce((a, b) => a + b, 0) / shifts.length;
+      if (shifts.length > 0 || totalAnchorsApplied > 0) {
+        const avgShift = shifts.length ? shifts.reduce((a, b) => a + b, 0) / shifts.length : 0;
         const sign = avgShift >= 0 ? '+' : '';
+        const anchorNote =
+          totalAnchorsApplied > 0
+            ? ` (anchored to ${totalAnchorsApplied} verified cut${totalAnchorsApplied === 1 ? '' : 's'})`
+            : '';
         emitTerminalLog(
-          `Acoustic waveform align shifted AI stamps by ${sign}${avgShift.toFixed(2)}s across ${shifts.length} segment${shifts.length === 1 ? '' : 's'}`,
+          `Acoustic waveform align calibrated AI stamps by ${sign}${avgShift.toFixed(2)}s across ${alignedSegs.length} segment${alignedSegs.length === 1 ? '' : 's'}${anchorNote}`,
           { category: 'audio', level: 'info', source: 'ai-stamp' },
         );
       }
