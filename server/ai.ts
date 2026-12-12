@@ -4,6 +4,7 @@ import type {
   AIProviderId,
   AIProviderStatus,
   AISettings,
+  TimestampedSegmentResult,
   WordBoundaryMatch,
   WordTiming,
 } from '../shared/types.js';
@@ -147,6 +148,21 @@ export function recordAILog(entry: Omit<AILogEntry, 'id' | 'ts'>): AILogEntry {
   };
   aiLogs.unshift(rec);
   if (aiLogs.length > MAX_AI_LOGS) aiLogs.length = MAX_AI_LOGS;
+
+  // Echo every AI activity log directly to the Node.js server terminal
+  const timeStr = rec.ts.slice(11, 19);
+  const durStr = rec.durationMs !== undefined ? ` ${(rec.durationMs / 1000).toFixed(2)}s` : '';
+  const slotStr = rec.keySlot ? ` [${rec.keySlot}]` : '';
+  const modelStr = rec.model ? `/${rec.model}` : '';
+  const labelStr = rec.label ? ` "${rec.label}"` : '';
+  const detailStr = rec.detail ? ` — ${rec.detail}` : '';
+  const line = `[${timeStr}] [AI:${rec.status.toUpperCase()}] ${rec.task} ${rec.provider}${modelStr}${slotStr}${labelStr}${durStr}${detailStr}`;
+  if (rec.status === 'error') {
+    console.error(line);
+  } else {
+    console.log(line);
+  }
+
   return rec;
 }
 
@@ -947,3 +963,237 @@ Return ONLY valid JSON:
     { task: 'locate_word', model, label: `${target} @ ${options.filename || 'clip'}` },
   );
 }
+
+/**
+ * Forced-align / timestamp an EXISTING transcription (1 segment or an entire multi-segment
+ * transcript) against its audio file WITHOUT overwriting the user's carefully transcribed
+ * Naghada Lishan Didan text. Returns exact segment [start, end] + per-word [start, end].
+ */
+export async function timestampExistingTranscript(options: {
+  audioBuffer: Buffer;
+  mimeType: string;
+  filename: string;
+  segments: Array<{ id: string; ld: string; start?: number; end?: number }>;
+  durationSec?: number;
+  provider?: 'gemini' | 'groq';
+  fewShotContext?: string;
+}): Promise<{
+  provider: string;
+  model: string;
+  segments: TimestampedSegmentResult[];
+}> {
+  const validSegs = (options.segments || [])
+    .map((s) => ({
+      id: String(s.id || '').trim(),
+      ld: String(s.ld || '').trim(),
+      start: typeof s.start === 'number' && Number.isFinite(s.start) ? Math.max(0, s.start) : undefined,
+      end: typeof s.end === 'number' && Number.isFinite(s.end) ? Math.max(0, s.end) : undefined,
+    }))
+    .filter((s) => s.id && s.ld);
+
+  if (validSegs.length === 0) {
+    throw new Error('Provide at least one segment with existing transcript text to timestamp.');
+  }
+
+  const maxDur =
+    typeof options.durationSec === 'number' && Number.isFinite(options.durationSec) && options.durationSec > 0
+      ? options.durationSec
+      : undefined;
+
+  const clampTime = (n: number): number => {
+    const safe = Number.isFinite(n) ? Math.max(0, n) : 0;
+    const capped = maxDur ? Math.min(maxDur, safe) : safe;
+    return Number(capped.toFixed(2));
+  };
+
+  const sanitizeWordList = (rawWords: WordTiming[], segText: string, fallbackStart: number, fallbackEnd: number): WordTiming[] => {
+    const refTokens = segText.split(/\s+/).filter(Boolean);
+    const cleaned = (rawWords || [])
+      .filter((w) => w && typeof w.word === 'string' && w.word.trim())
+      .map((w) => {
+        const s = clampTime(Number(w.start));
+        const e = clampTime(Math.max(s + 0.05, Number(w.end)));
+        return {
+          word: w.word.trim(),
+          start: s,
+          end: e,
+          confidence: typeof w.confidence === 'number' && Number.isFinite(w.confidence) ? Number(w.confidence.toFixed(2)) : 0.9,
+        };
+      });
+
+    if (cleaned.length === refTokens.length) {
+      // Preserve exact user spelling on every token while keeping AI's timestamps
+      return cleaned.map((w, i) => ({ ...w, word: refTokens[i] }));
+    }
+    if (cleaned.length > 0) {
+      return alignWordsToReference(cleaned, segText);
+    }
+    // Proportional fallback across segment span if model omitted word array
+    const span = Math.max(0.2, fallbackEnd - fallbackStart);
+    const totalChars = Math.max(1, refTokens.reduce((a, t) => a + t.length, 0));
+    let cur = fallbackStart;
+    return refTokens.map((tok, i) => {
+      const share = span * (tok.length / totalChars);
+      const s = clampTime(cur);
+      const e = i === refTokens.length - 1 ? clampTime(Math.max(s + 0.05, fallbackEnd)) : clampTime(Math.max(s + 0.05, cur + share));
+      cur += share;
+      return { word: tok, start: s, end: e, confidence: 0.6 };
+    });
+  };
+
+  const preferredProvider = options.provider || serverAiSettings.audioProvider || 'gemini';
+  const hasGemini = getEnvKeys(PROVIDERS.gemini.envVar).length > 0;
+  const hasGroq = getEnvKeys(PROVIDERS.groq.envVar).length > 0;
+  const chosenProvider: 'gemini' | 'groq' =
+    preferredProvider === 'groq' && hasGroq ? 'groq' : hasGemini ? 'gemini' : hasGroq ? 'groq' : 'gemini';
+
+  if (chosenProvider === 'groq') {
+    const fullRef = validSegs.map((s) => s.ld).join(' ');
+    const aligned = await transcribeOrAlignAudio({
+      audioBuffer: options.audioBuffer,
+      mimeType: options.mimeType,
+      filename: options.filename,
+      referenceText: fullRef,
+      provider: 'groq',
+      fewShotContext: options.fewShotContext,
+    });
+
+    const allWords = aligned.words || [];
+    let cursor = 0;
+    const out: TimestampedSegmentResult[] = [];
+    for (const seg of validSegs) {
+      const count = seg.ld.split(/\s+/).filter(Boolean).length;
+      const slice = allWords.slice(cursor, cursor + count);
+      cursor += count;
+      const start = slice.length ? clampTime(slice[0].start) : clampTime(seg.start ?? 0);
+      const end = slice.length
+        ? clampTime(Math.max(start + 0.1, slice[slice.length - 1].end))
+        : clampTime(seg.end && seg.end > start ? seg.end : start + 1.5);
+      out.push({
+        id: seg.id,
+        start,
+        end,
+        words: sanitizeWordList(slice, seg.ld, start, end),
+      });
+    }
+    return { provider: 'groq', model: aligned.model, segments: out };
+  }
+
+  // Primary: Gemini multimodal forced alignment (gemini-4-hydrogen)
+  const base64Audio = options.audioBuffer.toString('base64');
+  const model = 'gemini-4-hydrogen';
+
+  const segLines = validSegs
+    .map((s, idx) => {
+      const hint =
+        s.start !== undefined && s.end !== undefined && s.end > s.start
+          ? ` (approx window ${s.start.toFixed(2)}s–${s.end.toFixed(2)}s)`
+          : '';
+      return `${idx + 1}. [id=${s.id}]${hint}: ${s.ld}`;
+    })
+    .join('\n');
+
+  const prompt = `Listen carefully with precise timing to this Naghada Jewish Neo-Aramaic (Lishan Didan) audio recording${
+    maxDur ? ` (total duration: ${maxDur.toFixed(2)}s)` : ''
+  }.
+Your task is FORCED ALIGNMENT (timestamping): align the EXISTING transcript segments below to the exact times they are spoken in the audio.
+
+CRITICAL RULES:
+1. Do NOT rewrite, translate, or alter the spelling of the words in the existing transcript — keep every word token in each segment in the exact order given.
+2. For each segment id, output accurate "start" and "end" times in seconds (0.01s precision) AND a "words" array with exact {"word", "start", "end"} for every word token in that segment.
+3. Timestamps must be monotonically non-decreasing within each segment and stay within the audio duration.
+
+Existing transcript segments to timestamp:
+${segLines}
+
+Return ONLY valid JSON:
+{
+  "segments": [
+    {
+      "id": "segment_id",
+      "start": 0.42,
+      "end": 3.18,
+      "words": [
+        {"word": "exact_token", "start": 0.42, "end": 0.89}
+      ]
+    }
+  ]
+}`;
+
+  return runWithKeyPool(
+    'gemini',
+    async (apiKey) => {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      const resp = await ai.models.generateContent({
+        model,
+        contents: [
+          {
+            inlineData: {
+              mimeType: options.mimeType || 'audio/mpeg',
+              data: base64Audio,
+            },
+          },
+          prompt,
+        ],
+        config: {
+          systemInstruction: buildNaghadaContextPrompt(options.fewShotContext),
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+
+      const parsed = extractJsonFromText<{
+        segments?: Array<{
+          id?: string;
+          start?: number;
+          end?: number;
+          words?: WordTiming[];
+        }>;
+      }>(resp.text || '{}');
+
+      const byId = new Map((parsed.segments || []).map((s) => [String(s.id || '').trim(), s]));
+      const out: TimestampedSegmentResult[] = validSegs.map((orig, idx) => {
+        const hit = byId.get(orig.id) || (parsed.segments || [])[idx];
+        const rawWords = Array.isArray(hit?.words) ? hit.words : [];
+        const rawStart =
+          typeof hit?.start === 'number' && Number.isFinite(hit.start)
+            ? hit.start
+            : rawWords.length
+              ? Number(rawWords[0].start || 0)
+              : orig.start ?? 0;
+        const start = clampTime(rawStart);
+        const rawEnd =
+          typeof hit?.end === 'number' && Number.isFinite(hit.end)
+            ? hit.end
+            : rawWords.length
+              ? Number(rawWords[rawWords.length - 1].end || start + 1)
+              : orig.end && orig.end > start
+                ? orig.end
+                : start + 1.5;
+        const end = clampTime(Math.max(start + 0.1, rawEnd));
+        const words = sanitizeWordList(rawWords, orig.ld, start, end);
+        const finalStart = words.length ? Math.min(start, words[0].start) : start;
+        const finalEnd = words.length ? Math.max(end, words[words.length - 1].end) : end;
+        return {
+          id: orig.id,
+          start: clampTime(finalStart),
+          end: clampTime(Math.max(finalStart + 0.1, finalEnd)),
+          words,
+        };
+      });
+
+      return { provider: 'gemini', model, segments: out };
+    },
+    false,
+    {
+      task: 'timestamp_transcript',
+      model,
+      label: `${validSegs.length} seg(s) @ ${options.filename || 'clip'}`,
+    },
+  );
+}
+

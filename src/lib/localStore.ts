@@ -133,30 +133,242 @@ function extractWaMediaToken(text: string): string {
   return m ? m[1].toUpperCase() : '';
 }
 
-export function extractMonthKey(filename: string, dateStr?: string): string {
+export type ChatDateOrder = 'mdy' | 'dmy';
+
+export interface ParsedWhatsAppMeta {
+  displayText: string;
+  edited: boolean;
+  isMediaOmitted: boolean;
+  omittedKind?: 'audio' | 'image' | 'video' | 'sticker' | 'gif' | 'document' | 'media';
+  isDeleted: boolean;
+  systemNotice?: string;
+}
+
+const BIDI_MARKS_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const WA_MSG_LINE_RE =
+  /^\[?(\d{1,4}[./-]\d{1,2}[./-]\d{2,4}),?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]?\s*(?:[-–—]\s*)?([^:]{1,80}):\s*(.*)$/i;
+const WA_ATTACH_AUDIO_RE =
+  /([A-Za-z0-9_\u0590-\u05ff .()-]+\.(?:opus|ogg|mp3|m4a|wav|webm|aac|flac|wma))/gi;
+
+const WA_EDITED_RE = /\s*(?:<\s*(?:This message was edited|ההודעה הזו נערכה|הודעה זו נערכה)\s*>|\bThis message was edited\b)\s*/gi;
+const WA_MEDIA_OMITTED_RE =
+  /^\s*(?:<\s*(?:Media omitted|המדיה לא נכללה|מדיה הושמטה)\s*>|(?:image|video|audio|sticker|GIF|document|Contact card)\s+omitted|(?:האודיו|התמונה|הסרטון|מדבקה|מסמך|איש קשר)\s+(?:הושמט|הושמטה|לא נכלל|לא נכללה))\s*$/i;
+const WA_MEDIA_OMITTED_INLINE_RE =
+  /\s*(?:<\s*(?:Media omitted|המדיה לא נכללה|מדיה הושמטה)\s*>|\b(?:image|video|audio|sticker|GIF|document|Contact card)\s+omitted\b|(?:האודיו|התמונה|הסרטון|מדבקה|מסמך)\s+(?:הושמט|הושמטה))\s*/gi;
+const WA_DELETED_RE =
+  /^\s*(?:<\s*)?(?:This message was deleted|You deleted this message|הודעה זו נמחקה|מחקת הודעה זו)(?:\s*>)?\.?\s*$/i;
+const WA_SYSTEM_NOTICE_RE =
+  /^\s*(?:Waiting for this message(?:\. This may take a while\.?)?|ממתין להודעה זו\.?|Missed (?:voice|video|group voice|group video) call|שיחה קולית שלא נענתה|שיחת וידאו שלא נענתה|Messages and calls are end-to-end encrypted.*|הודעות ושיחות מוצפנות מקצה לקצה.*|null)\s*$/i;
+const WA_ATTACHED_NOISE_RE =
+  /(?:<\s*attached:\s*[^>]+>|\S+\.(?:opus|ogg|mp3|m4a|wav|webm|aac|flac|wma)\s*(?:\(file attached\)|\(קובץ מצורף\))?|\(file attached\)|\(קובץ מצורף\))/gi;
+
+export function parseWhatsAppMessageMeta(rawText?: string, hasAudioCard = false): ParsedWhatsAppMeta {
+  const cleaned = (rawText || '').replace(BIDI_MARKS_RE, '').trim();
+  if (!cleaned) {
+    return { displayText: '', edited: false, isMediaOmitted: false, isDeleted: false };
+  }
+
+  let edited = false;
+  let text = cleaned.replace(WA_EDITED_RE, () => {
+    edited = true;
+    return '\n';
+  }).trim();
+
+  if (WA_DELETED_RE.test(text)) {
+    return { displayText: '', edited, isMediaOmitted: false, isDeleted: true };
+  }
+
+  let isMediaOmitted = false;
+  let omittedKind: ParsedWhatsAppMeta['omittedKind'];
+
+  const detectKind = (snippet: string): ParsedWhatsAppMeta['omittedKind'] => {
+    const low = snippet.toLowerCase();
+    if (low.includes('audio') || snippet.includes('אודיו')) return 'audio';
+    if (low.includes('image') || snippet.includes('תמונה')) return 'image';
+    if (low.includes('video') || snippet.includes('סרטון')) return 'video';
+    if (low.includes('sticker') || snippet.includes('מדבקה')) return 'sticker';
+    if (low.includes('gif')) return 'gif';
+    if (low.includes('document') || snippet.includes('מסמך')) return 'document';
+    return 'media';
+  };
+
+  if (WA_MEDIA_OMITTED_RE.test(text)) {
+    isMediaOmitted = true;
+    omittedKind = detectKind(text);
+    text = '';
+  } else if (WA_MEDIA_OMITTED_INLINE_RE.test(text)) {
+    WA_MEDIA_OMITTED_INLINE_RE.lastIndex = 0;
+    isMediaOmitted = true;
+    text = text
+      .replace(WA_MEDIA_OMITTED_INLINE_RE, (m) => {
+        if (!omittedKind) omittedKind = detectKind(m);
+        return '\n';
+      })
+      .trim();
+  }
+
+  if (text && WA_SYSTEM_NOTICE_RE.test(text)) {
+    const notice = text.toLowerCase() === 'null' ? 'View-once / omitted media' : text;
+    return {
+      displayText: '',
+      edited,
+      isMediaOmitted: isMediaOmitted || text.toLowerCase() === 'null',
+      omittedKind: omittedKind || (text.toLowerCase() === 'null' ? 'media' : undefined),
+      isDeleted: false,
+      systemNotice: notice,
+    };
+  }
+
+  if (hasAudioCard && text) {
+    text = text.replace(WA_ATTACHED_NOISE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  return {
+    displayText: text,
+    edited,
+    isMediaOmitted,
+    omittedKind,
+    isDeleted: false,
+  };
+}
+
+export function extractAudioIsoDate(filename?: string): { isoDate: string; seq: number } | null {
+  if (!filename) return null;
+  const wa = /(?:PTT|AUD)-(\d{4})(\d{2})(\d{2})-WA(\d+)/i.exec(filename);
+  if (wa) {
+    return { isoDate: `${wa[1]}-${wa[2]}-${wa[3]}`, seq: parseInt(wa[4], 10) || 0 };
+  }
+  const iso = /(\d{4})[-_.](\d{2})[-_.](\d{2})/.exec(filename);
+  if (iso) {
+    const y = parseInt(iso[1], 10);
+    const mo = parseInt(iso[2], 10);
+    const d = parseInt(iso[3], 10);
+    if (y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return { isoDate: `${iso[1]}-${iso[2]}-${iso[3]}`, seq: 0 };
+    }
+  }
+  return null;
+}
+
+export function detectChatDateOrder(dates: string[], audioFilenames?: string[]): ChatDateOrder {
+  let firstGt12 = 0;
+  let secondGt12 = 0;
+  const parsedSlash: Array<{ a: number; b: number; y: number }> = [];
+
+  for (const raw of dates) {
+    const m = /^(\d{1,4})[./-](\d{1,2})[./-](\d{2,4})/.exec((raw || '').trim());
+    if (!m) continue;
+    const p1 = parseInt(m[1], 10);
+    const p2 = parseInt(m[2], 10);
+    const p3 = parseInt(m[3], 10);
+    if (p1 >= 1900) continue; // already ISO YYYY-MM-DD
+    const y = p3 < 100 ? 2000 + p3 : p3;
+    if (p1 > 12 && p2 <= 12) firstGt12++;
+    else if (p2 > 12 && p1 <= 12) secondGt12++;
+    else if (p1 <= 12 && p2 <= 12 && p1 !== p2) parsedSlash.push({ a: p1, b: p2, y });
+  }
+
+  if (secondGt12 > firstGt12) return 'mdy';
+  if (firstGt12 > secondGt12) return 'dmy';
+
+  // Tie-breaker: compare ambiguous dates against known WhatsApp audio dates (PTT-YYYYMMDD)
+  if (audioFilenames?.length && parsedSlash.length) {
+    const audioIsoSet = new Set<string>();
+    for (const af of audioFilenames) {
+      const info = extractAudioIsoDate(af);
+      if (info) audioIsoSet.add(info.isoDate);
+    }
+    if (audioIsoSet.size > 0) {
+      let mdyHits = 0;
+      let dmyHits = 0;
+      for (const p of parsedSlash) {
+        const mdyIso = `${p.y}-${String(p.a).padStart(2, '0')}-${String(p.b).padStart(2, '0')}`;
+        const dmyIso = `${p.y}-${String(p.b).padStart(2, '0')}-${String(p.a).padStart(2, '0')}`;
+        if (audioIsoSet.has(mdyIso)) mdyHits++;
+        if (audioIsoSet.has(dmyIso)) dmyHits++;
+      }
+      if (mdyHits > dmyHits) return 'mdy';
+      if (dmyHits > mdyHits) return 'dmy';
+    }
+  }
+
+  return 'dmy';
+}
+
+export function parseChatIsoDate(
+  dateStr?: string,
+  order: ChatDateOrder = 'dmy',
+): { isoDate: string; month: string; year: number } | null {
+  const s = (dateStr || '').trim();
+  if (!s) return null;
+  const iso = /(\d{4})[-./](\d{1,2})[-./](\d{1,2})/.exec(s);
+  if (iso) {
+    const y = parseInt(iso[1], 10);
+    const mo = parseInt(iso[2], 10);
+    const d = parseInt(iso[3], 10);
+    if (y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      const mm = String(mo).padStart(2, '0');
+      const dd = String(d).padStart(2, '0');
+      return { isoDate: `${y}-${mm}-${dd}`, month: `${y}-${mm}`, year: y };
+    }
+  }
+  const slash = /(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})/.exec(s);
+  if (slash) {
+    const a = parseInt(slash[1], 10);
+    const b = parseInt(slash[2], 10);
+    const rawY = parseInt(slash[3], 10);
+    const y = rawY < 100 ? 2000 + rawY : rawY;
+    let mo: number;
+    let d: number;
+    if (a > 12 && b <= 12) {
+      d = a;
+      mo = b;
+    } else if (b > 12 && a <= 12) {
+      mo = a;
+      d = b;
+    } else if (order === 'mdy') {
+      mo = a;
+      d = b;
+    } else {
+      d = a;
+      mo = b;
+    }
+    if (y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      const mm = String(mo).padStart(2, '0');
+      const dd = String(d).padStart(2, '0');
+      return { isoDate: `${y}-${mm}-${dd}`, month: `${y}-${mm}`, year: y };
+    }
+  }
+  return null;
+}
+
+function normalizeTimeHHMM(timeStr?: string): string {
+  const s = (timeStr || '').trim();
+  if (!s) return '';
+  const m = /(\d{1,2}):(\d{2})(?::\d{2})?\s*([AP]M)?/i.exec(s);
+  if (!m) return '';
+  let h = parseInt(m[1], 10);
+  const min = m[2];
+  const ampm = (m[3] || '').toUpperCase();
+  if (ampm === 'PM' && h < 12) h += 12;
+  if (ampm === 'AM' && h === 12) h = 0;
+  return `${String(h).padStart(2, '0')}:${min}`;
+}
+
+export function extractMonthKey(filename: string, dateStr?: string, order: ChatDateOrder = 'dmy'): string {
   // 1. WhatsApp PTT/AUD filename: PTT-YYYYMMDD-WA####
   const waDate = /(?:PTT|AUD)-(\d{4})(\d{2})\d{2}-WA/i.exec(filename || '');
   if (waDate) return `${waDate[1]}-${waDate[2]}`;
 
-  // 2. Explicit YYYY-MM in text/date
+  // 2. Full parsed date (respecting detected MDY/DMY order)
+  const parsed = parseChatIsoDate(dateStr || '', order);
+  if (parsed) return parsed.month;
+
+  // 3. Explicit YYYY-MM in text/date/filename
   const iso = /(\d{4})[-./](\d{1,2})/.exec(dateStr || filename || '');
   if (iso) {
     const y = parseInt(iso[1], 10);
     const mo = parseInt(iso[2], 10);
-    if (y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12) {
-      return `${y}-${String(mo).padStart(2, '0')}`;
-    }
-  }
-
-  // 3. WhatsApp chat date DD/MM/YYYY or MM/DD/YY
-  const dmy = /(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})/.exec(dateStr || '');
-  if (dmy) {
-    const a = parseInt(dmy[1], 10);
-    const b = parseInt(dmy[2], 10);
-    const rawY = parseInt(dmy[3], 10);
-    const y = rawY < 100 ? 2000 + rawY : rawY;
-    // Prefer DD/MM unless second part > 12
-    const mo = b > 12 && a <= 12 ? a : b;
     if (y >= 2000 && y <= 2099 && mo >= 1 && mo <= 12) {
       return `${y}-${String(mo).padStart(2, '0')}`;
     }
@@ -168,12 +380,6 @@ export function extractMonthKey(filename: string, dateStr?: string): string {
 export function formatMonthTitle(monthKey: string): string {
   return monthKey && monthKey !== 'undated' ? `WhatsApp · ${monthKey}` : 'WhatsApp · Undated';
 }
-
-const BIDI_MARKS_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
-const WA_MSG_LINE_RE =
-  /^\[?(\d{1,4}[./-]\d{1,2}[./-]\d{2,4}),?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]?\s*(?:[-–—]\s*)?([^:]{1,80}):\s*(.*)$/i;
-const WA_ATTACH_AUDIO_RE =
-  /([A-Za-z0-9_\u0590-\u05ff .()-]+\.(?:opus|ogg|mp3|m4a|wav|webm|aac|flac|wma))/gi;
 
 export function isWhatsAppChatText(rawText: string): boolean {
   const sample = (rawText || '').slice(0, 6000).replace(BIDI_MARKS_RE, '');
@@ -190,37 +396,55 @@ export function isWhatsAppChatText(rawText: string): boolean {
 
 export function parseWhatsAppChatMessages(rawText: string): WhatsAppMessage[] {
   const lines = (rawText || '').replace(/\r\n/g, '\n').split('\n');
-  const parsed: WhatsAppMessage[] = [];
+  const rawEntries: Array<{ dateStr: string; timeStr: string; sender: string; body: string }> = [];
 
   for (const rawLine of lines) {
     const line = rawLine.replace(BIDI_MARKS_RE, '');
     const trimmed = line.trim();
     const m = WA_MSG_LINE_RE.exec(trimmed);
     if (m) {
-      const dateStr = m[1];
-      const timeStr = m[2];
-      const sender = m[3].trim();
-      const body = m[4].trim();
-      const parts = dateStr.split(/[./-]/).map((n) => parseInt(n, 10));
-      let year = 0;
-      if (parts[0] >= 1900) year = parts[0];
-      else if (parts[2] !== undefined) year = parts[2] < 100 ? 2000 + parts[2] : parts[2];
-
-      const month = extractMonthKey('', dateStr);
-      parsed.push({
-        id: `wam_${parsed.length + 1}_${dateStr.replace(/\D/g, '')}_${timeStr.replace(/\D/g, '')}`,
-        index: parsed.length,
-        date: dateStr,
-        month,
-        year,
-        time: timeStr,
-        sender,
-        text: body,
+      rawEntries.push({
+        dateStr: m[1],
+        timeStr: m[2],
+        sender: m[3].trim(),
+        body: m[4].trim(),
       });
-    } else if (parsed.length > 0 && trimmed) {
-      parsed[parsed.length - 1].text += '\n' + trimmed;
+    } else if (rawEntries.length > 0 && trimmed) {
+      rawEntries[rawEntries.length - 1].body += '\n' + trimmed;
     }
   }
+
+  const audioHints: string[] = [];
+  for (const e of rawEntries) {
+    WA_ATTACH_AUDIO_RE.lastIndex = 0;
+    const match = WA_ATTACH_AUDIO_RE.exec(e.body);
+    if (match) audioHints.push(basenameOf(match[1]));
+  }
+  const dateOrder = detectChatDateOrder(
+    rawEntries.map((e) => e.dateStr),
+    audioHints,
+  );
+
+  const parsed: WhatsAppMessage[] = rawEntries.map((e, idx) => {
+    const parsedDate = parseChatIsoDate(e.dateStr, dateOrder);
+    const parts = e.dateStr.split(/[./-]/).map((n) => parseInt(n, 10));
+    let year = parsedDate?.year || 0;
+    if (!year) {
+      if (parts[0] >= 1900) year = parts[0];
+      else if (parts[2] !== undefined) year = parts[2] < 100 ? 2000 + parts[2] : parts[2];
+    }
+    const month = parsedDate?.month || extractMonthKey('', e.dateStr, dateOrder);
+    return {
+      id: `wam_${idx + 1}_${e.dateStr.replace(/\D/g, '')}_${e.timeStr.replace(/\D/g, '')}`,
+      index: idx,
+      date: e.dateStr,
+      month,
+      year,
+      time: e.timeStr,
+      sender: e.sender,
+      text: e.body,
+    };
+  });
 
   for (const msg of parsed) {
     WA_ATTACH_AUDIO_RE.lastIndex = 0;
@@ -228,7 +452,7 @@ export function parseWhatsAppChatMessages(rawText: string): WhatsAppMessage[] {
     if (match) {
       msg.audioFilename = basenameOf(match[1]);
       if (msg.month === 'undated') {
-        msg.month = extractMonthKey(msg.audioFilename, msg.date);
+        msg.month = extractMonthKey(msg.audioFilename, msg.date, dateOrder);
       }
       if (!msg.year) {
         const ym = /(?:PTT|AUD)-(\d{4})\d{4}-WA/i.exec(msg.audioFilename);
@@ -477,6 +701,18 @@ class LocalStudioStore {
       this.state = emptyWorkspace();
     }
     this.loaded = true;
+    // Auto-repair MDY/DMY dates & link <Media omitted> messages to local/Drive voice notes on boot
+    if (this.state.whatsappMessages.length > 0) {
+      try {
+        const storedAudioKeys = await idbGetAllKeys(STORE_AUDIO);
+        const changed = this.relinkWhatsAppMessagesToTranscripts(storedAudioKeys);
+        if (changed > 0) {
+          await this.persist();
+        }
+      } catch {
+        // non-fatal on boot
+      }
+    }
     return this.state;
   }
 
@@ -1519,7 +1755,7 @@ class LocalStudioStore {
 
     await flushBatch();
     options?.onProgress?.(audioFiles.length, audioFiles.length);
-    this.relinkWhatsAppMessagesToTranscripts();
+    this.relinkWhatsAppMessagesToTranscripts(Array.from(existingKeys));
     this.syncSpeakersFromCorpus();
     this.state.dirtyCount++;
     await this.persist();
@@ -1869,25 +2105,45 @@ class LocalStudioStore {
     this.state.driveAudioIndex = { ...this.state.driveAudioIndex, ...result.uploadedAudio };
     this.state.dirtyCount = 0;
 
-    // Mark local audio blobs synced with their Drive file IDs
+    // Mark local audio blobs synced with their Drive file IDs in parallel
     const allAudio = await idbGetAll<LocalAudioRecord>(STORE_AUDIO);
+    const audioUpdates: Promise<void>[] = [];
     for (const a of allAudio) {
       const hit = result.uploadedAudio[a.filename];
       if (hit && (a.dirty || a.driveFileId !== hit.fileId)) {
-        await idbPut(STORE_AUDIO, { ...a, driveFileId: hit.fileId, dirty: false });
+        audioUpdates.push(idbPut(STORE_AUDIO, { ...a, driveFileId: hit.fileId, dirty: false }));
       }
     }
+    if (audioUpdates.length > 0) await Promise.all(audioUpdates);
 
-    // Link driveFileIds onto transcripts & attestations
+    // Link driveFileIds onto transcripts (including per-segment WhatsApp clips) & attestations
+    const lookupDriveId = (raw?: string): string | undefined => {
+      if (!raw) return undefined;
+      const cleaned = raw.startsWith('local_audio:') ? raw.slice(12) : raw;
+      const base = basenameOf(cleaned);
+      return this.state.driveAudioIndex[cleaned]?.fileId || (base ? this.state.driveAudioIndex[base]?.fileId : undefined);
+    };
+
     this.state.transcripts = this.state.transcripts.map((tr) => {
-      const fn = tr.local_filename || (tr.audio_url?.startsWith('local_audio:') ? tr.audio_url.slice(12) : '');
-      const hit = fn ? this.state.driveAudioIndex[fn] : undefined;
-      return hit ? { ...tr, driveFileId: hit.fileId } : tr;
+      const recDriveId = lookupDriveId(tr.local_filename || tr.audio_url) || tr.driveFileId;
+      let segChanged = false;
+      const nextSegs = (tr.segments || []).map((seg) => {
+        const segHit =
+          lookupDriveId(seg.local_filename) || lookupDriveId(seg.audio_file) || lookupDriveId(seg.audio_url);
+        if (segHit && seg.driveFileId !== segHit) {
+          segChanged = true;
+          return { ...seg, driveFileId: segHit };
+        }
+        return seg;
+      });
+      if (recDriveId !== tr.driveFileId || segChanged) {
+        return { ...tr, driveFileId: recDriveId, segments: segChanged ? nextSegs : tr.segments };
+      }
+      return tr;
     });
     this.state.attestations = this.state.attestations.map((att) => {
-      const fn = att.audioFilename || (att.audioUrl?.startsWith('local_audio:') ? att.audioUrl.slice(12) : '');
-      const hit = fn ? this.state.driveAudioIndex[fn] : undefined;
-      return hit ? { ...att, driveFileId: hit.fileId } : att;
+      const hitId = lookupDriveId(att.audioFilename || att.audioUrl);
+      return hitId && att.driveFileId !== hitId ? { ...att, driveFileId: hitId } : att;
     });
 
     await this.persist();
@@ -1912,7 +2168,7 @@ class LocalStudioStore {
     this.state.driveAudioIndex = res.audioIndex || {};
     this.state.lastDriveSyncAt = new Date().toISOString();
     this.state.dirtyCount = 0;
-    this.relinkWhatsAppMessagesToTranscripts();
+    this.relinkWhatsAppMessagesToTranscripts(await idbGetAllKeys(STORE_AUDIO).catch(() => [] as string[]));
     this.syncSpeakersFromCorpus();
     await this.persist();
   }
@@ -2454,38 +2710,391 @@ class LocalStudioStore {
     const parsed = this.parseStagingImport(rawText, format);
     const { added, updated } = this.mergeImportedStaging(parsed);
     if (added > 0 || updated > 0) {
+      const keys = await idbGetAllKeys(STORE_AUDIO).catch(() => [] as string[]);
+      this.relinkWhatsAppMessagesToTranscripts(keys);
       this.state.dirtyCount++;
       await this.persist();
     }
     return { added, updated, total: parsed.length, meta: this.getMeta() };
   }
 
-  relinkWhatsAppMessagesToTranscripts(): number {
+  /**
+   * Relink WhatsApp chat messages (including `<Media omitted>` / `<המדיה לא נכללה>`)
+   * to voice-note segments & local/Drive audio files using:
+   *  1. Auto-detected MDY vs DMY date order (fixes 12/4/26 = Dec 4 vs Apr 12)
+   *  2. Explicit audioFilename match
+   *  3. Exact (isoDate, HH:MM, sender?) match from Staging contextMessages / audios
+   *  4. Exact (isoDate, HH:MM) match from TranscriptSegment metadata
+   *  5. Same-calendar-day (YYYY-MM-DD) chronological matching against PTT/AUD-YYYYMMDD-WA#### clips
+   */
+  relinkWhatsAppMessagesToTranscripts(extraAudioKeys: string[] = []): number {
     if (!this.state.whatsappMessages.length) return 0;
-    let linked = 0;
+
+    // Gather all known audio filenames (transcripts + IndexedDB + Drive index + staging)
+    const allAudioNames: string[] = [];
+    for (const k of extraAudioKeys) if (isAudioFilename(k)) allAudioNames.push(basenameOf(k));
+    for (const k of Object.keys(this.state.driveAudioIndex || {})) if (isAudioFilename(k)) allAudioNames.push(basenameOf(k));
+    for (const tr of this.state.transcripts) {
+      if (tr.local_filename) allAudioNames.push(basenameOf(tr.local_filename));
+      for (const seg of tr.segments || []) {
+        for (const c of getSegmentAudioCandidates(seg)) allAudioNames.push(basenameOf(c));
+      }
+    }
+    for (const s of this.state.staging) {
+      for (const af of s.audios || []) allAudioNames.push(basenameOf(af));
+    }
+
+    // Detect consistent MDY vs DMY date order across the chat
+    const dateOrder = detectChatDateOrder(
+      this.state.whatsappMessages.map((m) => m.date),
+      allAudioNames,
+    );
+
+    // Ensure every IndexedDB / Drive WhatsApp PTT/AUD audio file has a monthly transcript segment
+    const touchedMonthlyRecs = new Set<TranscriptRecording>();
+    for (const rawKey of [...extraAudioKeys, ...Object.keys(this.state.driveAudioIndex || {})]) {
+      const fn = basenameOf(rawKey);
+      if (!fn || !isAudioFilename(fn)) continue;
+      const waTok = extractWaMediaToken(fn);
+      if (!waTok) continue;
+      if (this.findMatchingSegment(fn) || this.findMatchingTranscriptIndex(fn) >= 0) continue;
+      const monthKey = extractMonthKey(fn, undefined, dateOrder);
+      const monthRec = this.ensureMonthlyWhatsAppRecording(monthKey);
+      const isoInfo = extractAudioIsoDate(fn);
+      const driveId = this.state.driveAudioIndex[fn]?.fileId || this.state.driveAudioIndex[rawKey]?.fileId;
+      monthRec.segments.push({
+        id: waTok,
+        start: 0,
+        end: 0,
+        date: isoInfo?.isoDate,
+        audio_file: fn,
+        local_filename: fn,
+        audio_url: `local_audio:${fn}`,
+        driveFileId: driveId,
+        ld: '',
+      });
+      touchedMonthlyRecs.add(monthRec);
+    }
+    for (const r of touchedMonthlyRecs) this.sortMonthlySegments(r);
+
+    // Repair message month/year from detected date order
+    let changes = touchedMonthlyRecs.size;
+    const msgIsoDates: Array<string | null> = new Array(this.state.whatsappMessages.length).fill(null);
     for (let i = 0; i < this.state.whatsappMessages.length; i++) {
       const msg = this.state.whatsappMessages[i];
-      if (!msg.audioFilename) continue;
-      const segHit = this.findMatchingSegment(msg.audioFilename);
-      if (segHit) {
-        const rec = this.state.transcripts[segHit.recIdx];
-        const seg = rec.segments[segHit.segIdx];
-        msg.recordingId = rec.id;
-        msg.segmentId = seg.id;
-        // Backfill sender/date/chat context onto the segment if missing
-        if (!seg.sender && msg.sender) seg.sender = msg.sender;
-        if (!seg.date && msg.date) seg.date = `${msg.date} ${msg.time}`.trim();
-        linked++;
-      } else {
-        const recIdx = this.findMatchingTranscriptIndex(msg.audioFilename);
-        if (recIdx >= 0) {
-          msg.recordingId = this.state.transcripts[recIdx].id;
-          msg.segmentId = this.state.transcripts[recIdx].segments[0]?.id;
-          linked++;
+      const parsed = parseChatIsoDate(msg.date, dateOrder);
+      if (parsed) {
+        msgIsoDates[i] = parsed.isoDate;
+        if (msg.month !== parsed.month) {
+          msg.month = parsed.month;
+          changes++;
+        }
+        if (msg.year !== parsed.year) {
+          msg.year = parsed.year;
+          changes++;
+        }
+      } else if (msg.audioFilename) {
+        const audioIso = extractAudioIsoDate(msg.audioFilename);
+        if (audioIso) {
+          msgIsoDates[i] = audioIso.isoDate;
+          const mo = audioIso.isoDate.slice(0, 7);
+          const yr = parseInt(audioIso.isoDate.slice(0, 4), 10);
+          if (msg.month !== mo) {
+            msg.month = mo;
+            changes++;
+          }
+          if (msg.year !== yr) {
+            msg.year = yr;
+            changes++;
+          }
         }
       }
     }
-    return linked;
+
+    // Track used audio clips so we never double-assign the same voice note
+    const usedSegKeys = new Set<string>();
+    const usedFileKeys = new Set<string>();
+    const markUsed = (recId?: string, segId?: string, filename?: string) => {
+      if (recId && segId) usedSegKeys.add(`${recId}::${segId}`);
+      if (filename) {
+        const base = basenameOf(filename).toLowerCase();
+        if (base) usedFileKeys.add(base);
+        const wa = extractWaMediaToken(filename);
+        if (wa) usedFileKeys.add(`wa:${wa}`);
+      }
+    };
+    const isFileUsed = (filename?: string) => {
+      if (!filename) return false;
+      const base = basenameOf(filename).toLowerCase();
+      const wa = extractWaMediaToken(filename);
+      return usedFileKeys.has(base) || Boolean(wa && usedFileKeys.has(`wa:${wa}`));
+    };
+
+    const bindMsgToFilename = (msg: WhatsAppMessage, filenameRaw: string): boolean => {
+      const fn = basenameOf(filenameRaw);
+      if (!fn) return false;
+      let changedLocal = false;
+      if (msg.audioFilename !== fn) {
+        msg.audioFilename = fn;
+        changedLocal = true;
+      }
+      const segHit = this.findMatchingSegment(fn);
+      if (segHit) {
+        const rec = this.state.transcripts[segHit.recIdx];
+        const seg = rec.segments[segHit.segIdx];
+        if (msg.recordingId !== rec.id || msg.segmentId !== seg.id) {
+          msg.recordingId = rec.id;
+          msg.segmentId = seg.id;
+          changedLocal = true;
+        }
+        if (!seg.sender && msg.sender) seg.sender = msg.sender;
+        if (!seg.date && msg.date) seg.date = `${msg.date} ${msg.time}`.trim();
+        markUsed(rec.id, seg.id, fn);
+      } else {
+        const recIdx = this.findMatchingTranscriptIndex(fn);
+        if (recIdx >= 0) {
+          const rec = this.state.transcripts[recIdx];
+          const firstSegId = rec.segments[0]?.id;
+          if (msg.recordingId !== rec.id || msg.segmentId !== firstSegId) {
+            msg.recordingId = rec.id;
+            msg.segmentId = firstSegId;
+            changedLocal = true;
+          }
+          markUsed(rec.id, firstSegId, fn);
+        } else {
+          markUsed(undefined, undefined, fn);
+        }
+      }
+      if (changedLocal) changes++;
+      return true;
+    };
+
+    // Pass 1: Explicit filename match (already attached or previously linked)
+    for (const msg of this.state.whatsappMessages) {
+      if (!msg.audioFilename) continue;
+      bindMsgToFilename(msg, msg.audioFilename);
+    }
+
+    // Pass 2: Exact (isoDate|HH:MM) match from Staging items & contextMessages!
+    const stagingAudioByDateTimeSender = new Map<string, string[]>();
+    const stagingAudioByDateTime = new Map<string, string[]>();
+    const addStagingAudio = (dateRaw?: string, timeRaw?: string, senderRaw?: string, audios?: string[]) => {
+      if (!dateRaw || !timeRaw || !audios?.length) return;
+      const d = parseChatIsoDate(dateRaw, dateOrder);
+      const t = normalizeTimeHHMM(timeRaw);
+      if (!d || !t) return;
+      const dtKey = `${d.isoDate}|${t}`;
+      const listDt = stagingAudioByDateTime.get(dtKey) || [];
+      for (const a of audios) {
+        const b = basenameOf(a);
+        if (b && !listDt.includes(b)) listDt.push(b);
+      }
+      stagingAudioByDateTime.set(dtKey, listDt);
+      if (senderRaw?.trim()) {
+        const dtsKey = `${dtKey}|${senderRaw.trim().toLowerCase()}`;
+        const listDts = stagingAudioByDateTimeSender.get(dtsKey) || [];
+        for (const a of audios) {
+          const b = basenameOf(a);
+          if (b && !listDts.includes(b)) listDts.push(b);
+        }
+        stagingAudioByDateTimeSender.set(dtsKey, listDts);
+      }
+    };
+    for (const item of this.state.staging) {
+      addStagingAudio(item.date, item.time, item.sender, item.audios);
+      for (const cm of item.contextMessages || []) {
+        addStagingAudio(cm.date, cm.time, cm.sender, cm.audios);
+      }
+    }
+
+    for (let i = 0; i < this.state.whatsappMessages.length; i++) {
+      const msg = this.state.whatsappMessages[i];
+      if (msg.audioFilename) continue;
+      const meta = parseWhatsAppMessageMeta(msg.text);
+      if (!meta.isMediaOmitted) continue;
+      const isoDate = msgIsoDates[i];
+      const t = normalizeTimeHHMM(msg.time);
+      if (!isoDate || !t) continue;
+      const candidates =
+        stagingAudioByDateTimeSender.get(`${isoDate}|${t}|${msg.sender.trim().toLowerCase()}`) ||
+        stagingAudioByDateTime.get(`${isoDate}|${t}`);
+      if (candidates?.length) {
+        const pick = candidates.find((c) => !isFileUsed(c)) || candidates[0];
+        if (pick) bindMsgToFilename(msg, pick);
+      }
+    }
+
+    // Build catalog of all remaining unlinked voice-note segments & audio files by date & (date+time)
+    interface VoiceClipCand {
+      filename: string;
+      isoDate: string;
+      timeHHMM: string;
+      seq: number;
+      sender?: string;
+      recId?: string;
+      segId?: string;
+    }
+    const clipsByDateTime = new Map<string, VoiceClipCand[]>();
+    const clipsByIsoDate = new Map<string, VoiceClipCand[]>();
+    const seenClipKey = new Set<string>();
+
+    const registerClip = (cand: VoiceClipCand) => {
+      if (cand.recId && cand.segId && usedSegKeys.has(`${cand.recId}::${cand.segId}`)) return;
+      if (isFileUsed(cand.filename)) return;
+      const dedupeKey = extractWaMediaToken(cand.filename) || cand.filename.toLowerCase();
+      if (seenClipKey.has(dedupeKey)) return;
+      seenClipKey.add(dedupeKey);
+      if (cand.isoDate && cand.timeHHMM) {
+        const k = `${cand.isoDate}|${cand.timeHHMM}`;
+        const arr = clipsByDateTime.get(k) || [];
+        arr.push(cand);
+        clipsByDateTime.set(k, arr);
+      }
+      if (cand.isoDate) {
+        const arr = clipsByIsoDate.get(cand.isoDate) || [];
+        arr.push(cand);
+        clipsByIsoDate.set(cand.isoDate, arr);
+      }
+    };
+
+    for (const tr of this.state.transcripts) {
+      for (const seg of tr.segments || []) {
+        const ref = getSegmentAudioRef(seg, tr);
+        const fn = ref.filename;
+        if (!fn) continue;
+        const audioDate = extractAudioIsoDate(fn);
+        const segParsedDate = parseChatIsoDate(seg.date, dateOrder);
+        const isoDate = audioDate?.isoDate || segParsedDate?.isoDate || '';
+        if (!isoDate) continue;
+        const timeHHMM = normalizeTimeHHMM(seg.date);
+        registerClip({
+          filename: fn,
+          isoDate,
+          timeHHMM,
+          seq: audioDate?.seq ?? 0,
+          sender: seg.sender,
+          recId: tr.id,
+          segId: seg.id,
+        });
+      }
+    }
+
+    // Also include any audio file present in IndexedDB or Drive audio index that isn't in transcripts
+    for (const rawKey of [...extraAudioKeys, ...Object.keys(this.state.driveAudioIndex || {})]) {
+      const fn = basenameOf(rawKey);
+      if (!fn || !isAudioFilename(fn)) continue;
+      const audioDate = extractAudioIsoDate(fn);
+      if (!audioDate) continue;
+      registerClip({
+        filename: fn,
+        isoDate: audioDate.isoDate,
+        timeHHMM: '',
+        seq: audioDate.seq,
+      });
+    }
+
+    // Pass 3: Exact (isoDate + HH:MM) match against segment metadata
+    for (let i = 0; i < this.state.whatsappMessages.length; i++) {
+      const msg = this.state.whatsappMessages[i];
+      if (msg.audioFilename) continue;
+      const meta = parseWhatsAppMessageMeta(msg.text);
+      if (!meta.isMediaOmitted) continue;
+      const isoDate = msgIsoDates[i];
+      const t = normalizeTimeHHMM(msg.time);
+      if (!isoDate || !t) continue;
+      const dtCands = clipsByDateTime.get(`${isoDate}|${t}`);
+      if (!dtCands?.length) continue;
+      const pick = dtCands.find((c) => !isFileUsed(c.filename));
+      if (pick) bindMsgToFilename(msg, pick.filename);
+    }
+
+    // Pass 4: Same-calendar-day chronological matching for remaining `<Media omitted>` messages!
+    const omittedMsgsByDay = new Map<string, Array<{ idx: number; msg: WhatsAppMessage; isExplicitAudio: boolean }>>();
+    for (let i = 0; i < this.state.whatsappMessages.length; i++) {
+      const msg = this.state.whatsappMessages[i];
+      if (msg.audioFilename) continue;
+      const meta = parseWhatsAppMessageMeta(msg.text);
+      if (!meta.isMediaOmitted) continue;
+      // Skip explicit non-audio omitted tags (e.g. "image omitted", "sticker omitted")
+      if (meta.omittedKind && meta.omittedKind !== 'media' && meta.omittedKind !== 'audio') continue;
+      const isoDate = msgIsoDates[i];
+      if (!isoDate) continue;
+      const arr = omittedMsgsByDay.get(isoDate) || [];
+      arr.push({ idx: i, msg, isExplicitAudio: meta.omittedKind === 'audio' });
+      omittedMsgsByDay.set(isoDate, arr);
+    }
+
+    for (const [isoDate, dayMsgs] of omittedMsgsByDay.entries()) {
+      const dayClips = (clipsByIsoDate.get(isoDate) || [])
+        .filter((c) => !isFileUsed(c.filename))
+        .sort((a, b) => a.seq - b.seq || a.filename.localeCompare(b.filename));
+      if (!dayClips.length) continue;
+
+      // Prefer explicit "audio omitted" first, then chronological order
+      const orderedMsgs =
+        dayMsgs.length > dayClips.length
+          ? [
+              ...dayMsgs.filter((m) => m.isExplicitAudio),
+              ...dayMsgs.filter((m) => !m.isExplicitAudio),
+            ]
+          : dayMsgs;
+
+      const pairCount = Math.min(orderedMsgs.length, dayClips.length);
+      for (let p = 0; p < pairCount; p++) {
+        bindMsgToFilename(orderedMsgs[p].msg, dayClips[p].filename);
+      }
+    }
+
+    return changes;
+  }
+
+  async relinkWhatsAppAudio(): Promise<{ linkedChanges: number; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const keys = await idbGetAllKeys(STORE_AUDIO).catch(() => [] as string[]);
+    const linkedChanges = this.relinkWhatsAppMessagesToTranscripts(keys);
+    if (linkedChanges > 0) {
+      this.state.dirtyCount++;
+      await this.persist();
+    }
+    return { linkedChanges, meta: this.getMeta() };
+  }
+
+  async linkAudioToWhatsAppMessage(
+    msgId: string,
+    audioFilename: string,
+    recordingId?: string,
+    segmentId?: string,
+  ): Promise<{ message: WhatsAppMessage; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const idx = this.state.whatsappMessages.findIndex((m) => m.id === msgId);
+    if (idx < 0) throw new Error(`Chat message "${msgId}" not found`);
+    const msg = this.state.whatsappMessages[idx];
+    const fn = basenameOf(audioFilename);
+    let recId = recordingId;
+    let segId = segmentId;
+    if (!recId && fn) {
+      const segHit = this.findMatchingSegment(fn);
+      if (segHit) {
+        recId = this.state.transcripts[segHit.recIdx].id;
+        segId = this.state.transcripts[segHit.recIdx].segments[segHit.segIdx].id;
+      } else {
+        const recIdx = this.findMatchingTranscriptIndex(fn);
+        if (recIdx >= 0) {
+          recId = this.state.transcripts[recIdx].id;
+          segId = this.state.transcripts[recIdx].segments[0]?.id;
+        }
+      }
+    }
+    const updated: WhatsAppMessage = {
+      ...msg,
+      audioFilename: fn || undefined,
+      recordingId: recId,
+      segmentId: segId,
+    };
+    this.state.whatsappMessages[idx] = updated;
+    this.state.dirtyCount++;
+    await this.persist();
+    return { message: updated, meta: this.getMeta() };
   }
 
   private mergeWhatsAppMessages(incoming: WhatsAppMessage[]): number {
@@ -2552,9 +3161,44 @@ class LocalStudioStore {
     }
   }
 
+  async updateWhatsAppMessage(
+    id: string,
+    patch: Partial<Pick<WhatsAppMessage, 'sender' | 'text' | 'date' | 'time' | 'analyzed'>>,
+  ): Promise<{ message: WhatsAppMessage; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const idx = this.state.whatsappMessages.findIndex((m) => m.id === id);
+    if (idx === -1) throw new Error(`Chat message "${id}" not found`);
+    const prev = this.state.whatsappMessages[idx];
+    this.pushUndo(`Edit chat message (${prev.sender})`);
+    const next: WhatsAppMessage = {
+      ...prev,
+      ...(patch.sender !== undefined ? { sender: patch.sender.trim() || prev.sender } : {}),
+      ...(patch.text !== undefined ? { text: patch.text } : {}),
+      ...(patch.date !== undefined ? { date: patch.date } : {}),
+      ...(patch.time !== undefined ? { time: patch.time } : {}),
+      ...(patch.analyzed !== undefined ? { analyzed: patch.analyzed } : {}),
+    };
+    this.state.whatsappMessages[idx] = next;
+    this.state.dirtyCount++;
+    await this.persist();
+    return { message: next, meta: this.getMeta() };
+  }
+
+  async deleteWhatsAppMessage(id: string): Promise<{ ok: boolean; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const target = this.state.whatsappMessages.find((m) => m.id === id);
+    if (!target) return { ok: false, meta: this.getMeta() };
+    this.pushUndo(`Delete chat message (${target.sender})`);
+    this.state.whatsappMessages = this.state.whatsappMessages.filter((m) => m.id !== id);
+    this.state.dirtyCount++;
+    await this.persist();
+    return { ok: true, meta: this.getMeta() };
+  }
+
   async clearWhatsAppChat(): Promise<{ cleared: number; meta: StudioMeta }> {
     await this.ensureLoaded();
     const cleared = this.state.whatsappMessages.length;
+    this.pushUndo(`Clear ${cleared} chat messages`);
     this.state.whatsappMessages = [];
     this.state.dirtyCount++;
     await this.persist();
@@ -2694,7 +3338,7 @@ class LocalStudioStore {
     }
 
     assignCanonicalIds(this.state.roots, this.state.words);
-    this.relinkWhatsAppMessagesToTranscripts();
+    this.relinkWhatsAppMessagesToTranscripts(await idbGetAllKeys(STORE_AUDIO).catch(() => [] as string[]));
     this.syncSpeakersFromCorpus();
     this.state.dirtyCount++;
     await this.persist();
@@ -3340,7 +3984,8 @@ class LocalStudioStore {
     const filtered = msgs.filter((m) => {
       if (payload.month && payload.month !== 'all' && m.month !== payload.month) return false;
       if (m.year && m.year < minYear) return false;
-      return !m.text.includes('<Media omitted>');
+      const meta = parseWhatsAppMessageMeta(m.text);
+      return Boolean(meta.displayText.trim());
     });
 
     const existing = new Set<string>();
@@ -3386,7 +4031,8 @@ class LocalStudioStore {
     };
 
     for (let i = 0; i < filtered.length; i++) {
-      for (const ln of filtered[i].text.split('\n').map((s) => s.trim()).filter(Boolean)) {
+      const cleanedMsg = parseWhatsAppMessageMeta(filtered[i].text).displayText;
+      for (const ln of cleanedMsg.split('\n').map((s) => s.trim()).filter(Boolean)) {
         if (/(file attached|<attached:|מצורף קובץ)/i.test(ln)) continue;
         const pair = /^([^=\-–—:]{2,42})\s*(?:=|:|\s[-–—]\s)\s*(.{1,80})$/.exec(ln);
         if (pair) {
@@ -3590,7 +4236,7 @@ class LocalStudioStore {
       payload.onProgress?.(selectedFiles.length, selectedFiles.length);
     }
 
-    this.relinkWhatsAppMessagesToTranscripts();
+    this.relinkWhatsAppMessagesToTranscripts(await idbGetAllKeys(STORE_AUDIO).catch(() => [] as string[]));
     this.syncSpeakersFromCorpus();
     this.state.dirtyCount++;
     await this.persist();

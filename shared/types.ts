@@ -607,3 +607,23 @@ export interface AILogEntry {
   durationMs?: number;
   detail?: string;
 }
+
+export type TerminalCategory = 'message' | 'ai' | 'sync' | 'job' | 'audio' | 'edit' | 'error';
+
+export interface TerminalMessage {
+  id: string;
+  ts: string;
+  category: TerminalCategory;
+  level: 'info' | 'ok' | 'warn' | 'error';
+  source: string;
+  message: string;
+  detail?: string;
+}
+
+export interface TimestampedSegmentResult {
+  id: string;
+  start: number;
+  end: number;
+  words: WordTiming[];
+}
+

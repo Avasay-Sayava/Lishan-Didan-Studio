@@ -3,7 +3,9 @@ import {
   AudioLines,
   BookmarkPlus,
   Check,
+  Clock,
   Edit3,
+  Eraser,
   FolderOpen,
   Languages,
   Pause,
@@ -32,6 +34,8 @@ import type {
   WordTiming,
 } from '../../shared/types';
 import { api, resolvePlayableAudio } from '../lib/api';
+import { useAudioCuts } from '../lib/audioCutContext';
+import { foldClientSearch } from '../lib/conjugator';
 import { getSegmentAudioRef, isMultiClipRecording, localStore } from '../lib/localStore';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
@@ -48,6 +52,7 @@ interface TranscriptsViewProps {
   onTranscriptSaved: (rec: TranscriptRecording) => void;
   onTranscriptDeleted?: (id: string) => void;
   onIgtSaved: (igt: IgtGloss) => void;
+  onIgtDeleted?: (id: string) => void;
   onAttestationSaved: (att: Attestation) => void;
   onOpenWordClipAligner?: (init: WordClipAlignerInitial) => void;
   onOpenEntry: (type: 'word' | 'root', id: string) => void;
@@ -119,6 +124,7 @@ export function TranscriptsView({
   onTranscriptSaved,
   onTranscriptDeleted,
   onIgtSaved,
+  onIgtDeleted,
   onAttestationSaved,
   onOpenWordClipAligner,
   onOpenEntry,
@@ -148,9 +154,13 @@ export function TranscriptsView({
   });
   const [confirmDeleteRecId, setConfirmDeleteRecId] = useState<string | null>(null);
   const [confirmDeleteSegId, setConfirmDeleteSegId] = useState<string | null>(null);
+  const [confirmClearTextSegId, setConfirmClearTextSegId] = useState<string | null>(null);
+  const [confirmClearAllStamps, setConfirmClearAllStamps] = useState(false);
+  const [confirmDeleteIgtId, setConfirmDeleteIgtId] = useState<string | null>(null);
 
   // Audio deck state
   const audioRef = useRef<HTMLAudioElement>(null);
+  const pendingSeekRef = useRef<{ sec: number; autoplay: boolean } | null>(null);
   const [playing, setPlaying] = useState(false);
   const [curTime, setCurTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -162,6 +172,21 @@ export function TranscriptsView({
   const [timingTokens, setTimingTokens] = useState<string[]>([]);
   const [timingIdx, setTimingIdx] = useState(0);
   const [timingCaptured, setTimingCaptured] = useState<WordTiming[]>([]);
+  const {
+    activePlayback,
+    playAttestation,
+    playSlice,
+    stopPlayback,
+    deleteAttestation,
+    getCutsForSegment,
+    getCutsForSurface,
+  } = useAudioCuts();
+
+  // Inline Word-Timestamp ("Stamps") Editor & AI Timestamping state
+  const [stampsSegId, setStampsSegId] = useState<string | null>(null);
+  const [stampsDraft, setStampsDraft] = useState<WordTiming[]>([]);
+  const [aiStampBusySegId, setAiStampBusySegId] = useState<string | null>(null);
+  const [aiStampAllBusy, setAiStampAllBusy] = useState(false);
 
   // Clicked token inspector
   const [inspected, setInspected] = useState<{
@@ -366,30 +391,88 @@ export function TranscriptsView({
     a.playbackRate = speed;
   }, [speed, resolvedAudioSrc]);
 
-  // Audio loop + time tracking
+  // Audio loop + time tracking + pending seek application
   useEffect(() => {
     const a = audioRef.current;
     if (!a) return;
+    const applyPendingSeek = () => {
+      const pending = pendingSeekRef.current;
+      if (!pending) return;
+      pendingSeekRef.current = null;
+      const target = Math.max(0, pending.sec);
+      try {
+        a.currentTime = target;
+      } catch {
+        // ignore if metadata not fully ready
+      }
+      setCurTime(target);
+      if (pending.autoplay) {
+        void a.play().catch(() => {});
+      }
+    };
     const onTime = () => {
       setCurTime(a.currentTime);
       if (loopSeg && a.currentTime >= loopSeg.end) {
         a.currentTime = loopSeg.start;
       }
     };
-    const onMeta = () => setDuration(a.duration || 0);
+    const onMeta = () => {
+      setDuration(a.duration || 0);
+      applyPendingSeek();
+    };
     const onPlay = () => setPlaying(true);
     const onPause = () => setPlaying(false);
     a.addEventListener('timeupdate', onTime);
     a.addEventListener('loadedmetadata', onMeta);
+    a.addEventListener('canplay', applyPendingSeek);
     a.addEventListener('play', onPlay);
     a.addEventListener('pause', onPause);
     return () => {
       a.removeEventListener('timeupdate', onTime);
       a.removeEventListener('loadedmetadata', onMeta);
+      a.removeEventListener('canplay', applyPendingSeek);
       a.removeEventListener('play', onPlay);
       a.removeEventListener('pause', onPause);
     };
   }, [loopSeg, resolvedAudioSrc]);
+
+  // Smooth 60fps requestAnimationFrame clock while playing for crisp word-by-word karaoke animation
+  useEffect(() => {
+    if (!playing) return;
+    let rafId = 0;
+    const tick = () => {
+      const a = audioRef.current;
+      if (a && !a.paused) {
+        setCurTime(a.currentTime);
+        if (loopSeg && a.currentTime >= loopSeg.end) {
+          a.currentTime = loopSeg.start;
+        }
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [playing, loopSeg]);
+
+  const captureNextWordStamp = () => {
+    if (!timingSegId || !audioRef.current) return;
+    const now = Number(audioRef.current.currentTime.toFixed(2));
+    if (timingIdx < timingTokens.length) {
+      setTimingCaptured((prev) => {
+        const copy = [...prev];
+        if (copy.length > 0 && copy[copy.length - 1].end <= copy[copy.length - 1].start) {
+          copy[copy.length - 1] = { ...copy[copy.length - 1], end: Math.max(now, copy[copy.length - 1].start + 0.08) };
+        } else if (copy.length > 0 && now > copy[copy.length - 1].start + 0.06) {
+          copy[copy.length - 1] = { ...copy[copy.length - 1], end: now };
+        }
+        copy.push({ word: timingTokens[timingIdx], start: now, end: Number((now + 0.35).toFixed(2)) });
+        return copy;
+      });
+      setTimingIdx((i) => i + 1);
+    }
+  };
 
   // Space to play/pause & M-key manual word timing tapper!
   useEffect(() => {
@@ -403,18 +486,7 @@ export function TranscriptsView({
         if (a) a.paused ? void a.play() : a.pause();
       } else if (e.key.toLowerCase() === 'm' && timingSegId && audioRef.current) {
         e.preventDefault();
-        const now = Number(audioRef.current.currentTime.toFixed(2));
-        if (timingIdx < timingTokens.length) {
-          setTimingCaptured((prev) => {
-            const copy = [...prev];
-            if (copy.length > 0 && copy[copy.length - 1].end <= copy[copy.length - 1].start) {
-              copy[copy.length - 1] = { ...copy[copy.length - 1], end: Math.max(now, copy[copy.length - 1].start + 0.08) };
-            }
-            copy.push({ word: timingTokens[timingIdx], start: now, end: now + 0.35 });
-            return copy;
-          });
-          setTimingIdx((i) => i + 1);
-        }
+        captureNextWordStamp();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -427,8 +499,50 @@ export function TranscriptsView({
       onNotify('Attach the local audio file or folder first to play.', 'error');
       return;
     }
-    a.currentTime = Math.max(0, sec);
+    const target = Math.max(0, sec);
+    a.currentTime = target;
+    setCurTime(target);
     void a.play();
+  };
+
+  // Smart jump: jumps audio to sec WITHOUT auto-playing; if already playing, jumps and continues playing!
+  const jumpToWordTime = async (seg: TranscriptSegment, targetSec: number) => {
+    if (!selectedRec) return;
+    const safeSec = Math.max(0, Number.isFinite(targetSec) ? targetSec : 0);
+    const a = audioRef.current;
+    const wasPlaying = Boolean(a && !a.paused && !a.ended);
+    const ref = getSegmentAudioRef(seg, selectedRec);
+
+    if (ref.isSegmentOwn) {
+      const switchingClip = activeSegId !== seg.id || !resolvedAudioSrc;
+      setActiveSegId(seg.id);
+      setActiveSegFilename(ref.filename || seg.id);
+      const url = await resolvePlayableAudio(ref);
+      if (!url) return;
+      if (switchingClip || !a || a.src !== url) {
+        pendingSeekRef.current = { sec: safeSec, autoplay: wasPlaying };
+        setResolvedAudioSrc(url);
+        if (a) {
+          a.src = url;
+          a.playbackRate = speed;
+        }
+        setCurTime(safeSec);
+      } else {
+        a.currentTime = safeSec;
+        setCurTime(safeSec);
+        if (wasPlaying) {
+          void a.play().catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (!a || !resolvedAudioSrc) return;
+    a.currentTime = safeSec;
+    setCurTime(safeSec);
+    if (wasPlaying) {
+      void a.play().catch(() => {});
+    }
   };
 
   const playSegment = async (seg: TranscriptSegment, startOverride?: number) => {
@@ -443,15 +557,20 @@ export function TranscriptsView({
         onNotify(`Audio missing for ${ref.filename || seg.id} — click Link or import folder.`, 'error');
         return;
       }
-      setResolvedAudioSrc(url);
       const a = audioRef.current;
-      if (a) {
-        if (a.src !== url) {
-          a.src = url;
-        }
-        a.currentTime = Math.max(0, targetSec);
+      if (a && a.src !== url) {
+        pendingSeekRef.current = { sec: Math.max(0, targetSec), autoplay: true };
+        setResolvedAudioSrc(url);
+        a.src = url;
         a.playbackRate = speed;
-        void a.play().catch(() => {});
+      } else {
+        setResolvedAudioSrc(url);
+        if (a) {
+          a.currentTime = Math.max(0, targetSec);
+          setCurTime(Math.max(0, targetSec));
+          a.playbackRate = speed;
+          void a.play().catch(() => {});
+        }
       }
       return;
     }
@@ -465,6 +584,12 @@ export function TranscriptsView({
     const rawEnd = timed ? timed.end : seg.end;
     const startSec = typeof rawStart === 'number' && Number.isFinite(rawStart) ? rawStart : 0;
     const endSec = typeof rawEnd === 'number' && Number.isFinite(rawEnd) ? rawEnd : 0;
+
+    // Jump audio to clicked word: continues playing ONLY if already playing, otherwise jumps silently!
+    if (timed || (typeof seg.start === 'number' && Number.isFinite(seg.start))) {
+      void jumpToWordTime(seg, startSec);
+    }
+
     setInspected({ token: clean, seg, startSec, endSec, matches: [], loading: true });
     try {
       const res = await api.lookupToken(clean);
@@ -701,6 +826,263 @@ export function TranscriptsView({
     }
   };
 
+  const handleOpenStampsEditor = (seg: TranscriptSegment) => {
+    if (stampsSegId === seg.id) {
+      setStampsSegId(null);
+      setStampsDraft([]);
+      return;
+    }
+    if (seg.words?.length) {
+      setStampsDraft(structuredClone(seg.words));
+    } else {
+      const toks = (seg.ld || '').split(/\s+/).filter(Boolean);
+      const start = Number.isFinite(seg.start) ? seg.start : 0;
+      const end = Number.isFinite(seg.end) && seg.end > start ? seg.end : start + Math.max(1, toks.length * 0.45);
+      const span = Math.max(0.2, end - start);
+      const totalChars = Math.max(1, toks.reduce((acc, t) => acc + t.length, 0));
+      let cur = start;
+      setStampsDraft(
+        toks.map((tok, i) => {
+          const share = span * (tok.length / totalChars);
+          const s = Number(cur.toFixed(2));
+          const e = i === toks.length - 1 ? Number(Math.max(s + 0.05, end).toFixed(2)) : Number(Math.max(s + 0.05, cur + share).toFixed(2));
+          cur += share;
+          return { word: tok, start: s, end: e };
+        }),
+      );
+    }
+    setStampsSegId(seg.id);
+  };
+
+  const handleSaveStampsEditor = async (segId: string) => {
+    if (!selectedRec) return;
+    setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const cleaned = stampsDraft
+      .map((w) => ({
+        ...w,
+        word: w.word.trim(),
+        start: Number(Math.max(0, Number(w.start) || 0).toFixed(2)),
+        end: Number(Math.max((Number(w.start) || 0) + 0.04, Number(w.end) || 0).toFixed(2)),
+      }))
+      .filter((w) => w.word.length > 0);
+    const nextRec: TranscriptRecording = {
+      ...selectedRec,
+      segments: selectedRec.segments.map((s) =>
+        s.id === segId ? { ...s, words: cleaned.length ? cleaned : undefined } : s,
+      ),
+    };
+    try {
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      setStampsSegId(null);
+      onNotify(
+        cleaned.length
+          ? `Saved ${cleaned.length} word timestamps on ${segId}`
+          : `Cleared all word timestamps on ${segId}`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to save word timestamps', 'error');
+    }
+  };
+
+  const handleClearSegmentStamps = async (segId: string) => {
+    if (!selectedRec) return;
+    setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const nextRec: TranscriptRecording = {
+      ...selectedRec,
+      segments: selectedRec.segments.map((s) => (s.id === segId ? { ...s, words: undefined } : s)),
+    };
+    try {
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      if (stampsSegId === segId) setStampsDraft([]);
+      onNotify(`Cleared word timestamps on ${segId}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not clear timestamps', 'error');
+    }
+  };
+
+  const handleClearAllRecordingStamps = async () => {
+    if (!selectedRec) return;
+    setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const nextRec: TranscriptRecording = {
+      ...selectedRec,
+      segments: selectedRec.segments.map((s) => ({ ...s, words: undefined })),
+    };
+    try {
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      setConfirmClearAllStamps(false);
+      setStampsSegId(null);
+      onNotify(`Cleared all word timestamps in "${selectedRec.title}"`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not clear timestamps', 'error');
+    }
+  };
+
+  const handleClearSegmentTranscript = async (segId: string) => {
+    if (!selectedRec) return;
+    setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const nextRec: TranscriptRecording = {
+      ...selectedRec,
+      segments: selectedRec.segments.map((s) =>
+        s.id === segId ? { ...s, ld: '', en: '', he: '', words: undefined } : s,
+      ),
+    };
+    try {
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      setConfirmClearTextSegId(null);
+      if (stampsSegId === segId) setStampsSegId(null);
+      onNotify(`Cleared transcription & timestamps on ${segId}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not clear transcription', 'error');
+    }
+  };
+
+  const handleAiTimestampSegment = async (seg: TranscriptSegment) => {
+    if (!selectedRec) return;
+    if (!seg.ld?.trim()) {
+      onNotify('Add or transcribe segment text before timestamping.', 'error');
+      return;
+    }
+    setAiStampBusySegId(seg.id);
+    try {
+      const ref = getSegmentAudioRef(seg, selectedRec);
+      const stored = await api.getAudioBlobByRef(ref);
+      if (!stored) throw new Error(`Audio missing for ${ref.filename || seg.id}`);
+      const res = await api.aiTimestampTranscript({
+        file: stored.blob,
+        filename: stored.filename,
+        segments: [
+          {
+            id: seg.id,
+            ld: seg.ld,
+            start: ref.isSegmentOwn ? undefined : seg.start,
+            end: ref.isSegmentOwn ? undefined : seg.end,
+          },
+        ],
+        durationSec: !ref.isSegmentOwn && duration > 0 ? duration : undefined,
+        provider: aiAudioProvider,
+      });
+      const aligned = res.segments[0];
+      if (!aligned) throw new Error('AI returned no timestamps');
+      setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+      const nextRec: TranscriptRecording = {
+        ...selectedRec,
+        segments: selectedRec.segments.map((s) =>
+          s.id === seg.id
+            ? {
+                ...s,
+                start: aligned.start,
+                end: aligned.end,
+                words: aligned.words,
+              }
+            : s,
+        ),
+      };
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      if (stampsSegId === seg.id) setStampsDraft(aligned.words);
+      onNotify(
+        `Stamped ${aligned.words.length} word(s) on ${seg.id} (${aligned.start.toFixed(2)}s–${aligned.end.toFixed(2)}s) via ${res.provider}/${res.model}`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'AI timestamping failed', 'error');
+    } finally {
+      setAiStampBusySegId(null);
+    }
+  };
+
+  const handleAiTimestampRecording = async () => {
+    if (!selectedRec) return;
+    const withText = selectedRec.segments.filter((s) => s.ld?.trim());
+    if (withText.length === 0) {
+      onNotify('No existing transcript text to timestamp — transcribe or add text first.', 'error');
+      return;
+    }
+    setAiStampAllBusy(true);
+    try {
+      if (isMultiClip) {
+        // Multi-clip monthly recording: timestamp each transcribed segment that has local/Drive audio
+        const targets = withText.filter((s) => localStore.hasSegmentAudioInSet(s, audioKeys));
+        if (targets.length === 0) {
+          throw new Error('No audio attached for transcribed voice notes in this month.');
+        }
+        setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+        const updatedMap = new Map<string, { start: number; end: number; words: WordTiming[] }>();
+        let okCount = 0;
+        for (const seg of targets.slice(0, 20)) {
+          const ref = getSegmentAudioRef(seg, selectedRec);
+          const stored = await api.getAudioBlobByRef(ref);
+          if (!stored) continue;
+          const res = await api.aiTimestampTranscript({
+            file: stored.blob,
+            filename: stored.filename,
+            segments: [{ id: seg.id, ld: seg.ld }],
+            provider: aiAudioProvider,
+          });
+          if (res.segments[0]) {
+            updatedMap.set(seg.id, res.segments[0]);
+            okCount++;
+          }
+        }
+        const nextRec: TranscriptRecording = {
+          ...selectedRec,
+          segments: selectedRec.segments.map((s) => {
+            const hit = updatedMap.get(s.id);
+            return hit ? { ...s, start: hit.start, end: hit.end, words: hit.words } : s;
+          }),
+        };
+        const { transcript } = await api.saveTranscript(nextRec);
+        onTranscriptSaved(transcript);
+        onNotify(`AI timestamped ${okCount}/${targets.length} voice-note transcript(s)`);
+        return;
+      }
+
+      // Single-file recording: align all existing transcript segments to the audio in one call
+      const stored = await api.getAudioBlobByRef({
+        audioUrl: selectedRec.audio_url,
+        filename: selectedRec.local_filename,
+        driveFileId: selectedRec.driveFileId,
+      });
+      if (!stored) {
+        throw new Error('Attach or link the audio file first to timestamp this transcription.');
+      }
+      const res = await api.aiTimestampTranscript({
+        file: stored.blob,
+        filename: stored.filename,
+        segments: withText.map((s) => ({
+          id: s.id,
+          ld: s.ld,
+          start: Number.isFinite(s.start) && s.end > s.start ? s.start : undefined,
+          end: Number.isFinite(s.end) && s.end > s.start ? s.end : undefined,
+        })),
+        durationSec: duration > 0 ? duration : undefined,
+        provider: aiAudioProvider,
+      });
+      const byId = new Map(res.segments.map((s) => [s.id, s]));
+      setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+      const nextRec: TranscriptRecording = {
+        ...selectedRec,
+        segments: selectedRec.segments.map((s) => {
+          const hit = byId.get(s.id);
+          return hit ? { ...s, start: hit.start, end: hit.end, words: hit.words } : s;
+        }),
+      };
+      const totalWords = res.segments.reduce((acc, s) => acc + s.words.length, 0);
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      onNotify(
+        `AI timestamped ${res.segments.length} segment(s) (${totalWords} words) via ${res.provider}/${res.model}`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'AI timestamping failed', 'error');
+    } finally {
+      setAiStampAllBusy(false);
+    }
+  };
+
   const handleClipUndo = async () => {
     const prev = clipUndoStack[clipUndoStack.length - 1];
     if (!prev) return;
@@ -922,6 +1304,25 @@ export function TranscriptsView({
       onNotify(`Saved Leipzig IGT for ${seg.id}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to save IGT', 'error');
+    } finally {
+      setIgtBusy(false);
+    }
+  };
+
+  const handleDeleteIgt = async (seg: TranscriptSegment) => {
+    if (!selectedRec) return;
+    const igtId = `${selectedRec.id}::${seg.id}`;
+    setIgtBusy(true);
+    try {
+      await api.deleteIgt(igtId);
+      setConfirmDeleteIgtId(null);
+      setOpenIgtSegId(null);
+      setIgtDraft(null);
+      onIgtDeleted?.(igtId);
+      onRefreshBootstrap();
+      onNotify(`Deleted Leipzig IGT for ${seg.id}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to delete IGT', 'error');
     } finally {
       setIgtBusy(false);
     }
@@ -1235,6 +1636,35 @@ export function TranscriptsView({
                   <Wand2 className="w-3.5 h-3.5" /> Auto-Attest
                 </button>
 
+                {selectedRec.segments.some((s) => s.words && s.words.length > 0) &&
+                  (confirmClearAllStamps ? (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void handleClearAllRecordingStamps()}
+                        className="h-7 px-2 rounded bg-red-600 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+                      >
+                        Clear All Stamps
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearAllStamps(false)}
+                        className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearAllStamps(true)}
+                      title="Delete all word timestamps across this recording (keeps transcript text)"
+                      className="h-7 px-2 rounded border border-red-300/80 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                    >
+                      <Eraser className="w-3 h-3" /> Clear Stamps
+                    </button>
+                  ))}
+
                 {aiEnabled && (
                   <>
                     <button
@@ -1252,6 +1682,19 @@ export function TranscriptsView({
                     >
                       <Languages className="w-3.5 h-3.5" /> Translate
                     </button>
+
+                    {selectedRec.segments.some((s) => s.ld?.trim()) && (
+                      <button
+                        type="button"
+                        disabled={aiStampAllBusy}
+                        onClick={() => void handleAiTimestampRecording()}
+                        title="AI forced-alignment: timestamp your existing transcription segments & words without changing the text"
+                        className="h-7 px-2.5 rounded border border-[#0F5C6E]/60 bg-[#0F5C6E]/10 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/20 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                      >
+                        <Clock className="w-3.5 h-3.5" />
+                        {aiStampAllBusy ? 'Timestamping…' : 'AI Timestamp Existing'}
+                      </button>
+                    )}
 
                     <div className="inline-flex items-center rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden bg-white dark:bg-[#1E2228]">
                       <select
@@ -1485,7 +1928,26 @@ export function TranscriptsView({
                     </span>
                   </span>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={timingIdx >= timingTokens.length}
+                    onClick={captureNextWordStamp}
+                    className="h-6 px-2.5 rounded border border-[#0F5C6E] bg-white dark:bg-[#1E2228] text-[#0F5C6E] dark:text-[#38BDF8] text-xs font-semibold cursor-pointer disabled:opacity-40"
+                  >
+                    Tap Word (M)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={timingIdx === 0}
+                    onClick={() => {
+                      setTimingCaptured((prev) => prev.slice(0, -1));
+                      setTimingIdx((i) => Math.max(0, i - 1));
+                    }}
+                    className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer disabled:opacity-40"
+                  >
+                    Back 1
+                  </button>
                   <button
                     type="button"
                     onClick={saveManualWordTimings}
@@ -1545,6 +2007,12 @@ export function TranscriptsView({
               const segHasAudio = segAudioRef.isSegmentOwn
                 ? localStore.hasSegmentAudioInSet(seg, audioKeys)
                 : Boolean(resolvedAudioSrc);
+              const segCuts = getCutsForSegment(selectedRec.id, seg.id, segAudioRef.filename);
+              const segCutByFold = new Map<string, Attestation>();
+              for (const cut of segCuts) {
+                const key = foldClientSearch(cut.target.surface);
+                if (key && !segCutByFold.has(key)) segCutByFold.set(key, cut);
+              }
               const isActive = segAudioRef.isSegmentOwn
                 ? activeSegId === seg.id && Boolean(resolvedAudioSrc)
                 : Boolean(resolvedAudioSrc) && curTime >= seg.start && curTime <= seg.end;
@@ -1577,7 +2045,15 @@ export function TranscriptsView({
                         onClick={() => void playSegment(seg)}
                         className="inline-flex items-center gap-1 text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer"
                       >
-                        <Play className="w-3 h-3 fill-current" />
+                        {isActive && playing ? (
+                          <span className="inline-flex items-end gap-[1.5px] h-3 w-3 shrink-0">
+                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                          </span>
+                        ) : (
+                          <Play className="w-3 h-3 fill-current" />
+                        )}
                         {segAudioRef.isSegmentOwn
                           ? segAudioRef.filename || seg.id
                           : `${fmtSec(seg.start)}–${fmtSec(seg.end)}`}
@@ -1585,9 +2061,16 @@ export function TranscriptsView({
                       {seg.date && <span>{seg.date}</span>}
                       <span>{seg.sender || selectedRec.speaker}</span>
                       {!segAudioRef.isSegmentOwn && <span>· {seg.id}</span>}
-                      {seg.words?.length ? <span>· {seg.words.length} timed</span> : null}
+                      {seg.words?.length ? (
+                        <span className="text-emerald-700 dark:text-emerald-400">· {seg.words.length} stamped</span>
+                      ) : null}
+                      {segCuts.length > 0 && (
+                        <span className="text-[#0F5C6E] dark:text-[#38BDF8] font-medium">
+                          · {segCuts.length} cut{segCuts.length === 1 ? '' : 's'}
+                        </span>
+                      )}
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1">
                       {segAudioRef.isSegmentOwn && !segHasAudio && (
                         <label className="h-5 px-1.5 rounded border border-amber-500/70 text-amber-800 dark:text-amber-300 text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer">
                           <Upload className="w-2.5 h-2.5" /> Link
@@ -1615,6 +2098,46 @@ export function TranscriptsView({
                           {transcribingSegId === seg.id ? '…' : seg.ld ? 'Re-AI' : 'Transcribe'}
                         </button>
                       )}
+                      {aiEnabled && segHasAudio && seg.ld?.trim() && (
+                        <button
+                          type="button"
+                          disabled={aiStampBusySegId === seg.id}
+                          onClick={() => void handleAiTimestampSegment(seg)}
+                          title="AI timestamp existing transcription words on this segment without changing your text"
+                          className="h-5 px-1.5 rounded border border-[#0F5C6E]/55 bg-[#0F5C6E]/8 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/15 text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <Clock className="w-2.5 h-2.5" />
+                          {aiStampBusySegId === seg.id ? 'Stamping…' : 'AI Stamp'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleOpenStampsEditor(seg)}
+                        title="Edit, add, or delete word timestamps (stamps) for this segment"
+                        className={`h-5 px-1.5 rounded border text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer ${
+                          stampsSegId === seg.id
+                            ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                            : seg.words?.length
+                              ? 'border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] bg-[#0F5C6E]/8'
+                              : 'border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E]'
+                        }`}
+                      >
+                        <Clock className="w-2.5 h-2.5" /> Stamps{seg.words?.length ? ` (${seg.words.length})` : ''}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTimingSegId(seg.id);
+                          setTimingTokens(splitSentenceForTimingOrIgt(seg.ld || ''));
+                          setTimingIdx(0);
+                          setTimingCaptured([]);
+                          void playSegment(seg);
+                        }}
+                        title="Tap M-key to stamp exact word timings live"
+                        className="h-5 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Timer className="w-2.5 h-2.5" /> Tap M
+                      </button>
                       <button
                         type="button"
                         onClick={() => setLoopSeg(loopSeg?.id === seg.id ? null : seg)}
@@ -1642,29 +2165,47 @@ export function TranscriptsView({
                       <button
                         type="button"
                         onClick={() => {
-                          setTimingSegId(seg.id);
-                          setTimingTokens(splitSentenceForTimingOrIgt(seg.ld || ''));
-                          setTimingIdx(0);
-                          setTimingCaptured([]);
-                          void playSegment(seg);
-                        }}
-                        title="Tap M-key to stamp exact word timings"
-                        className="h-5 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Timer className="w-2.5 h-2.5" /> Time
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
                           setEditingSegId(seg.id);
                           setEditDraft(structuredClone(seg));
                           setConfirmDeleteSegId(null);
+                          setConfirmClearTextSegId(null);
                         }}
                         title="Edit segment text, speaker, timestamps"
                         className="h-5 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer"
                       >
                         <Edit3 className="w-2.5 h-2.5" /> Edit
                       </button>
+                      {(seg.ld?.trim() || seg.en?.trim() || seg.he?.trim() || (seg.words?.length ?? 0) > 0) &&
+                        (confirmClearTextSegId === seg.id ? (
+                          <span className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleClearSegmentTranscript(seg.id)}
+                              className="h-5 px-1.5 rounded bg-amber-600 text-white text-[10px] font-medium cursor-pointer"
+                            >
+                              Clear Text
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearTextSegId(null)}
+                              className="h-5 px-1 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[10px] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmClearTextSegId(seg.id);
+                              setConfirmDeleteSegId(null);
+                            }}
+                            title="Delete transcription text & timestamps while keeping this audio clip"
+                            className="h-5 px-1.5 rounded border border-amber-400/70 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Eraser className="w-2.5 h-2.5" /> Clear
+                          </button>
+                        ))}
                       {confirmDeleteSegId === seg.id ? (
                         <span className="inline-flex items-center gap-1">
                           <button
@@ -1685,7 +2226,10 @@ export function TranscriptsView({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteSegId(seg.id)}
+                          onClick={() => {
+                            setConfirmDeleteSegId(seg.id);
+                            setConfirmClearTextSegId(null);
+                          }}
                           title="Delete segment"
                           className="h-5 px-1.5 rounded border border-red-300/80 dark:border-red-900/60 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer"
                         >
@@ -1808,29 +2352,70 @@ export function TranscriptsView({
                     </div>
                   ) : (
                     <>
-                      {/* Clickable Naghada Tokens — Hyphen-separated clitics like əm-rēši render as distinct clickable words */}
+                      {/* Clickable Naghada Tokens — Live Animated Karaoke Word Highlight + Jump-Without-Autoplay */}
                       <div className="text-[13.5px] leading-relaxed flex flex-wrap gap-x-1 gap-y-0.5">
                         {tokens.map((t) => {
                           const subTokens = splitHyphenSubTokens(t.text, t.timed);
+                          const segIsLoadedAudio = segAudioRef.isSegmentOwn ? activeSegId === seg.id : true;
                           if (subTokens.length === 1) {
                             const sub = subTokens[0];
                             const isUncertain = t.text.includes('[?]');
-                            const isWordPlaying =
-                              sub.timed && resolvedAudioSrc && curTime >= sub.timed.start && curTime <= sub.timed.end;
+                            const tokenCut = sub.clean ? segCutByFold.get(foldClientSearch(sub.clean)) : undefined;
+                            const effectiveTimed: WordTiming | undefined =
+                              sub.timed ||
+                              (tokenCut
+                                ? { word: sub.display, start: tokenCut.startSec, end: tokenCut.endSec }
+                                : undefined);
+                            const isWordActive =
+                              Boolean(effectiveTimed) &&
+                              Boolean(resolvedAudioSrc) &&
+                              segIsLoadedAudio &&
+                              curTime >= effectiveTimed!.start &&
+                              curTime <= effectiveTimed!.end;
+                            const isCutPlaying = Boolean(tokenCut && activePlayback?.attestation.id === tokenCut.id);
+                            const wordPct =
+                              isWordActive && effectiveTimed
+                                ? Math.max(
+                                    0,
+                                    Math.min(
+                                      100,
+                                      ((curTime - effectiveTimed.start) /
+                                        Math.max(0.05, effectiveTimed.end - effectiveTimed.start)) *
+                                        100,
+                                    ),
+                                  )
+                                : 0;
                             return (
                               <button
                                 key={t.key}
                                 type="button"
-                                onClick={() => void handleTokenClick(sub.display, seg, sub.timed)}
-                                className={`px-0.5 rounded transition-colors cursor-pointer ${
-                                  isWordPlaying
-                                    ? 'bg-[#0F5C6E] text-white'
+                                onClick={() => void handleTokenClick(sub.display, seg, effectiveTimed)}
+                                title={
+                                  tokenCut
+                                    ? `Saved cut (${tokenCut.startSec.toFixed(2)}s–${tokenCut.endSec.toFixed(2)}s) · Click to jump & inspect`
+                                    : effectiveTimed
+                                      ? `${effectiveTimed.start.toFixed(2)}s–${effectiveTimed.end.toFixed(2)}s · Click to jump & inspect`
+                                      : 'Click to inspect & jump to segment'
+                                }
+                                className={`relative overflow-hidden px-1 rounded transition-all duration-100 cursor-pointer ${
+                                  isWordActive || isCutPlaying
+                                    ? `bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0B3F4C] dark:text-white font-semibold ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8] shadow-sm ${
+                                        playing || isCutPlaying ? 'scale-[1.04] animate-word-pulse' : ''
+                                      }`
                                     : isUncertain
                                       ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
-                                      : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
+                                      : tokenCut
+                                        ? 'underline decoration-dotted decoration-[#0F5C6E]/70 dark:decoration-[#38BDF8]/70 underline-offset-4 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
+                                        : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
                                 }`}
                               >
-                                {sub.display}
+                                {isWordActive && (
+                                  <span
+                                    className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/30 dark:bg-[#38BDF8]/35 transition-[width] duration-75"
+                                    style={{ width: `${wordPct}%` }}
+                                  />
+                                )}
+                                <span className="relative">{sub.display}</span>
                               </button>
                             );
                           }
@@ -1839,8 +2424,31 @@ export function TranscriptsView({
                             <span key={t.key} className="inline-flex items-baseline">
                               {subTokens.map((sub, sIdx) => {
                                 const isUncertain = sub.display.includes('[?]');
-                                const isSubPlaying =
-                                  sub.timed && resolvedAudioSrc && curTime >= sub.timed.start && curTime <= sub.timed.end;
+                                const tokenCut = sub.clean ? segCutByFold.get(foldClientSearch(sub.clean)) : undefined;
+                                const effectiveTimed: WordTiming | undefined =
+                                  sub.timed ||
+                                  (tokenCut
+                                    ? { word: sub.display, start: tokenCut.startSec, end: tokenCut.endSec }
+                                    : undefined);
+                                const isSubActive =
+                                  Boolean(effectiveTimed) &&
+                                  Boolean(resolvedAudioSrc) &&
+                                  segIsLoadedAudio &&
+                                  curTime >= effectiveTimed!.start &&
+                                  curTime <= effectiveTimed!.end;
+                                const isCutPlaying = Boolean(tokenCut && activePlayback?.attestation.id === tokenCut.id);
+                                const subPct =
+                                  isSubActive && effectiveTimed
+                                    ? Math.max(
+                                        0,
+                                        Math.min(
+                                          100,
+                                          ((curTime - effectiveTimed.start) /
+                                            Math.max(0.05, effectiveTimed.end - effectiveTimed.start)) *
+                                            100,
+                                        ),
+                                      )
+                                    : 0;
                                 return (
                                   <span key={`${t.key}-h-${sIdx}`} className="inline-flex items-baseline">
                                     {sIdx > 0 && (
@@ -1848,17 +2456,33 @@ export function TranscriptsView({
                                     )}
                                     <button
                                       type="button"
-                                      onClick={() => void handleTokenClick(sub.display, seg, sub.timed)}
-                                      title={`Inspect "${sub.clean || sub.display}" (part of ${t.text})`}
-                                      className={`px-0.5 rounded transition-colors cursor-pointer ${
-                                        isSubPlaying
-                                          ? 'bg-[#0F5C6E] text-white'
+                                      onClick={() => void handleTokenClick(sub.display, seg, effectiveTimed)}
+                                      title={
+                                        tokenCut
+                                          ? `Saved cut "${sub.clean || sub.display}" (${tokenCut.startSec.toFixed(2)}s–${tokenCut.endSec.toFixed(2)}s) · Click to jump & inspect`
+                                          : effectiveTimed
+                                            ? `${sub.clean || sub.display} (${effectiveTimed.start.toFixed(2)}s–${effectiveTimed.end.toFixed(2)}s) · Click to jump & inspect`
+                                            : `Inspect "${sub.clean || sub.display}" (part of ${t.text})`
+                                      }
+                                      className={`relative overflow-hidden px-0.5 rounded transition-all duration-100 cursor-pointer ${
+                                        isSubActive || isCutPlaying
+                                          ? `bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0B3F4C] dark:text-white font-semibold ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8] shadow-sm ${
+                                              playing || isCutPlaying ? 'scale-[1.04] animate-word-pulse' : ''
+                                            }`
                                           : isUncertain
                                             ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
-                                            : 'hover:bg-[#0F5C6E]/15 dark:hover:bg-[#38BDF8]/20 text-[#171614] dark:text-[#ECEEEB]'
+                                            : tokenCut
+                                              ? 'underline decoration-dotted decoration-[#0F5C6E]/70 dark:decoration-[#38BDF8]/70 underline-offset-4 hover:bg-[#0F5C6E]/15 dark:hover:bg-[#38BDF8]/20 text-[#171614] dark:text-[#ECEEEB]'
+                                              : 'hover:bg-[#0F5C6E]/15 dark:hover:bg-[#38BDF8]/20 text-[#171614] dark:text-[#ECEEEB]'
                                       }`}
                                     >
-                                      {sub.display}
+                                      {isSubActive && (
+                                        <span
+                                          className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/30 dark:bg-[#38BDF8]/35 transition-[width] duration-75"
+                                          style={{ width: `${subPct}%` }}
+                                        />
+                                      )}
+                                      <span className="relative">{sub.display}</span>
                                     </button>
                                   </span>
                                 );
@@ -1876,6 +2500,238 @@ export function TranscriptsView({
                         </p>
                       )}
 
+                      {/* Playable Precomputed Word Cuts linked to this segment */}
+                      {segCuts.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                          <span className="text-[10px] font-mono uppercase tracking-wider text-[#6C6960] dark:text-[#8E959E] mr-0.5">
+                            Cuts:
+                          </span>
+                          {segCuts.map((cut) => {
+                            const isPlayingThis = activePlayback?.attestation.id === cut.id;
+                            return (
+                              <span
+                                key={cut.id}
+                                className={`inline-flex items-center rounded border text-[11px] overflow-hidden transition-colors ${
+                                  isPlayingThis
+                                    ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E] text-white'
+                                    : 'border-[#0F5C6E]/35 dark:border-[#38BDF8]/35 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/12 text-[#0F5C6E] dark:text-[#38BDF8]'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => (isPlayingThis ? stopPlayback() : playAttestation(cut))}
+                                  title={`Play exact cut "${cut.target.surface}" (${cut.startSec.toFixed(2)}s–${cut.endSec.toFixed(2)}s)`}
+                                  className="px-1.5 py-0.5 inline-flex items-center gap-1 hover:bg-[#0F5C6E]/15 cursor-pointer"
+                                >
+                                  {isPlayingThis ? (
+                                    <span className="inline-flex items-end gap-[1.5px] h-2.5 w-2.5 shrink-0">
+                                      <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                                      <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                                      <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                                    </span>
+                                  ) : (
+                                    <Play className="w-2.5 h-2.5 fill-current shrink-0" />
+                                  )}
+                                  <span className="font-medium">{cut.target.surface}</span>
+                                  <span className="font-mono text-[9.5px] opacity-80">
+                                    {cut.startSec.toFixed(1)}–{cut.endSec.toFixed(1)}s
+                                  </span>
+                                </button>
+                                {onOpenWordClipAligner && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenWordClipAligner({
+                                        attestation: cut,
+                                        targetWord: cut.target.surface,
+                                        entryType:
+                                          cut.target.kind === 'root_base' || cut.target.entryId.startsWith('r')
+                                            ? 'root'
+                                            : 'word',
+                                        entryId: cut.target.entryId,
+                                        slotKind: cut.target.kind,
+                                        formKey: cut.target.formKey,
+                                        stemId: cut.target.stemId,
+                                        baseKey: cut.target.baseKey,
+                                        recordingId: cut.recordingId,
+                                        segmentId: cut.segmentId,
+                                        audioFilename: cut.audioFilename || segAudioRef.filename,
+                                        audioUrl: cut.audioUrl || segAudioRef.audioUrl,
+                                        driveFileId: cut.driveFileId || segAudioRef.driveFileId,
+                                        speaker: cut.speaker || seg.sender || selectedRec.speaker || 'Grandma',
+                                        startSec: cut.startSec,
+                                        endSec: cut.endSec,
+                                        contextLd: cut.contextLd || seg.ld,
+                                        contextHe: cut.contextHe || seg.he,
+                                        contextEn: cut.contextEn || seg.en,
+                                      })
+                                    }
+                                    title="Trim or edit this saved cut"
+                                    className="px-1 py-0.5 border-l border-current/20 hover:bg-[#0F5C6E]/15 cursor-pointer"
+                                  >
+                                    <Scissors className="w-2.5 h-2.5" />
+                                  </button>
+                                )}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* Inline Word-Timestamp ("Stamps") Editor — Edit, Add, AI-Align, or Delete Word Timestamps */}
+                      {stampsSegId === seg.id && (
+                        <div className="mt-2 p-2.5 rounded border border-[#0F5C6E]/40 bg-[#FAF9F5] dark:bg-[#15181C] space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-[11px] uppercase tracking-wider text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center gap-1">
+                              <Clock className="w-3.5 h-3.5" /> Word Timestamps ({stampsDraft.length})
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {aiEnabled && segHasAudio && seg.ld?.trim() && (
+                                <button
+                                  type="button"
+                                  disabled={aiStampBusySegId === seg.id}
+                                  onClick={() => void handleAiTimestampSegment(seg)}
+                                  className="h-6 px-2 rounded border border-[#0F5C6E]/50 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                  <Sparkles className="w-3 h-3" />
+                                  {aiStampBusySegId === seg.id ? 'Stamping…' : 'AI Re-Stamp'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const last = stampsDraft[stampsDraft.length - 1];
+                                  const s = last ? Number(last.end.toFixed(2)) : Number((seg.start || 0).toFixed(2));
+                                  setStampsDraft((prev) => [
+                                    ...prev,
+                                    { word: '', start: s, end: Number((s + 0.4).toFixed(2)) },
+                                  ]);
+                                }}
+                                className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" /> Word
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleClearSegmentStamps(seg.id)}
+                                className="h-6 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" /> Clear All
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleSaveStampsEditor(seg.id)}
+                                className="h-6 px-2.5 rounded bg-[#0F5C6E] text-white text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Check className="w-3 h-3" /> Save Stamps
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setStampsSegId(null)}
+                                className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
+                              >
+                                Close
+                              </button>
+                            </div>
+                          </div>
+
+                          {stampsDraft.length === 0 ? (
+                            <div className="py-3 text-center text-[11px] text-[#8A867C]">
+                              No word stamps. Click <strong>AI Re-Stamp</strong>, <strong>Tap M</strong>, or <strong>+ Word</strong>.
+                            </div>
+                          ) : (
+                            <div className="max-h-56 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-1">
+                              {stampsDraft.map((w, idx) => (
+                                <div
+                                  key={`${seg.id}-stamp-${idx}`}
+                                  className="px-2 py-1 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#111315] flex items-center gap-1"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => void jumpToWordTime(seg, w.start)}
+                                    title="Jump to word start (continues playing only if playing)"
+                                    className="h-6 w-6 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center justify-center shrink-0 cursor-pointer"
+                                  >
+                                    <Play className="w-2.5 h-2.5 fill-current" />
+                                  </button>
+                                  <input
+                                    value={w.word}
+                                    onChange={(e) => {
+                                      const next = [...stampsDraft];
+                                      next[idx] = { ...w, word: e.target.value };
+                                      setStampsDraft(next);
+                                    }}
+                                    placeholder="word"
+                                    className="h-6 px-1.5 flex-1 min-w-[60px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent font-medium text-xs"
+                                  />
+                                  <input
+                                    type="number"
+                                    step="0.05"
+                                    min={0}
+                                    value={w.start}
+                                    onChange={(e) => {
+                                      const next = [...stampsDraft];
+                                      next[idx] = { ...w, start: Number(e.target.value) || 0 };
+                                      setStampsDraft(next);
+                                    }}
+                                    title="Start (sec)"
+                                    className="w-16 h-6 px-1 font-mono text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent"
+                                  />
+                                  <span className="text-[#8A867C]">–</span>
+                                  <input
+                                    type="number"
+                                    step="0.05"
+                                    min={0}
+                                    value={w.end}
+                                    onChange={(e) => {
+                                      const next = [...stampsDraft];
+                                      next[idx] = { ...w, end: Number(e.target.value) || 0 };
+                                      setStampsDraft(next);
+                                    }}
+                                    title="End (sec)"
+                                    className="w-16 h-6 px-1 font-mono text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent"
+                                  />
+                                  {onOpenWordClipAligner && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const ref = getSegmentAudioRef(seg, selectedRec);
+                                        onOpenWordClipAligner({
+                                          targetWord: w.word,
+                                          recordingId: selectedRec.id,
+                                          segmentId: seg.id,
+                                          audioFilename: ref.filename,
+                                          audioUrl: ref.audioUrl,
+                                          driveFileId: ref.driveFileId,
+                                          speaker: seg.sender || selectedRec.speaker || 'Grandma',
+                                          startSec: w.start,
+                                          endSec: w.end,
+                                          contextLd: seg.ld,
+                                          contextHe: seg.he,
+                                          contextEn: seg.en,
+                                        });
+                                      }}
+                                      title="Refine on waveform & link to Glossary"
+                                      className="h-6 w-6 rounded hover:bg-[#0F5C6E]/10 text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center justify-center shrink-0 cursor-pointer"
+                                    >
+                                      <Scissors className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setStampsDraft((prev) => prev.filter((_, i) => i !== idx))}
+                                    title="Remove word stamp"
+                                    className="h-6 w-5 text-[#8A867C] hover:text-red-600 inline-flex items-center justify-center shrink-0 cursor-pointer"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       {/* Inline Leipzig 4-Tier Interlinear Gloss (IGT) Editor */}
                       {openIgtSegId === seg.id && igtDraft && (
                         <div className="mt-2 p-2.5 rounded border border-[#0F5C6E]/35 bg-[#FAF9F5] dark:bg-[#15181C] space-y-2 text-xs">
@@ -1883,7 +2739,7 @@ export function TranscriptsView({
                             <span className="font-semibold text-[11px] uppercase tracking-wider text-[#0F5C6E] dark:text-[#38BDF8]">
                               Leipzig 4-Tier Interlinear Gloss (IGT)
                             </span>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               {aiEnabled && (
                                 <button
                                   type="button"
@@ -1910,6 +2766,34 @@ export function TranscriptsView({
                               >
                                 Save IGT
                               </button>
+                              {igtByKey.has(`${selectedRec.id}::${seg.id}`) &&
+                                (confirmDeleteIgtId === seg.id ? (
+                                  <span className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={igtBusy}
+                                      onClick={() => void handleDeleteIgt(seg)}
+                                      className="h-6 px-2 rounded bg-red-600 text-white text-[11px] font-medium cursor-pointer"
+                                    >
+                                      Confirm Delete
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteIgtId(null)}
+                                      className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteIgtId(seg.id)}
+                                    className="h-6 px-2 rounded border border-red-300 dark:border-red-900/60 text-red-700 dark:text-red-400 text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3 h-3" /> Delete IGT
+                                  </button>
+                                ))}
                             </div>
                           </div>
 
@@ -1984,94 +2868,242 @@ export function TranscriptsView({
           </div>
 
           {/* Right Token Inspector & Form-Exact Audio Pin Drawer */}
-          {inspected && (
-            <aside className="w-full lg:w-[320px] shrink-0 border-t lg:border-t-0 lg:border-l border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A] p-3 overflow-y-auto space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="text-base font-semibold text-[#171614] dark:text-white">{inspected.token}</div>
-                  <div className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
-                    {fmtSec(inspected.startSec)}–{fmtSec(inspected.endSec)} · {inspected.seg.id}
+          {inspected && selectedRec && (() => {
+            const inspectedRef = getSegmentAudioRef(inspected.seg, selectedRec);
+            const segTokenCuts = getCutsForSurface(inspected.token, {
+              recordingId: selectedRec.id,
+              segmentId: inspected.seg.id,
+              audioFilename: inspectedRef.filename,
+            });
+            const allTokenCuts = getCutsForSurface(inspected.token);
+            const primaryCut = segTokenCuts[0] || allTokenCuts[0];
+            const isPrimaryPlaying = Boolean(primaryCut && activePlayback?.attestation.id === primaryCut.id);
+            return (
+              <aside className="w-full lg:w-[320px] shrink-0 border-t lg:border-t-0 lg:border-l border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A] p-3 overflow-y-auto space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-base font-semibold text-[#171614] dark:text-white">{inspected.token}</div>
+                    <div className="font-mono text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
+                      {fmtSec(inspected.startSec)}–{fmtSec(inspected.endSec)} · {inspected.seg.id}
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setInspected(null)}
+                    className="p-1 text-[#6C6960] hover:text-[#171614] dark:hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setInspected(null)}
-                  className="p-1 text-[#6C6960] hover:text-[#171614] dark:hover:text-white cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => seekAndPlay(inspected.startSec)}
-                  className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-xs inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Play className="w-3 h-3 fill-current" /> Play Cut
-                </button>
-                {onOpenWordClipAligner && selectedRec && (
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => {
-                      const ref = getSegmentAudioRef(inspected.seg, selectedRec);
-                      const firstMatch = inspected.matches[0];
-                      onOpenWordClipAligner({
-                        targetWord: inspected.token,
-                        entryType: firstMatch?.entryType,
-                        entryId: firstMatch?.entryId,
-                        slotKind: firstMatch?.slot.kind,
-                        formKey: firstMatch?.slot.formKey,
-                        stemId: firstMatch?.slot.stemId,
-                        baseKey: firstMatch?.slot.baseKey,
+                      if (segTokenCuts[0]) {
+                        if (activePlayback?.attestation.id === segTokenCuts[0].id) {
+                          stopPlayback();
+                        } else {
+                          playAttestation(segTokenCuts[0]);
+                        }
+                        return;
+                      }
+                      const endVal =
+                        inspected.endSec > inspected.startSec + 0.05
+                          ? inspected.endSec
+                          : inspected.startSec + 1.2;
+                      playSlice({
+                        label: inspected.token,
                         recordingId: selectedRec.id,
                         segmentId: inspected.seg.id,
-                        audioFilename: ref.filename,
-                        audioUrl: ref.audioUrl,
-                        driveFileId: ref.driveFileId,
+                        audioFilename: inspectedRef.filename,
+                        audioUrl: inspectedRef.audioUrl,
+                        driveFileId: inspectedRef.driveFileId,
                         speaker: inspected.seg.sender || selectedRec.speaker || 'Grandma',
                         startSec: inspected.startSec,
-                        endSec: inspected.endSec,
+                        endSec: endVal,
+                        entryId: inspected.matches[0]?.entryId,
                         contextLd: inspected.seg.ld,
                         contextHe: inspected.seg.he,
                         contextEn: inspected.seg.en,
                       });
                     }}
-                    className="h-7 px-2.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                    title="Define exact word start/end on waveform or with AI & link to Glossary"
+                    className={`h-7 px-2.5 rounded border text-xs inline-flex items-center gap-1 cursor-pointer ${
+                      isPrimaryPlaying
+                        ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                        : 'border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228]'
+                    }`}
+                    title={
+                      segTokenCuts[0]
+                        ? `Play saved precomputed cut (${segTokenCuts[0].startSec.toFixed(2)}s–${segTokenCuts[0].endSec.toFixed(2)}s)`
+                        : 'Play precomputed word slice cleanly without bleed'
+                    }
                   >
-                    <Scissors className="w-3 h-3" /> Define Cut (AI)
+                    {isPrimaryPlaying ? (
+                      <span className="inline-flex items-end gap-[1.5px] h-3 w-3 shrink-0">
+                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                      </span>
+                    ) : (
+                      <Play className="w-3 h-3 fill-current" />
+                    )}
+                    {segTokenCuts[0] ? 'Play Saved Cut' : 'Play Cut'}
                   </button>
-                )}
-                {aiEnabled && (
+                  {onOpenWordClipAligner && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const firstMatch = inspected.matches[0];
+                        const existing = segTokenCuts[0];
+                        onOpenWordClipAligner({
+                          attestation: existing,
+                          targetWord: inspected.token,
+                          entryType: existing
+                            ? existing.target.kind === 'root_base' || existing.target.entryId.startsWith('r')
+                              ? 'root'
+                              : 'word'
+                            : firstMatch?.entryType,
+                          entryId: existing?.target.entryId || firstMatch?.entryId,
+                          slotKind: existing?.target.kind || firstMatch?.slot.kind,
+                          formKey: existing?.target.formKey || firstMatch?.slot.formKey,
+                          stemId: existing?.target.stemId || firstMatch?.slot.stemId,
+                          baseKey: existing?.target.baseKey || firstMatch?.slot.baseKey,
+                          recordingId: selectedRec.id,
+                          segmentId: inspected.seg.id,
+                          audioFilename: inspectedRef.filename,
+                          audioUrl: inspectedRef.audioUrl,
+                          driveFileId: inspectedRef.driveFileId,
+                          speaker: inspected.seg.sender || selectedRec.speaker || 'Grandma',
+                          startSec: existing?.startSec ?? inspected.startSec,
+                          endSec: existing?.endSec ?? inspected.endSec,
+                          contextLd: inspected.seg.ld,
+                          contextHe: inspected.seg.he,
+                          contextEn: inspected.seg.en,
+                        });
+                      }}
+                      className="h-7 px-2.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                      title="Define exact word start/end on waveform or with AI & link to Glossary"
+                    >
+                      <Scissors className="w-3 h-3" /> {segTokenCuts[0] ? 'Edit Cut (AI)' : 'Define Cut (AI)'}
+                    </button>
+                  )}
+                  {aiEnabled && (
+                    <button
+                      type="button"
+                      onClick={handleAiGlossInspected}
+                      disabled={inspected.loading}
+                      className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      <Sparkles className="w-3 h-3" /> {inspected.loading ? 'Glossing…' : 'AI Gloss'}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={handleAiGlossInspected}
-                    disabled={inspected.loading}
-                    className="h-7 px-2.5 rounded bg-[#0F5C6E] text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    onClick={handleStageInspected}
+                    className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-xs inline-flex items-center gap-1 cursor-pointer"
                   >
-                    <Sparkles className="w-3 h-3" /> {inspected.loading ? 'Glossing…' : 'AI Gloss'}
+                    <Plus className="w-3 h-3" /> Stage
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={handleStageInspected}
-                  className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-xs inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Plus className="w-3 h-3" /> Stage
-                </button>
-              </div>
-
-              {/* Exact Glossary Surface Matches (e.g., axni -> w0385.forms.plural.axni) */}
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
-                  Exact Glossary Matches ({inspected.matches.length})
                 </div>
-                {inspected.matches.length === 0 && !inspected.loading && (
-                  <p className="text-xs text-[#6C6960] dark:text-[#8E959E]">
-                    Not yet indexed in words/roots. Use AI Gloss or Stage to capture it.
-                  </p>
+
+                {/* Saved Precomputed Cuts for this word */}
+                {allTokenCuts.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-[#0F5C6E] dark:text-[#38BDF8]">
+                      Saved Cuts ({allTokenCuts.length})
+                    </div>
+                    <div className="space-y-1">
+                      {allTokenCuts.slice(0, 6).map((cut) => {
+                        const playingThis = activePlayback?.attestation.id === cut.id;
+                        return (
+                          <div
+                            key={cut.id}
+                            className="px-2 py-1 rounded border border-[#0F5C6E]/30 bg-white dark:bg-[#181B20] flex items-center justify-between gap-1.5 text-[11px]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => (playingThis ? stopPlayback() : playAttestation(cut))}
+                              className="flex items-center gap-1.5 min-w-0 text-left text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer"
+                            >
+                              {playingThis ? (
+                                <span className="inline-flex items-end gap-[1.5px] h-3 w-3 shrink-0">
+                                  <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                                  <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                                  <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                                </span>
+                              ) : (
+                                <Play className="w-3 h-3 fill-current shrink-0" />
+                              )}
+                              <span className="font-mono truncate">
+                                {cut.startSec.toFixed(2)}–{cut.endSec.toFixed(2)}s
+                              </span>
+                              <span className="text-[#6C6960] dark:text-[#8E959E] truncate">{cut.speaker}</span>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {onOpenWordClipAligner && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenWordClipAligner({
+                                      attestation: cut,
+                                      targetWord: cut.target.surface,
+                                      entryType:
+                                        cut.target.kind === 'root_base' || cut.target.entryId.startsWith('r')
+                                          ? 'root'
+                                          : 'word',
+                                      entryId: cut.target.entryId,
+                                      slotKind: cut.target.kind,
+                                      formKey: cut.target.formKey,
+                                      stemId: cut.target.stemId,
+                                      baseKey: cut.target.baseKey,
+                                      recordingId: cut.recordingId,
+                                      segmentId: cut.segmentId,
+                                      audioFilename: cut.audioFilename,
+                                      audioUrl: cut.audioUrl,
+                                      driveFileId: cut.driveFileId,
+                                      speaker: cut.speaker,
+                                      startSec: cut.startSec,
+                                      endSec: cut.endSec,
+                                      contextLd: cut.contextLd,
+                                      contextHe: cut.contextHe,
+                                      contextEn: cut.contextEn,
+                                    })
+                                  }
+                                  title="Trim cut"
+                                  className="p-0.5 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 rounded cursor-pointer"
+                                >
+                                  <Scissors className="w-3 h-3" />
+                                </button>
+                              )}
+                              {deleteAttestation && (
+                                <button
+                                  type="button"
+                                  onClick={() => void deleteAttestation(cut.id)}
+                                  title="Delete saved cut"
+                                  className="p-0.5 text-[#8A867C] hover:text-red-600 rounded cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
                 )}
+
+                {/* Exact Glossary Surface Matches (e.g., axni -> w0385.forms.plural.axni) */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                    Exact Glossary Matches ({inspected.matches.length})
+                  </div>
+                  {inspected.matches.length === 0 && !inspected.loading && (
+                    <p className="text-xs text-[#6C6960] dark:text-[#8E959E]">
+                      Not yet indexed in words/roots. Use AI Gloss or Stage to capture it.
+                    </p>
+                  )}
                 {inspected.matches.map((m, idx) => (
                   <div
                     key={`${m.entryId}-${idx}`}
@@ -2126,8 +3158,9 @@ export function TranscriptsView({
                   )}
                 </div>
               )}
-            </aside>
-          )}
+              </aside>
+            );
+          })()}
         </div>
       </section>
 

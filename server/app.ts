@@ -7,6 +7,8 @@ import type {
   AIProviderId,
   AISettings,
   IgtToken,
+  TerminalCategory,
+  TerminalMessage,
 } from '../shared/types.js';
 import {
   clearAILogs,
@@ -16,8 +18,40 @@ import {
   locateWordInAudio,
   runAITextTask,
   saveAISettings,
+  timestampExistingTranscript,
   transcribeOrAlignAudio,
 } from './ai.js';
+
+// In-memory terminal activity buffer (RAM-only, echoed to Node.js stdout/stderr)
+const MAX_TERMINAL_LOGS = 400;
+const serverTerminalLogs: TerminalMessage[] = [];
+
+function pushServerTerminalLog(entry: Omit<TerminalMessage, 'id' | 'ts'> & { id?: string; ts?: string }): TerminalMessage {
+  const rec: TerminalMessage = {
+    id: entry.id || `term_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    ts: entry.ts || new Date().toISOString(),
+    category: entry.category || 'message',
+    level: entry.level || 'info',
+    source: entry.source || 'studio',
+    message: String(entry.message || '').slice(0, 2000),
+    detail: entry.detail ? String(entry.detail).slice(0, 2000) : undefined,
+  };
+  serverTerminalLogs.unshift(rec);
+  if (serverTerminalLogs.length > MAX_TERMINAL_LOGS) serverTerminalLogs.length = MAX_TERMINAL_LOGS;
+
+  const t = rec.ts.slice(11, 19);
+  const tag = `[${t}] [${rec.category.toUpperCase()}/${rec.level.toUpperCase()}] (${rec.source}) ${rec.message}${
+    rec.detail ? ` — ${rec.detail}` : ''
+  }`;
+  if (rec.level === 'error') {
+    console.error(tag);
+  } else if (rec.level === 'warn') {
+    console.warn(tag);
+  } else {
+    console.log(tag);
+  }
+  return rec;
+}
 
 // In-memory upload buffer ONLY — never writes private user audio to the shared server disk!
 const upload = multer({
@@ -573,5 +607,83 @@ Return ONLY valid JSON:
     }
   });
 
+  // Stateless RAM-only AI forced-alignment timestamper for EXISTING transcriptions
+  app.post('/api/ai/timestamp-transcript', upload.single('audio'), async (req, res) => {
+    try {
+      if (!req.file) {
+        res.status(400).json({ error: 'Attach an audio file to timestamp the existing transcription.' });
+        return;
+      }
+      let segments: Array<{ id: string; ld: string; start?: number; end?: number }> = [];
+      if (req.body?.segments) {
+        try {
+          const parsed = typeof req.body.segments === 'string' ? JSON.parse(req.body.segments) : req.body.segments;
+          if (Array.isArray(parsed)) segments = parsed;
+        } catch {
+          res.status(400).json({ error: 'Invalid segments JSON payload.' });
+          return;
+        }
+      }
+      if (!segments.length) {
+        res.status(400).json({ error: 'Provide at least one segment with existing transcript text.' });
+        return;
+      }
+      const durationSec = req.body?.durationSec ? Number(req.body.durationSec) : undefined;
+      const result = await timestampExistingTranscript({
+        audioBuffer: req.file.buffer,
+        mimeType: req.file.mimetype || 'audio/mpeg',
+        filename: req.file.originalname || 'clip.mp3',
+        segments,
+        durationSec: Number.isFinite(durationSec) ? durationSec : undefined,
+        provider: req.body?.provider === 'groq' ? 'groq' : 'gemini',
+        fewShotContext: req.body?.fewShotContext ? String(req.body.fewShotContext) : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Live Studio Terminal endpoints (echoes messages to Node.js terminal + serves in-app Terminal)
+  app.post('/api/terminal/log', (req, res) => {
+    const body = (req.body || {}) as {
+      category?: TerminalCategory;
+      level?: 'info' | 'ok' | 'warn' | 'error';
+      source?: string;
+      message?: string;
+      detail?: string;
+    };
+    if (!body.message || !String(body.message).trim()) {
+      res.status(400).json({ error: 'message is required' });
+      return;
+    }
+    const allowedCats: TerminalCategory[] = ['message', 'ai', 'sync', 'job', 'audio', 'edit', 'error'];
+    const allowedLevels = ['info', 'ok', 'warn', 'error'] as const;
+    const category: TerminalCategory = allowedCats.includes(body.category as TerminalCategory)
+      ? (body.category as TerminalCategory)
+      : 'message';
+    const level = allowedLevels.includes(body.level as (typeof allowedLevels)[number])
+      ? (body.level as 'info' | 'ok' | 'warn' | 'error')
+      : 'info';
+    const entry = pushServerTerminalLog({
+      category,
+      level,
+      source: String(body.source || 'studio').slice(0, 60),
+      message: String(body.message).trim(),
+      detail: body.detail ? String(body.detail).trim() : undefined,
+    });
+    res.json({ ok: true, entry });
+  });
+
+  app.get('/api/terminal/logs', (_req, res) => {
+    res.json({ logs: [...serverTerminalLogs], aiLogs: getAILogs() });
+  });
+
+  app.delete('/api/terminal/logs', (_req, res) => {
+    serverTerminalLogs.length = 0;
+    res.json({ ok: true });
+  });
+
   return app;
 }
+

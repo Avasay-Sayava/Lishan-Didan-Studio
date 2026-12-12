@@ -1,14 +1,17 @@
 import React from 'react';
-import { AlertTriangle, ArrowUpRight, X } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Play, X } from 'lucide-react';
 import type { EntityIndex } from '../lib/entityResolver';
+import { useAudioCuts } from '../lib/audioCutContext';
 
 interface EntityRefLinkProps {
   id: string;
   resolver: EntityIndex;
   onJump?: (type: 'word' | 'root', id: string) => void;
   relation?: string;
+  preferredSurface?: string;
   compact?: boolean;
   showId?: boolean;
+  showAudio?: boolean;
   onRemove?: () => void;
 }
 
@@ -17,13 +20,18 @@ export const EntityRefLink: React.FC<EntityRefLinkProps> = ({
   resolver,
   onJump,
   relation,
+  preferredSurface,
   compact = false,
   showId = true,
+  showAudio = true,
   onRemove,
 }) => {
   const ref = resolver.resolve(id);
+  const { getBestCutForEntry, activePlayback, playAttestation, stopPlayback } = useAudioCuts();
   const isRoot = ref.targetType === 'root';
   const gloss = ref.glossEn || ref.glossHe;
+  const cut = !ref.broken && showAudio ? getBestCutForEntry(ref.targetId, preferredSurface) : undefined;
+  const isPlayingThis = Boolean(cut && activePlayback?.playing && activePlayback.attestation.id === cut.id);
 
   if (ref.broken) {
     return (
@@ -54,11 +62,39 @@ export const EntityRefLink: React.FC<EntityRefLinkProps> = ({
   return (
     <span
       className={`inline-flex items-center gap-1.5 rounded border transition-colors ${
-        isRoot
-          ? 'border-[#0F5C6E]/35 dark:border-[#38BDF8]/35 bg-[#0F5C6E]/7 dark:bg-[#38BDF8]/10 text-[#171614] dark:text-[#ECEEEB] hover:border-[#0F5C6E]'
-          : 'border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#181B20] text-[#171614] dark:text-[#ECEEEB] hover:border-[#0F5C6E]'
+        isPlayingThis
+          ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/14 dark:bg-[#38BDF8]/18 text-[#171614] dark:text-white animate-word-pulse'
+          : isRoot
+            ? 'border-[#0F5C6E]/35 dark:border-[#38BDF8]/35 bg-[#0F5C6E]/7 dark:bg-[#38BDF8]/10 text-[#171614] dark:text-[#ECEEEB] hover:border-[#0F5C6E]'
+            : 'border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#181B20] text-[#171614] dark:text-[#ECEEEB] hover:border-[#0F5C6E]'
       } ${compact ? 'px-1.5 py-0.5 text-[11px]' : 'px-2 py-0.5 text-xs'}`}
     >
+      {cut && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (isPlayingThis) stopPlayback();
+            else playAttestation(cut);
+          }}
+          title={`Play recording cut "${cut.target.surface}" (${cut.speaker}, ${cut.startSec.toFixed(2)}s–${cut.endSec.toFixed(2)}s)`}
+          className={`inline-flex items-center justify-center rounded px-1 py-0.5 shrink-0 cursor-pointer transition-colors ${
+            isPlayingThis
+              ? 'bg-[#0F5C6E] text-white'
+              : 'text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/15'
+          }`}
+        >
+          {isPlayingThis ? (
+            <span className="flex items-end gap-[1.5px] h-2.5 w-2.5">
+              <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+              <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+              <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+            </span>
+          ) : (
+            <Play className="w-2.5 h-2.5 fill-current" />
+          )}
+        </button>
+      )}
       <button
         type="button"
         onClick={(e) => {

@@ -20,6 +20,7 @@ import {
   Scissors,
   Search,
   Sun,
+  Terminal,
   Undo2,
   Upload,
   X,
@@ -73,6 +74,10 @@ import { DriveConfirmModal } from './components/DriveConfirmModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { WordClipAlignerModal, type WordClipAlignerInitial } from './components/WordClipAlignerModal';
+import { TerminalDrawer } from './components/TerminalDrawer';
+import { emitTerminalLog, getClientTerminalLogs, subscribeTerminalLogs } from './lib/terminalLog';
+import { playPrecomputedCut, type ActiveCutPlaybackHandle } from './lib/audioSlice';
+import { AudioCutProvider, type PlaySliceRequest } from './lib/audioCutContext';
 
 type TabId = 'glossary' | 'transcripts' | 'chat' | 'staging' | 'grandma' | 'sync';
 
@@ -82,6 +87,8 @@ export default function App() {
   const [showDiacritics, setShowDiacritics] = useState<boolean>(() => localStorage.getItem('naghada_diacritics') !== '0');
   const [globalSearch, setGlobalSearch] = useState('');
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [terminalCount, setTerminalCount] = useState(() => getClientTerminalLogs().length);
 
   // Per-User Google Drive Vault State (access token strictly in JS memory, never localStorage)
   const [driveUser, setDriveUser] = useState<DriveUserInfo | null>(null);
@@ -129,6 +136,8 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const sliceAudioRef = useRef<HTMLAudioElement>(null);
   const sliceRafRef = useRef<number | null>(null);
+  const cutHandleRef = useRef<ActiveCutPlaybackHandle | null>(null);
+  const playSeqRef = useRef<number>(0);
   const playbackHideTimer = useRef<number | null>(null);
 
   const resolver = useMemo(() => buildEntityIndex(words, roots), [words, roots]);
@@ -136,6 +145,22 @@ export default function App() {
 
   const notify = useCallback((msg: string, tone: 'info' | 'error' = 'info') => {
     setToast({ msg, tone });
+    const lower = msg.toLowerCase();
+    const category =
+      tone === 'error'
+        ? 'error'
+        : /drive|sync|pull|vault|export|import/.test(lower)
+          ? 'sync'
+          : /transcrib|timestamp|align|gloss|ai|locate|analyz/.test(lower)
+            ? 'ai'
+            : /saved|deleted|removed|renamed|cleared|undid|redid|edited|updated|created|pinned|linked/.test(lower)
+              ? 'edit'
+              : 'message';
+    emitTerminalLog(msg, {
+      category,
+      level: tone === 'error' ? 'error' : category === 'edit' ? 'ok' : 'info',
+      source: 'studio',
+    });
     window.setTimeout(() => {
       setToast((cur) => (cur?.msg === msg ? null : cur));
     }, 3800);
@@ -180,9 +205,13 @@ export default function App() {
       setDriveUser(u);
       setDriveConnected(Boolean(u && getDriveAccessToken()));
     });
+    const unsubTerm = subscribeTerminalLogs(() => {
+      setTerminalCount(getClientTerminalLogs().length);
+    });
     return () => {
       unsubJobs();
       unsubAuth();
+      unsubTerm();
     };
   }, [loadBootstrap]);
 
@@ -287,11 +316,22 @@ export default function App() {
         const result = await executeDriveSync(
           snapshot,
           includeWb,
-          (step: string) => setSyncProgress(step),
+          (step: string) => {
+            setSyncProgress(step);
+            emitTerminalLog(step, { category: 'sync', level: 'info', source: 'drive-sync' });
+          },
           (key, status, error) => {
             setSyncFiles((prev) =>
               prev.map((f) => (f.key === key ? { ...f, status, error } : f)),
             );
+            if (status === 'error' && error) {
+              emitTerminalLog(`Drive file failed: ${key}`, {
+                category: 'error',
+                level: 'error',
+                source: 'drive-sync',
+                detail: error,
+              });
+            }
           },
         );
         await localStore.markDriveSynced(result);
@@ -359,6 +399,11 @@ export default function App() {
   }, [loadBootstrap, notify]);
 
   const handleStopAttestation = useCallback(() => {
+    playSeqRef.current += 1;
+    if (cutHandleRef.current) {
+      cutHandleRef.current.stop();
+      cutHandleRef.current = null;
+    }
     if (sliceRafRef.current) {
       cancelAnimationFrame(sliceRafRef.current);
       sliceRafRef.current = null;
@@ -371,11 +416,26 @@ export default function App() {
     setActivePlayback(null);
   }, []);
 
-  const handlePlayAttestation = async (att: Attestation) => {
+  const handlePlayAttestation = useCallback(async (att: Attestation) => {
+    const seq = ++playSeqRef.current;
+    if (cutHandleRef.current) {
+      cutHandleRef.current.stop();
+      cutHandleRef.current = null;
+    }
+    if (sliceRafRef.current) {
+      cancelAnimationFrame(sliceRafRef.current);
+      sliceRafRef.current = null;
+    }
+    if (playbackHideTimer.current) {
+      window.clearTimeout(playbackHideTimer.current);
+      playbackHideTimer.current = null;
+    }
+    sliceAudioRef.current?.pause();
+
     const rec = transcripts.find((t) => t.id === att.recordingId);
     const seg = att.segmentId ? rec?.segments?.find((s) => s.id === att.segmentId) : undefined;
     const segRaw = seg as (typeof seg & { filename?: string; file?: string }) | undefined;
-    const playableSrc = await resolvePlayableAudio({
+    const audioRefObj = {
       audioUrl: att.audioUrl || seg?.audio_url || rec?.audio_url,
       filename:
         att.audioFilename ||
@@ -385,7 +445,51 @@ export default function App() {
         segRaw?.file ||
         rec?.local_filename,
       driveFileId: att.driveFileId || seg?.driveFileId || rec?.driveFileId,
-    });
+    };
+
+    const startSec = Math.max(0, Number.isFinite(att.startSec) ? att.startSec : 0);
+    const endSec = Math.max(startSec + 0.08, Number.isFinite(att.endSec) ? att.endSec : startSec + 1.0);
+
+    // Primary path: precompute & play exact trimmed AudioBuffer via Web Audio API (0ms bleed past endSec!)
+    try {
+      const stored = await api.getAudioBlobByRef(audioRefObj);
+      if (seq !== playSeqRef.current) return;
+      if (stored?.blob) {
+        const handle = await playPrecomputedCut({
+          blob: stored.blob,
+          filename: stored.filename || audioRefObj.filename || att.recordingId,
+          startSec,
+          endSec,
+          onStart: ({ startSec: s }) => {
+            if (seq !== playSeqRef.current) return;
+            setActivePlayback({ attestation: att, progress: 0, currentSec: s, playing: true });
+          },
+          onProgress: ({ progress, currentSec }) => {
+            if (seq !== playSeqRef.current) return;
+            setActivePlayback({ attestation: att, progress, currentSec, playing: true });
+          },
+          onEnded: () => {
+            if (seq !== playSeqRef.current) return;
+            cutHandleRef.current = null;
+            setActivePlayback({ attestation: att, progress: 1, currentSec: endSec, playing: false });
+            playbackHideTimer.current = window.setTimeout(() => {
+              setActivePlayback((cur) => (cur?.attestation.id === att.id && !cur.playing ? null : cur));
+            }, 2600);
+          },
+        });
+        if (seq !== playSeqRef.current) {
+          handle.stop();
+          return;
+        }
+        cutHandleRef.current = handle;
+        return;
+      }
+    } catch {
+      // Fall through to HTML <audio> fallback only if browser cannot decode this codec via Web Audio
+    }
+
+    const playableSrc = await resolvePlayableAudio(audioRefObj);
+    if (seq !== playSeqRef.current) return;
 
     if (!playableSrc) {
       notify(`Audio missing for "${att.recordingId}" — attach audio folder in Audio or Sync.`, 'error');
@@ -395,18 +499,7 @@ export default function App() {
     try {
       const el = sliceAudioRef.current;
       if (!el) return;
-      if (sliceRafRef.current) {
-        cancelAnimationFrame(sliceRafRef.current);
-        sliceRafRef.current = null;
-      }
-      if (playbackHideTimer.current) {
-        window.clearTimeout(playbackHideTimer.current);
-        playbackHideTimer.current = null;
-      }
-
-      const startSec = Math.max(0, Number.isFinite(att.startSec) ? att.startSec : 0);
-      const endSec = Math.max(startSec + 0.15, Number.isFinite(att.endSec) ? att.endSec : startSec + 1.0);
-      const span = Math.max(0.15, endSec - startSec);
+      const span = Math.max(0.1, endSec - startSec);
 
       if (el.src !== playableSrc) {
         el.src = playableSrc;
@@ -417,12 +510,12 @@ export default function App() {
       await el.play();
 
       const tick = () => {
-        if (!sliceAudioRef.current || sliceAudioRef.current.paused) {
+        if (seq !== playSeqRef.current || !sliceAudioRef.current || sliceAudioRef.current.paused) {
           return;
         }
         const t = sliceAudioRef.current.currentTime;
         const pct = Math.max(0, Math.min(1, (t - startSec) / span));
-        if (t >= endSec || sliceAudioRef.current.ended) {
+        if (t >= endSec - 0.015 || sliceAudioRef.current.ended) {
           sliceAudioRef.current.pause();
           setActivePlayback({ attestation: att, progress: 1, currentSec: endSec, playing: false });
           sliceRafRef.current = null;
@@ -438,7 +531,45 @@ export default function App() {
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to play audio clip', 'error');
     }
-  };
+  }, [transcripts, notify]);
+
+  const handlePlaySlice = useCallback(
+    (req: PlaySliceRequest) => {
+      const synthetic: Attestation = {
+        id: req.id || `slice_${req.recordingId}_${req.startSec.toFixed(2)}_${req.endSec.toFixed(2)}`,
+        target: {
+          kind: 'word_head',
+          entryId: req.entryId || '',
+          surface: req.label,
+        },
+        recordingId: req.recordingId,
+        segmentId: req.segmentId,
+        audioFilename: req.audioFilename,
+        audioUrl: req.audioUrl,
+        driveFileId: req.driveFileId,
+        startSec: req.startSec,
+        endSec: req.endSec,
+        speaker: req.speaker || 'Naghada speaker',
+        contextLd: req.contextLd,
+        contextHe: req.contextHe,
+        contextEn: req.contextEn,
+        verified: false,
+        createdAt: new Date().toISOString(),
+      };
+      void handlePlayAttestation(synthetic);
+    },
+    [handlePlayAttestation],
+  );
+
+  const handleDeleteAttestation = useCallback(
+    async (id: string) => {
+      await api.deleteAttestation(id);
+      setAttestations((prev) => prev.filter((a) => a.id !== id));
+      void loadBootstrap(true);
+      notify('Removed word audio link');
+    },
+    [loadBootstrap, notify],
+  );
 
   const navTabs: Array<{ id: TabId; label: string; icon: typeof BookOpen; badge?: number }> = [
     { id: 'glossary', label: 'Glossary', icon: BookOpen },
@@ -473,8 +604,19 @@ export default function App() {
     staging.length === 0;
 
   return (
-    <div className="h-screen flex flex-col overflow-hidden bg-[#F6F5F0] dark:bg-[#111315] text-[#171614] dark:text-[#ECEEEB]">
-      <audio ref={sliceAudioRef} className="hidden" />
+    <AudioCutProvider
+      attestations={attestations}
+      words={words}
+      roots={roots}
+      activePlayback={activePlayback}
+      playAttestation={(att) => void handlePlayAttestation(att)}
+      playSlice={handlePlaySlice}
+      stopPlayback={handleStopAttestation}
+      openWordClipAligner={(init) => setAlignerInitial(init)}
+      deleteAttestation={handleDeleteAttestation}
+    >
+      <div className="h-screen flex flex-col overflow-hidden bg-[#F6F5F0] dark:bg-[#111315] text-[#171614] dark:text-[#ECEEEB]">
+        <audio ref={sliceAudioRef} className="hidden" />
 
       {/* Compact 44px Header */}
       <header className="no-print h-11 px-3 border-b border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#15181C] flex items-center justify-between gap-2 shrink-0">
@@ -607,6 +749,31 @@ export default function App() {
               <span className="hidden sm:inline">AI</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => setTerminalOpen((v) => !v)}
+            title="Toggle Live Studio Terminal (messages, AI logs, sync, edits)"
+            className={`h-7 px-2 rounded border text-xs inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+              terminalOpen
+                ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                : 'border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[#171614] dark:text-[#ECEEEB]'
+            }`}
+          >
+            <Terminal className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Terminal</span>
+            {terminalCount > 0 && (
+              <span
+                className={`font-mono text-[10px] px-1 rounded tabular-nums ${
+                  terminalOpen
+                    ? 'bg-white/20 text-white'
+                    : 'bg-[#EFECE3] dark:bg-[#252A32] text-[#0F5C6E] dark:text-[#38BDF8]'
+                }`}
+              >
+                {terminalCount}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
@@ -748,12 +915,7 @@ export default function App() {
             onPlayAttestation={(att) => void handlePlayAttestation(att)}
             onStopAttestation={handleStopAttestation}
             onOpenWordClipAligner={(init) => setAlignerInitial(init)}
-            onDeleteAttestation={async (id) => {
-              await api.deleteAttestation(id);
-              setAttestations((prev) => prev.filter((a) => a.id !== id));
-              void loadBootstrap(true);
-              notify('Removed word audio link');
-            }}
+            onDeleteAttestation={handleDeleteAttestation}
             onJumpToTranscript={(recordingId, segmentId, startSec) => {
               setTranscriptFocus({ recordingId, segmentId, startSec });
               setTab('transcripts');
@@ -784,6 +946,10 @@ export default function App() {
               setIgtList((prev) => [...prev.filter((g) => g.id !== saved.id), saved]);
               void loadBootstrap(true);
             }}
+            onIgtDeleted={(id) => {
+              setIgtList((prev) => prev.filter((g) => g.id !== id));
+              void loadBootstrap(true);
+            }}
             onAttestationSaved={(att) => {
               setAttestations((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
               void loadBootstrap(true);
@@ -807,6 +973,7 @@ export default function App() {
               setTranscriptFocus({ recordingId, segmentId });
               setTab('transcripts');
             }}
+            onOpenWordClipAligner={(init) => setAlignerInitial(init)}
             onOpenStaging={() => setTab('staging')}
             onRefreshBootstrap={() => void loadBootstrap(true)}
             onNotify={notify}
@@ -882,6 +1049,14 @@ export default function App() {
         )}
       </main>
 
+      {/* Collapsible Live Studio Terminal Dock */}
+      <TerminalDrawer
+        open={terminalOpen}
+        onClose={() => setTerminalOpen(false)}
+        aiEnabled={aiEnabled}
+        jobs={jobs}
+      />
+
       {/* Phone Bottom Navigation Bar */}
       <nav className="no-print md:hidden h-12 border-t border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#15181C] grid grid-cols-6 shrink-0">
         {navTabs.map((t) => {
@@ -942,6 +1117,7 @@ export default function App() {
         words={words}
         roots={roots}
         transcripts={transcripts}
+        attestations={attestations}
         aiEnabled={aiEnabled}
         initial={alignerInitial}
         onSaved={(att) => {
@@ -1070,6 +1246,7 @@ export default function App() {
           {toast.msg}
         </div>
       )}
-    </div>
+      </div>
+    </AudioCutProvider>
   );
 }

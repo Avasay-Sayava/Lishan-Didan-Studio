@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Check, ChevronDown, ChevronUp, Mic, Play, RefreshCw, Sparkles, Square, X } from 'lucide-react';
 import type { Attestation, CoverageReport, ElicitationItem, SpeakerProfile } from '../../shared/types';
 import { api } from '../lib/api';
+import { useAudioCuts } from '../lib/audioCutContext';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
 
@@ -28,6 +29,7 @@ export function AskGrandmaView({
   onRefreshBootstrap,
   onNotify,
 }: AskGrandmaViewProps) {
+  const { activePlayback, playAttestation, playSlice, stopPlayback, getBestCutForEntry } = useAudioCuts();
   const [items, setItems] = useState<ElicitationItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [category, setCategory] = useState<'all' | ElicitationItem['category']>('all');
@@ -425,6 +427,17 @@ export function AskGrandmaView({
             {filtered.map((item) => {
               const isRec = recordingForId === item.id;
               const isBusy = uploadingId === item.id;
+              const bestCut = item.entryId
+                ? getBestCutForEntry(item.entryId, item.targetSlot?.surface)
+                : undefined;
+              const isCutPlaying = Boolean(bestCut && activePlayback?.attestation.id === bestCut.id);
+              const hasBoundedSpan =
+                Boolean(item.recordingId) &&
+                typeof item.startSec === 'number' &&
+                typeof item.endSec === 'number' &&
+                item.endSec > item.startSec;
+              const spanPlayId = `ask_span_${item.id}`;
+              const isSpanPlaying = activePlayback?.attestation.id === spanPlayId;
               return (
                 <div
                   key={item.id}
@@ -493,6 +506,69 @@ export function AskGrandmaView({
                       >
                         {isBusy ? <Sparkles className="w-3.5 h-3.5 animate-spin" /> : <Mic className="w-3.5 h-3.5" />}
                         {isBusy ? 'Saving & Transcribing…' : 'Record'}
+                      </button>
+                    )}
+
+                    {bestCut && (
+                      <button
+                        type="button"
+                        onClick={() => (isCutPlaying ? stopPlayback() : playAttestation(bestCut))}
+                        title={`Play saved cut "${bestCut.target.surface}" (${bestCut.startSec.toFixed(2)}s–${bestCut.endSec.toFixed(2)}s)`}
+                        className={`h-8 px-2.5 rounded border text-xs inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                          isCutPlaying
+                            ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                            : 'border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-300'
+                        }`}
+                      >
+                        {isCutPlaying ? (
+                          <span className="inline-flex items-end gap-[1.5px] h-3 w-3 shrink-0">
+                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                          </span>
+                        ) : (
+                          <Play className="w-3 h-3 fill-current" />
+                        )}
+                        Play Cut
+                      </button>
+                    )}
+
+                    {hasBoundedSpan && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isSpanPlaying) {
+                            stopPlayback();
+                            return;
+                          }
+                          playSlice({
+                            id: spanPlayId,
+                            label: item.title,
+                            recordingId: item.recordingId!,
+                            segmentId: item.segmentId,
+                            startSec: item.startSec!,
+                            endSec: item.endSec!,
+                            entryId: item.entryId,
+                            contextLd: item.contextLd,
+                          });
+                        }}
+                        title={`Play precomputed span (${item.startSec!.toFixed(1)}s–${item.endSec!.toFixed(1)}s)`}
+                        className={`h-8 px-2.5 rounded border text-xs inline-flex items-center gap-1 cursor-pointer ${
+                          isSpanPlaying
+                            ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                            : 'border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10'
+                        }`}
+                      >
+                        {isSpanPlaying ? (
+                          <span className="inline-flex items-end gap-[1.5px] h-3 w-3 shrink-0">
+                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                          </span>
+                        ) : (
+                          <Play className="w-3 h-3 fill-current" />
+                        )}
+                        Play Span
                       </button>
                     )}
 

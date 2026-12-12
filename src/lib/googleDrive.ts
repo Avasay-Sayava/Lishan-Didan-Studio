@@ -123,23 +123,101 @@ interface DriveFileEntry {
   size?: string;
 }
 
-async function driveJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const token = requireToken();
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(init?.headers || {}),
-    },
+export const DRIVE_UPLOAD_CONCURRENCY = 6;
+const DRIVE_MAX_RETRIES = 4;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchWithDriveRetry(
+  url: string,
+  buildInit: (token: string) => RequestInit,
+  errorLabel: string,
+): Promise<Response> {
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt <= DRIVE_MAX_RETRIES; attempt++) {
+    const token = requireToken();
+    try {
+      const res = await fetch(url, buildInit(token));
+      if (res.status === 401) {
+        cachedAccessToken = null;
+        throw new Error('Your Google Drive session expired. Please click "Sign in with Google" again.');
+      }
+      if (res.status === 429 || (res.status >= 500 && res.status <= 504)) {
+        if (attempt < DRIVE_MAX_RETRIES) {
+          const retryAfter = Number(res.headers.get('Retry-After') || 0);
+          const backoffMs =
+            retryAfter > 0
+              ? Math.min(10000, retryAfter * 1000)
+              : Math.min(8000, 350 * Math.pow(2, attempt) + Math.floor(Math.random() * 250));
+          await sleep(backoffMs);
+          continue;
+        }
+      }
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        throw new Error(`${errorLabel} (HTTP ${res.status}): ${txt.slice(0, 200)}`);
+      }
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Never retry auth expiration or permanent 4xx errors
+      if (/session expired|Sign in with Google Drive|HTTP 4(?!29)\d\d/i.test(msg)) {
+        throw err instanceof Error ? err : new Error(msg);
+      }
+      lastError = err instanceof Error ? err : new Error(msg);
+      if (attempt < DRIVE_MAX_RETRIES) {
+        const backoffMs = Math.min(8000, 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 250));
+        await sleep(backoffMs);
+        continue;
+      }
+    }
+  }
+  throw lastError || new Error(`${errorLabel} failed after retries`);
+}
+
+/**
+ * Bounded parallel worker pool so Drive uploads saturate bandwidth cleanly
+ * without overwhelming browser connection limits or Drive rate limits.
+ */
+async function runWithWorkers<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, workerIndex: number) => Promise<void>,
+): Promise<void> {
+  if (!items.length) return;
+  let nextIdx = 0;
+  let firstError: unknown = null;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  const workers = Array.from({ length: workerCount }, async (_, workerIndex) => {
+    while (!firstError) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      try {
+        await worker(items[idx], workerIndex);
+      } catch (err) {
+        if (!firstError) firstError = err;
+        break;
+      }
+    }
   });
-  if (res.status === 401) {
-    cachedAccessToken = null;
-    throw new Error('Your Google Drive session expired. Please click "Sign in with Google" again.');
-  }
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    throw new Error(`Google Drive error (HTTP ${res.status}): ${txt.slice(0, 200)}`);
-  }
+  await Promise.all(workers);
+  if (firstError) throw firstError;
+}
+
+async function driveJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetchWithDriveRetry(
+    url,
+    (token) => ({
+      ...init,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(init?.headers || {}),
+      },
+    }),
+    'Google Drive error',
+  );
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
@@ -183,7 +261,7 @@ async function listFolderFiles(folderId: string): Promise<DriveFileEntry[]> {
   const out: DriveFileEntry[] = [];
   let pageToken = '';
   do {
-    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,size)&pageSize=200${
+    const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,size)&pageSize=1000${
       pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
     }`;
     const data = await driveJson<{ files?: DriveFileEntry[]; nextPageToken?: string }>(url);
@@ -194,28 +272,20 @@ async function listFolderFiles(folderId: string): Promise<DriveFileEntry[]> {
 }
 
 async function downloadFileText(fileId: string): Promise<string> {
-  const token = requireToken();
-  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (res.status === 401) {
-    cachedAccessToken = null;
-    throw new Error('Your Google Drive session expired. Please sign in again.');
-  }
-  if (!res.ok) throw new Error(`Could not download Drive file (${res.status})`);
+  const res = await fetchWithDriveRetry(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    (token) => ({ headers: { Authorization: `Bearer ${token}` } }),
+    'Could not download Drive file',
+  );
   return res.text();
 }
 
 export async function downloadDriveAudioBlob(fileId: string): Promise<Blob> {
-  const token = requireToken();
-  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (res.status === 401) {
-    cachedAccessToken = null;
-    throw new Error('Your Google Drive session expired. Please sign in again.');
-  }
-  if (!res.ok) throw new Error(`Could not stream audio from Google Drive (${res.status})`);
+  const res = await fetchWithDriveRetry(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    (token) => ({ headers: { Authorization: `Bearer ${token}` } }),
+    'Could not stream audio from Google Drive',
+  );
   return res.blob();
 }
 
@@ -226,7 +296,6 @@ async function upsertFileBlob(
   mimeType: string,
   existingId?: string,
 ): Promise<DriveFileEntry> {
-  const token = requireToken();
   const metadata: Record<string, unknown> = existingId ? { name } : { name, parents: [parentId] };
   const boundary = `naghada_boundary_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const bodyBlob = new Blob([
@@ -241,22 +310,18 @@ async function upsertFileBlob(
     ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingId)}?uploadType=multipart&fields=id,name,mimeType,modifiedTime,size`
     : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,modifiedTime,size';
 
-  const res = await fetch(url, {
-    method: existingId ? 'PATCH' : 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': `multipart/related; boundary=${boundary}`,
-    },
-    body: bodyBlob,
-  });
-  if (res.status === 401) {
-    cachedAccessToken = null;
-    throw new Error('Your Google Drive session expired. Please sign in again.');
-  }
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    throw new Error(`Drive upload failed for ${name} (HTTP ${res.status}): ${txt.slice(0, 180)}`);
-  }
+  const res = await fetchWithDriveRetry(
+    url,
+    (token) => ({
+      method: existingId ? 'PATCH' : 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body: bodyBlob,
+    }),
+    `Drive upload failed for ${name}`,
+  );
   return (await res.json()) as DriveFileEntry;
 }
 
@@ -531,20 +596,29 @@ export async function executeDriveSync(
   const totalFiles =
     snapshot.pendingAudio.length + 9 + cldfPreview.length + (includeWorkbench ? 3 : 0);
   let completedFiles = 0;
+  let activeWorkers = 0;
+
+  const formatProgress = (label: string) =>
+    activeWorkers > 1
+      ? `${completedFiles}/${totalFiles} · ${activeWorkers} workers · ${label}`
+      : `${completedFiles}/${totalFiles} · ${label}`;
 
   const trackUpload = async <T,>(key: string, displayLabel: string, fn: () => Promise<T>): Promise<T> => {
+    activeWorkers++;
     onFileUpdate?.(key, 'uploading');
-    onProgress?.(`${completedFiles}/${totalFiles} · ${displayLabel}`);
+    onProgress?.(formatProgress(displayLabel));
     try {
       const res = await fn();
       completedFiles++;
       onFileUpdate?.(key, 'done');
-      onProgress?.(`${completedFiles}/${totalFiles} · ${displayLabel}`);
+      onProgress?.(formatProgress(displayLabel));
       return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       onFileUpdate?.(key, 'error', msg);
       throw err;
+    } finally {
+      activeWorkers = Math.max(0, activeWorkers - 1);
     }
   };
 
@@ -572,10 +646,9 @@ export async function executeDriveSync(
   const glossaryIds = idMap(glossaryList);
   const studioIds = idMap(studioList);
   const cldfIds = idMap(cldfList);
-  const audioIds = idMap(audioList);
+  const audioEntryMap = new Map(audioList.map((f) => [f.name, f]));
   const workbenchIds = idMap(workbenchList);
 
-  // 1. Upload pending private audio clips first so recordings/attestations carry driveFileId
   const uploadedAudio: Record<string, { fileId: string; name: string; mimeType: string; size: number }> = {};
   for (const af of audioList) {
     uploadedAudio[af.name] = {
@@ -585,132 +658,230 @@ export async function executeDriveSync(
       size: Number(af.size || 0),
     };
   }
+
+  // Stage 1 (Parallel Pool): Upload new/changed audio clips AND all non-audio-dependent curated/workbench files together!
+  type UploadJob = { key: string; label: string; run: () => Promise<void> };
+  const phase1Jobs: UploadJob[] = [];
+
   for (const clip of snapshot.pendingAudio) {
-    const saved = await trackUpload(`audio/${clip.filename}`, clip.filename, () =>
-      upsertFileBlob(
-        audioDir.id,
-        clip.filename,
-        clip.blob,
-        clip.mimeType || 'audio/webm',
-        audioIds.get(clip.filename),
-      ),
-    );
-    uploadedAudio[clip.filename] = {
-      fileId: saved.id,
-      name: saved.name,
-      mimeType: saved.mimeType,
-      size: clip.bytes,
-    };
+    const existing = audioEntryMap.get(clip.filename);
+    const existingSize = existing?.size != null ? Number(existing.size) : -1;
+    // Skip re-uploading audio files that already exist on Drive with the exact same byte size
+    if (existing && existingSize > 0 && existingSize === clip.bytes) {
+      completedFiles++;
+      onFileUpdate?.(`audio/${clip.filename}`, 'done');
+      uploadedAudio[clip.filename] = {
+        fileId: existing.id,
+        name: existing.name,
+        mimeType: existing.mimeType,
+        size: existingSize,
+      };
+      continue;
+    }
+    phase1Jobs.push({
+      key: `audio/${clip.filename}`,
+      label: clip.filename,
+      run: async () => {
+        const saved = await upsertFileBlob(
+          audioDir.id,
+          clip.filename,
+          clip.blob,
+          clip.mimeType || 'audio/webm',
+          existing?.id,
+        );
+        uploadedAudio[clip.filename] = {
+          fileId: saved.id,
+          name: saved.name,
+          mimeType: saved.mimeType,
+          size: clip.bytes,
+        };
+      },
+    });
   }
 
-  // Enrich transcripts/attestations with their Drive file IDs if matched
+  // Non-audio-dependent files can upload concurrently with audio in the same parallel worker pool
+  phase1Jobs.push(
+    {
+      key: 'glossary/words.yaml',
+      label: 'glossary/words.yaml',
+      run: async () => {
+        await upsertFileBlob(
+          glossaryDir.id,
+          'words.yaml',
+          dumpCanonicalYaml(snapshot.words, false),
+          'text/yaml',
+          glossaryIds.get('words.yaml'),
+        );
+      },
+    },
+    {
+      key: 'glossary/roots.yaml',
+      label: 'glossary/roots.yaml',
+      run: async () => {
+        await upsertFileBlob(
+          glossaryDir.id,
+          'roots.yaml',
+          dumpCanonicalYaml(snapshot.roots, true),
+          'text/yaml',
+          glossaryIds.get('roots.yaml'),
+        );
+      },
+    },
+    {
+      key: 'CITATION.cff',
+      label: 'CITATION.cff',
+      run: async () => {
+        await upsertFileBlob(
+          root.id,
+          'CITATION.cff',
+          generateCitationCff(snapshot.words.length, snapshot.roots.length, 'Private Google Drive Vault'),
+          'text/yaml',
+          rootIds.get('CITATION.cff'),
+        );
+      },
+    },
+    {
+      key: 'README.md',
+      label: 'README.md',
+      run: async () => {
+        await upsertFileBlob(
+          root.id,
+          'README.md',
+          generateRepoReadme(
+            snapshot.words.length,
+            snapshot.roots.length,
+            snapshot.attestations.length,
+            snapshot.igt.length,
+          ),
+          'text/markdown',
+          rootIds.get('README.md'),
+        );
+      },
+    },
+    {
+      key: 'studio/speakers.json',
+      label: 'studio/speakers.json',
+      run: async () => {
+        await upsertFileBlob(
+          studioDir.id,
+          'speakers.json',
+          JSON.stringify(snapshot.speakers, null, 2) + '\n',
+          'application/json',
+          studioIds.get('speakers.json'),
+        );
+      },
+    },
+    {
+      key: 'studio/igt.json',
+      label: 'studio/igt.json',
+      run: async () => {
+        await upsertFileBlob(
+          studioDir.id,
+          'igt.json',
+          JSON.stringify(snapshot.igt, null, 2) + '\n',
+          'application/json',
+          studioIds.get('igt.json'),
+        );
+      },
+    },
+    {
+      key: 'studio/academic_meta.json',
+      label: 'studio/academic_meta.json',
+      run: async () => {
+        await upsertFileBlob(
+          studioDir.id,
+          'academic_meta.json',
+          JSON.stringify(snapshot.entryMeta, null, 2) + '\n',
+          'application/json',
+          studioIds.get('academic_meta.json'),
+        );
+      },
+    },
+  );
+
+  if (includeWorkbench && workbenchDir) {
+    phase1Jobs.push(
+      {
+        key: 'workbench/staging.json',
+        label: 'workbench/staging.json',
+        run: async () => {
+          await upsertFileBlob(
+            workbenchDir.id,
+            'staging.json',
+            JSON.stringify(snapshot.staging, null, 2) + '\n',
+            'application/json',
+            workbenchIds.get('staging.json'),
+          );
+        },
+      },
+      {
+        key: 'workbench/dismissed.json',
+        label: 'workbench/dismissed.json',
+        run: async () => {
+          await upsertFileBlob(
+            workbenchDir.id,
+            'dismissed.json',
+            JSON.stringify(snapshot.dismissed, null, 2) + '\n',
+            'application/json',
+            workbenchIds.get('dismissed.json'),
+          );
+        },
+      },
+      {
+        key: 'workbench/whatsapp_chat.json',
+        label: 'workbench/whatsapp_chat.json',
+        run: async () => {
+          await upsertFileBlob(
+            workbenchDir.id,
+            'whatsapp_chat.json',
+            JSON.stringify(snapshot.whatsappMessages, null, 2) + '\n',
+            'application/json',
+            workbenchIds.get('whatsapp_chat.json'),
+          );
+        },
+      },
+    );
+  }
+
+  onProgress?.(`${completedFiles}/${totalFiles} · Starting ${Math.min(DRIVE_UPLOAD_CONCURRENCY, Math.max(1, phase1Jobs.length))} parallel workers…`);
+  await runWithWorkers(phase1Jobs, DRIVE_UPLOAD_CONCURRENCY, async (job) => {
+    await trackUpload(job.key, job.label, job.run);
+  });
+
+  // Enrich transcripts (including per-segment WhatsApp clips) and attestations with Drive file IDs
+  const lookupUploadedId = (raw?: string): string | undefined => {
+    if (!raw) return undefined;
+    const cleaned = raw.startsWith('local_audio:') ? raw.slice(12) : raw;
+    const base = cleaned.split(/[\\/]/).pop() || cleaned;
+    return uploadedAudio[cleaned]?.fileId || uploadedAudio[base]?.fileId;
+  };
+
   const syncedTranscripts = snapshot.transcripts.map((tr) => {
-    const fname = tr.local_filename || (tr.audio_url?.startsWith('local_audio:') ? tr.audio_url.slice(12) : '');
-    const hit = fname ? uploadedAudio[fname] : undefined;
-    return hit ? { ...tr, driveFileId: hit.fileId } : tr;
+    const recDriveId = lookupUploadedId(tr.local_filename || tr.audio_url) || tr.driveFileId;
+    let segChanged = false;
+    const nextSegs = (tr.segments || []).map((seg) => {
+      const segHit =
+        lookupUploadedId(seg.local_filename) ||
+        lookupUploadedId(seg.audio_file) ||
+        lookupUploadedId(seg.audio_url);
+      if (segHit && seg.driveFileId !== segHit) {
+        segChanged = true;
+        return { ...seg, driveFileId: segHit };
+      }
+      return seg;
+    });
+    if (recDriveId !== tr.driveFileId || segChanged) {
+      return { ...tr, driveFileId: recDriveId, segments: segChanged ? nextSegs : tr.segments };
+    }
+    return tr;
   });
+
   const syncedAttestations = snapshot.attestations.map((att) => {
-    const fname =
-      att.audioFilename || (att.audioUrl?.startsWith('local_audio:') ? att.audioUrl.slice(12) : '');
-    const hit = fname ? uploadedAudio[fname] : undefined;
-    return hit ? { ...att, driveFileId: hit.fileId } : att;
+    const hitId = lookupUploadedId(att.audioFilename || att.audioUrl);
+    return hitId ? { ...att, driveFileId: hitId } : att;
   });
 
-  // 2. Upload curated glossary YAML + README + CITATION.cff
-  await Promise.all([
-    trackUpload('glossary/words.yaml', 'glossary/words.yaml', () =>
-      upsertFileBlob(
-        glossaryDir.id,
-        'words.yaml',
-        dumpCanonicalYaml(snapshot.words, false),
-        'text/yaml',
-        glossaryIds.get('words.yaml'),
-      ),
-    ),
-    trackUpload('glossary/roots.yaml', 'glossary/roots.yaml', () =>
-      upsertFileBlob(
-        glossaryDir.id,
-        'roots.yaml',
-        dumpCanonicalYaml(snapshot.roots, true),
-        'text/yaml',
-        glossaryIds.get('roots.yaml'),
-      ),
-    ),
-    trackUpload('CITATION.cff', 'CITATION.cff', () =>
-      upsertFileBlob(
-        root.id,
-        'CITATION.cff',
-        generateCitationCff(snapshot.words.length, snapshot.roots.length, 'Private Google Drive Vault'),
-        'text/yaml',
-        rootIds.get('CITATION.cff'),
-      ),
-    ),
-    trackUpload('README.md', 'README.md', () =>
-      upsertFileBlob(
-        root.id,
-        'README.md',
-        generateRepoReadme(
-          snapshot.words.length,
-          snapshot.roots.length,
-          syncedAttestations.length,
-          snapshot.igt.length,
-        ),
-        'text/markdown',
-        rootIds.get('README.md'),
-      ),
-    ),
-  ]);
-
-  // 3. Upload curated studio/*.json
-  await Promise.all([
-    trackUpload('studio/transcripts.json', 'studio/transcripts.json', () =>
-      upsertFileBlob(
-        studioDir.id,
-        'transcripts.json',
-        JSON.stringify(syncedTranscripts, null, 2) + '\n',
-        'application/json',
-        studioIds.get('transcripts.json'),
-      ),
-    ),
-    trackUpload('studio/attestations.json', 'studio/attestations.json', () =>
-      upsertFileBlob(
-        studioDir.id,
-        'attestations.json',
-        JSON.stringify(syncedAttestations, null, 2) + '\n',
-        'application/json',
-        studioIds.get('attestations.json'),
-      ),
-    ),
-    trackUpload('studio/speakers.json', 'studio/speakers.json', () =>
-      upsertFileBlob(
-        studioDir.id,
-        'speakers.json',
-        JSON.stringify(snapshot.speakers, null, 2) + '\n',
-        'application/json',
-        studioIds.get('speakers.json'),
-      ),
-    ),
-    trackUpload('studio/igt.json', 'studio/igt.json', () =>
-      upsertFileBlob(
-        studioDir.id,
-        'igt.json',
-        JSON.stringify(snapshot.igt, null, 2) + '\n',
-        'application/json',
-        studioIds.get('igt.json'),
-      ),
-    ),
-    trackUpload('studio/academic_meta.json', 'studio/academic_meta.json', () =>
-      upsertFileBlob(
-        studioDir.id,
-        'academic_meta.json',
-        JSON.stringify(snapshot.entryMeta, null, 2) + '\n',
-        'application/json',
-        studioIds.get('academic_meta.json'),
-      ),
-    ),
-  ]);
-
-  // 4. Upload CLDF v1.0 tables
+  // Stage 2 (Parallel Pool): Upload audio-dependent manifests (transcripts, attestations, CLDF tables)
   const cldfFiles = generateCldfPackageFiles(
     snapshot.words,
     snapshot.roots,
@@ -720,49 +891,51 @@ export async function executeDriveSync(
     snapshot.entryMeta,
     false,
   );
-  await Promise.all(
-    cldfFiles.map((f) => {
+
+  const phase2Jobs: UploadJob[] = [
+    {
+      key: 'studio/transcripts.json',
+      label: 'studio/transcripts.json',
+      run: async () => {
+        await upsertFileBlob(
+          studioDir.id,
+          'transcripts.json',
+          JSON.stringify(syncedTranscripts, null, 2) + '\n',
+          'application/json',
+          studioIds.get('transcripts.json'),
+        );
+      },
+    },
+    {
+      key: 'studio/attestations.json',
+      label: 'studio/attestations.json',
+      run: async () => {
+        await upsertFileBlob(
+          studioDir.id,
+          'attestations.json',
+          JSON.stringify(syncedAttestations, null, 2) + '\n',
+          'application/json',
+          studioIds.get('attestations.json'),
+        );
+      },
+    },
+    ...cldfFiles.map((f) => {
       const name = f.path.replace(/^cldf\//, '');
       const cleanKey = `cldf/${name}`;
       const mime = name.endsWith('.json') ? 'application/json' : 'text/csv';
-      return trackUpload(cleanKey, cleanKey, () =>
-        upsertFileBlob(cldfDir.id, name, f.content, mime, cldfIds.get(name)),
-      );
+      return {
+        key: cleanKey,
+        label: cleanKey,
+        run: async () => {
+          await upsertFileBlob(cldfDir.id, name, f.content, mime, cldfIds.get(name));
+        },
+      };
     }),
-  );
+  ];
 
-  // 5. Upload private cross-device workbench/ (staging, dismissed & chat — strictly separated from archive/exports!)
-  if (includeWorkbench && workbenchDir) {
-    await Promise.all([
-      trackUpload('workbench/staging.json', 'workbench/staging.json', () =>
-        upsertFileBlob(
-          workbenchDir.id,
-          'staging.json',
-          JSON.stringify(snapshot.staging, null, 2) + '\n',
-          'application/json',
-          workbenchIds.get('staging.json'),
-        ),
-      ),
-      trackUpload('workbench/dismissed.json', 'workbench/dismissed.json', () =>
-        upsertFileBlob(
-          workbenchDir.id,
-          'dismissed.json',
-          JSON.stringify(snapshot.dismissed, null, 2) + '\n',
-          'application/json',
-          workbenchIds.get('dismissed.json'),
-        ),
-      ),
-      trackUpload('workbench/whatsapp_chat.json', 'workbench/whatsapp_chat.json', () =>
-        upsertFileBlob(
-          workbenchDir.id,
-          'whatsapp_chat.json',
-          JSON.stringify(snapshot.whatsappMessages, null, 2) + '\n',
-          'application/json',
-          workbenchIds.get('whatsapp_chat.json'),
-        ),
-      ),
-    ]);
-  }
+  await runWithWorkers(phase2Jobs, DRIVE_UPLOAD_CONCURRENCY, async (job) => {
+    await trackUpload(job.key, job.label, job.run);
+  });
 
   return {
     folderId: root.id,

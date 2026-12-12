@@ -24,6 +24,11 @@ import type {
 } from '../../shared/types';
 import { foldForSearch } from '../../server/yaml';
 import { api, resolvePlayableAudio } from '../lib/api';
+import {
+  decodeAudioBlobCached,
+  playPrecomputedCut,
+  type ActiveCutPlaybackHandle,
+} from '../lib/audioSlice';
 
 export interface WordClipAlignerInitial {
   attestation?: Attestation;
@@ -53,6 +58,7 @@ interface WordClipAlignerModalProps {
   words: WordEntry[];
   roots: RootEntry[];
   transcripts: TranscriptRecording[];
+  attestations?: Attestation[];
   aiEnabled: boolean;
   initial?: WordClipAlignerInitial | null;
   onSaved: (att: Attestation) => void;
@@ -101,36 +107,26 @@ function generateFallbackPeaks(seedText: string, count = 160): number[] {
   return peaks;
 }
 
-async function decodePeaksFromBlob(blob: Blob, barCount = 160): Promise<number[] | null> {
+async function decodePeaksFromBlob(blob: Blob, filename: string, barCount = 160): Promise<number[] | null> {
   try {
-    const Ctx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctx) return null;
-    const ctx = new Ctx();
-    try {
-      const arrayBuf = await blob.arrayBuffer();
-      const audioBuf = await ctx.decodeAudioData(arrayBuf.slice(0));
-      const ch = audioBuf.getChannelData(0);
-      if (!ch || ch.length === 0) return null;
-      const step = Math.max(1, Math.floor(ch.length / barCount));
-      const peaks: number[] = [];
-      let maxPeak = 0.001;
-      for (let i = 0; i < barCount; i++) {
-        const start = i * step;
-        const end = Math.min(ch.length, start + step);
-        let peak = 0;
-        for (let j = start; j < end; j += Math.max(1, Math.floor((end - start) / 64))) {
-          const abs = Math.abs(ch[j]);
-          if (abs > peak) peak = abs;
-        }
-        peaks.push(peak);
-        if (peak > maxPeak) maxPeak = peak;
+    const audioBuf = await decodeAudioBlobCached(blob, filename);
+    const ch = audioBuf.getChannelData(0);
+    if (!ch || ch.length === 0) return null;
+    const step = Math.max(1, Math.floor(ch.length / barCount));
+    const peaks: number[] = [];
+    let maxPeak = 0.001;
+    for (let i = 0; i < barCount; i++) {
+      const start = i * step;
+      const end = Math.min(ch.length, start + step);
+      let peak = 0;
+      for (let j = start; j < end; j += Math.max(1, Math.floor((end - start) / 64))) {
+        const abs = Math.abs(ch[j]);
+        if (abs > peak) peak = abs;
       }
-      return peaks.map((p) => Math.max(0.06, p / maxPeak));
-    } finally {
-      void ctx.close().catch(() => {});
+      peaks.push(peak);
+      if (peak > maxPeak) maxPeak = peak;
     }
+    return peaks.map((p) => Math.max(0.06, p / maxPeak));
   } catch {
     return null;
   }
@@ -142,6 +138,7 @@ export function WordClipAlignerModal({
   words,
   roots,
   transcripts,
+  attestations = [],
   aiEnabled,
   initial,
   onSaved,
@@ -150,8 +147,13 @@ export function WordClipAlignerModal({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef<number | null>(null);
+  const cutHandleRef = useRef<ActiveCutPlaybackHandle | null>(null);
+  const audioBlobRef = useRef<{ blob: Blob; filename: string } | null>(null);
   const dragModeRef = useRef<'start' | 'end' | 'move' | 'scrub' | null>(null);
   const dragOffsetRef = useRef<number>(0);
+
+  // Active existing attestation ID if editing an existing cut
+  const [editingAttestationId, setEditingAttestationId] = useState<string | undefined>(undefined);
 
   // Audio source state
   const [recordingId, setRecordingId] = useState('');
@@ -256,6 +258,7 @@ export function WordClipAlignerModal({
   useEffect(() => {
     if (!open) return;
     const att = initial?.attestation;
+    setEditingAttestationId(att?.id);
     const initRecId = att?.recordingId || initial?.recordingId || '';
     const initSegId = att?.segmentId || initial?.segmentId;
     const initFname = att?.audioFilename || initial?.audioFilename;
@@ -361,8 +364,12 @@ export function WordClipAlignerModal({
         filename: audioFilename,
         driveFileId,
       });
-      if (cancelled || !blobObj) return;
-      const decoded = await decodePeaksFromBlob(blobObj.blob, 160);
+      if (cancelled || !blobObj) {
+        audioBlobRef.current = null;
+        return;
+      }
+      audioBlobRef.current = { blob: blobObj.blob, filename: blobObj.filename || audioFilename || recordingId || 'clip' };
+      const decoded = await decodePeaksFromBlob(blobObj.blob, audioBlobRef.current.filename, 160);
       if (!cancelled && decoded) {
         setPeaks(decoded);
         setPeaksDecoded(true);
@@ -374,16 +381,19 @@ export function WordClipAlignerModal({
     };
   }, [open, audioUrlRef, audioFilename, driveFileId, recordingId]);
 
-  // Keep playback rate synced
+  // Keep playback rate synced for both full HTML <audio> and Web Audio precomputed cut player
   useEffect(() => {
     if (audioRef.current) {
       audioRef.current.playbackRate = playbackRate;
     }
+    if (cutHandleRef.current) {
+      cutHandleRef.current.setPlaybackRate(playbackRate);
+    }
   }, [playbackRate, playableUrl]);
 
-  // Live RAF playhead loop (clamps cleanly to [startSec, endSec] when playingCutOnly)
+  // Live RAF playhead loop (used when playing full recording via <audio>, or fallback cut playback)
   useEffect(() => {
-    if (!open || !isPlaying) {
+    if (!open || !isPlaying || cutHandleRef.current) {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       return;
     }
@@ -395,7 +405,7 @@ export function WordClipAlignerModal({
       }
       const t = el.currentTime;
       setCurrentSec(t);
-      if (playingCutOnly && t >= endSec) {
+      if (playingCutOnly && t >= endSec - 0.015) {
         if (loopCut) {
           el.currentTime = startSec;
           setCurrentSec(startSec);
@@ -418,8 +428,14 @@ export function WordClipAlignerModal({
 
   // Stop audio when modal closes
   useEffect(() => {
-    if (!open && audioRef.current) {
-      audioRef.current.pause();
+    if (!open) {
+      if (cutHandleRef.current) {
+        cutHandleRef.current.stop();
+        cutHandleRef.current = null;
+      }
+      if (audioRef.current) {
+        audioRef.current.pause();
+      }
     }
   }, [open]);
 
@@ -614,24 +630,76 @@ export function WordClipAlignerModal({
     dragModeRef.current = null;
   };
 
-  const playRange = (cutOnly: boolean, customStart?: number, customEnd?: number) => {
-    const el = audioRef.current;
-    if (!el || !playableUrl) return;
-    const s = customStart ?? startSec;
-    const e = customEnd ?? endSec;
-    el.playbackRate = playbackRate;
-    el.currentTime = cutOnly ? Math.max(0, s) : Math.max(0, currentSec >= duration - 0.1 ? 0 : currentSec);
-    setPlayingCutOnly(cutOnly);
-    if (customStart !== undefined) setStartSec(s);
-    if (customEnd !== undefined) setEndSec(e);
-    setCurrentSec(el.currentTime);
-    void el.play().then(() => setIsPlaying(true));
-  };
-
   const stopPlayback = () => {
+    if (cutHandleRef.current) {
+      cutHandleRef.current.stop();
+      cutHandleRef.current = null;
+    }
     audioRef.current?.pause();
     setIsPlaying(false);
     setPlayingCutOnly(false);
+  };
+
+  const playRange = (cutOnly: boolean, customStart?: number, customEnd?: number) => {
+    const s = Math.max(0, customStart ?? startSec);
+    const e = Math.max(s + 0.05, customEnd ?? endSec);
+    if (customStart !== undefined) setStartSec(s);
+    if (customEnd !== undefined) setEndSec(e);
+
+    // Stop any previous playback first
+    if (cutHandleRef.current) {
+      cutHandleRef.current.stop();
+      cutHandleRef.current = null;
+    }
+    audioRef.current?.pause();
+
+    // Primary zero-bleed path for word cuts: play precomputed exact trimmed AudioBuffer!
+    if (cutOnly && audioBlobRef.current) {
+      const { blob, filename } = audioBlobRef.current;
+      setPlayingCutOnly(true);
+      setCurrentSec(s);
+      void playPrecomputedCut({
+        blob,
+        filename,
+        startSec: s,
+        endSec: e,
+        playbackRate,
+        loop: loopCut,
+        onStart: ({ startSec: started }) => {
+          setCurrentSec(started);
+          setIsPlaying(true);
+        },
+        onProgress: ({ currentSec: cur }) => {
+          setCurrentSec(cur);
+        },
+        onEnded: () => {
+          cutHandleRef.current = null;
+          setCurrentSec(e);
+          setIsPlaying(false);
+          setPlayingCutOnly(false);
+        },
+      })
+        .then((handle) => {
+          cutHandleRef.current = handle;
+        })
+        .catch(() => {
+          // Fallback to <audio> element if Web Audio decoding fails
+          const el = audioRef.current;
+          if (!el || !playableUrl) return;
+          el.playbackRate = playbackRate;
+          el.currentTime = s;
+          void el.play().then(() => setIsPlaying(true));
+        });
+      return;
+    }
+
+    const el = audioRef.current;
+    if (!el || !playableUrl) return;
+    el.playbackRate = playbackRate;
+    el.currentTime = cutOnly ? s : Math.max(0, currentSec >= duration - 0.1 ? 0 : currentSec);
+    setPlayingCutOnly(cutOnly);
+    setCurrentSec(el.currentTime);
+    void el.play().then(() => setIsPlaying(true));
   };
 
   const handleAiLocate = async () => {
@@ -651,6 +719,17 @@ export function WordClipAlignerModal({
         onNotify('Audio file not found locally — upload or attach your audio folder first.', 'error');
         return;
       }
+      // If this clip comes from a known segment inside a longer recording, narrow AI search to that segment window!
+      const rec = transcripts.find((t) => t.id === recordingId);
+      const seg = segmentId ? rec?.segments?.find((s) => s.id === segmentId) : undefined;
+      const hasSegBounds =
+        seg &&
+        typeof seg.start === 'number' &&
+        typeof seg.end === 'number' &&
+        seg.end > seg.start &&
+        duration > 0 &&
+        seg.end - seg.start < duration - 6;
+
       const res = await api.aiLocateWord({
         file: blobObj.blob,
         filename: blobObj.filename || audioFilename || 'clip.mp3',
@@ -659,6 +738,8 @@ export function WordClipAlignerModal({
         meaningHe: contextHe || undefined,
         meaningEn: contextEn || undefined,
         durationSec: duration > 0 ? duration : undefined,
+        windowStartSec: hasSegBounds ? seg!.start : undefined,
+        windowEndSec: hasSegBounds ? seg!.end : undefined,
         provider: aiProvider,
       });
       setAiMatches(res.matches || []);
@@ -677,7 +758,7 @@ export function WordClipAlignerModal({
         onNotify(
           `AI found ${res.matches.length} occurrence(s) via ${res.provider} (${fmtSec(best.startSec)}–${fmtSec(best.endSec)})`,
         );
-        // Auto-preview the detected word cut!
+        // Auto-preview the detected word cut (zero-bleed precomputed buffer!)
         setTimeout(() => playRange(true, best.startSec, best.endSec), 60);
       } else {
         onNotify('AI did not detect that exact word in this clip — drag IN/OUT handles manually.', 'error');
@@ -823,26 +904,52 @@ export function WordClipAlignerModal({
     return opts;
   }, [selectedWordObj, selectedRootObj, customSurface, targetWord]);
 
-  // Auto-pick best matching slot when entry changes
+  // Auto-pick best matching slot when entry or initial target changes (matching exact surface + formKey/stemId/baseKey)
   useEffect(() => {
     if (!slotOptions.length) {
       setSelectedSlotKey('');
       return;
     }
+    const foldedTarget = foldForSearch(initial?.targetWord || targetWord);
     const att = initial?.attestation;
     if (att && att.target.entryId === selectedEntryId) {
-      const exact = slotOptions.find(
+      const attSurface = foldForSearch(att.target.surface);
+      const exactWithSurface = slotOptions.find(
         (o) =>
           o.slot.kind === att.target.kind &&
           (o.slot.formKey || '') === (att.target.formKey || '') &&
+          (o.slot.stemId || '') === (att.target.stemId || '') &&
+          (o.slot.baseKey || '') === (att.target.baseKey || '') &&
+          foldForSearch(o.slot.surface) === attSurface,
+      );
+      if (exactWithSurface) {
+        setSelectedSlotKey(exactWithSurface.key);
+        return;
+      }
+      const exactNoSurface = slotOptions.find(
+        (o) =>
+          o.slot.kind === att.target.kind &&
+          (o.slot.formKey || '') === (att.target.formKey || '') &&
+          (o.slot.stemId || '') === (att.target.stemId || '') &&
           (o.slot.baseKey || '') === (att.target.baseKey || ''),
       );
-      if (exact) {
-        setSelectedSlotKey(exact.key);
+      if (exactNoSurface) {
+        setSelectedSlotKey(exactNoSurface.key);
         return;
       }
     }
     if (initial?.formKey) {
+      const exactFormAndSurface = foldedTarget
+        ? slotOptions.find(
+            (o) =>
+              o.slot.formKey === initial.formKey &&
+              foldForSearch(o.slot.surface) === foldedTarget,
+          )
+        : undefined;
+      if (exactFormAndSurface) {
+        setSelectedSlotKey(exactFormAndSurface.key);
+        return;
+      }
       const byForm = slotOptions.find((o) => o.slot.formKey === initial.formKey);
       if (byForm) {
         setSelectedSlotKey(byForm.key);
@@ -850,16 +957,34 @@ export function WordClipAlignerModal({
       }
     }
     if (initial?.baseKey) {
-      const byBase = slotOptions.find((o) => o.slot.baseKey === initial.baseKey);
+      const exactBase = slotOptions.find(
+        (o) =>
+          o.slot.baseKey === initial.baseKey &&
+          (!initial.stemId || o.slot.stemId === initial.stemId) &&
+          (!foldedTarget || foldForSearch(o.slot.surface) === foldedTarget),
+      );
+      if (exactBase) {
+        setSelectedSlotKey(exactBase.key);
+        return;
+      }
+      const byBase = slotOptions.find(
+        (o) => o.slot.baseKey === initial.baseKey && (!initial.stemId || o.slot.stemId === initial.stemId),
+      );
       if (byBase) {
         setSelectedSlotKey(byBase.key);
         return;
       }
     }
-    const folded = foldForSearch(targetWord);
-    const bySurface = folded ? slotOptions.find((o) => foldForSearch(o.slot.surface) === folded) : undefined;
+    if (initial?.slotKind === 'word_head') {
+      const byHead = slotOptions.find((o) => o.slot.kind === 'word_head');
+      if (byHead) {
+        setSelectedSlotKey(byHead.key);
+        return;
+      }
+    }
+    const bySurface = foldedTarget ? slotOptions.find((o) => foldForSearch(o.slot.surface) === foldedTarget) : undefined;
     setSelectedSlotKey(bySurface?.key || slotOptions[0].key);
-  }, [slotOptions, selectedEntryId, initial, targetWord]);
+  }, [slotOptions, selectedEntryId, initial]);
 
   const handleSaveLink = async () => {
     if (!selectedEntryId) {
@@ -884,7 +1009,7 @@ export function WordClipAlignerModal({
     setSaving(true);
     try {
       const { attestation } = await api.saveAttestation({
-        id: initial?.attestation?.id,
+        id: editingAttestationId,
         target: chosenSlot,
         recordingId: recordingId || `clip_${audioFilename || Date.now()}`,
         segmentId,
@@ -971,6 +1096,71 @@ export function WordClipAlignerModal({
               setPlayingCutOnly(false);
             }}
           />
+
+          {/* Existing Saved Cuts Strip for this Glossary Entry (load to refine or start a fresh cut) */}
+          {selectedEntryId && (() => {
+            const entryCuts = attestations.filter((a) => a.target.entryId === selectedEntryId);
+            if (entryCuts.length === 0) return null;
+            return (
+              <div className="p-2.5 rounded border border-[#0F5C6E]/35 bg-[#0F5C6E]/6 dark:bg-[#38BDF8]/8 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[11px] text-[#0F5C6E] dark:text-[#38BDF8]">
+                    Existing Recording Cuts for {selectedWordObj?.word || selectedRootObj?.root || selectedEntryId} ({entryCuts.length})
+                  </span>
+                  {editingAttestationId && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingAttestationId(undefined)}
+                      className="text-[10.5px] font-mono text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer"
+                    >
+                      + Save as New Cut instead
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {entryCuts.map((c) => {
+                    const isLoaded = editingAttestationId === c.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          stopPlayback();
+                          setEditingAttestationId(c.id);
+                          setRecordingId(c.recordingId);
+                          setSegmentId(c.segmentId);
+                          setAudioFilename(c.audioFilename);
+                          setAudioUrlRef(c.audioUrl);
+                          setDriveFileId(c.driveFileId);
+                          setSpeaker(c.speaker || 'Grandma');
+                          setContextLd(c.contextLd || '');
+                          setContextHe(c.contextHe || '');
+                          setContextEn(c.contextEn || '');
+                          setStartSec(c.startSec);
+                          setEndSec(c.endSec);
+                          setCurrentSec(c.startSec);
+                          setTargetWord(c.target.surface);
+                          setCustomSurface(c.target.surface);
+                        }}
+                        className={`px-2 py-0.5 rounded border text-[11px] font-mono inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                          isLoaded
+                            ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                            : 'border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D] hover:border-[#0F5C6E]'
+                        }`}
+                        title={`Load existing cut "${c.target.surface}" (${c.speaker}, ${fmtSec(c.startSec)}–${fmtSec(c.endSec)})`}
+                      >
+                        <Scissors className="w-2.5 h-2.5" />
+                        <span className="font-sans font-medium">{c.target.surface}</span>
+                        <span className="opacity-75">
+                          {fmtSec(c.startSec)}–{fmtSec(c.endSec)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Section 1: Audio Clip Selection */}
           <div className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#181B20] space-y-2">
@@ -1453,7 +1643,7 @@ export function WordClipAlignerModal({
               className="h-8 px-3.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] disabled:opacity-45 text-white font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-              {initial?.attestation ? 'Update Word Clip' : 'Save & Link to Word'}
+              {editingAttestationId ? 'Update Word Clip' : 'Save & Link to Word'}
             </button>
           </div>
         </div>

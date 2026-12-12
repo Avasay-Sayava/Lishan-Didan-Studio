@@ -34,6 +34,7 @@ import type {
   WordMeaning,
 } from '../../shared/types';
 import { api, resolvePlayableAudio } from '../lib/api';
+import { useAudioCuts } from '../lib/audioCutContext';
 import { isAudioFilename } from '../lib/localStore';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
@@ -85,6 +86,7 @@ export function StagingDetectorsView({
   onRefreshBootstrap,
   onNotify,
 }: StagingDetectorsViewProps) {
+  const { activePlayback, playAttestation, stopPlayback, getCutsForSurface } = useAudioCuts();
   const [subTab, setSubTab] = useState<'queue' | 'whatsapp' | 'detectors'>('queue');
   const [detectorTab, setDetectorTab] = useState<'duplicates' | 'roots' | 'cf' | 'schema' | 'unindexed' | 'dismissed'>('duplicates');
   const [report, setReport] = useState<DetectorReport | null>(null);
@@ -1022,6 +1024,14 @@ export function StagingDetectorsView({
                     ? (draft.stems as Array<Record<string, unknown>>)
                     : [];
                   const isMissingWord = !item.word.trim();
+                  const wordCuts = item.word.trim() ? getCutsForSurface(item.word) : [];
+                  const itemAudioSet = new Set((item.audios || []).map((a) => a.split(/[\\/]/).pop()?.toLowerCase() || ''));
+                  const bestCut =
+                    wordCuts.find((c) => {
+                      const bn = (c.audioFilename || c.audioUrl || '').replace(/^local_audio:/i, '').split(/[\\/]/).pop()?.toLowerCase() || '';
+                      return Boolean(bn && itemAudioSet.has(bn));
+                    }) || wordCuts[0];
+                  const isBestCutPlaying = Boolean(bestCut && activePlayback?.attestation.id === bestCut.id);
 
                   return (
                     <div key={item.id} className="px-2.5 py-2 space-y-1.5 text-xs">
@@ -1160,34 +1170,70 @@ export function StagingDetectorsView({
                             in glossary
                           </span>
                         )}
+                        {bestCut && (
+                          <button
+                            type="button"
+                            onClick={() => (isBestCutPlaying ? stopPlayback() : playAttestation(bestCut))}
+                            className={`px-1.5 rounded font-mono text-[10px] inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                              isBestCutPlaying
+                                ? 'bg-[#0F5C6E] text-white'
+                                : 'bg-emerald-100/90 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-200/80 dark:hover:bg-emerald-900/60'
+                            }`}
+                            title={`Play saved cut "${bestCut.target.surface}" (${bestCut.startSec.toFixed(2)}s–${bestCut.endSec.toFixed(2)}s)`}
+                          >
+                            {isBestCutPlaying ? (
+                              <span className="inline-flex items-end gap-[1.5px] h-2.5 w-2.5 shrink-0">
+                                <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                                <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                                <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                              </span>
+                            ) : (
+                              <Play className="w-2.5 h-2.5 fill-current" />
+                            )}
+                            Cut {bestCut.startSec.toFixed(1)}–{bestCut.endSec.toFixed(1)}s
+                          </button>
+                        )}
                         {item.audios && item.audios.length > 0 && (
                           <>
                             <button
                               type="button"
                               onClick={() => void handlePlayStagingAudio(item.id, item.audios![0])}
                               className="px-1.5 rounded bg-[#0F5C6E]/12 dark:bg-[#38BDF8]/15 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer hover:underline"
-                              title={`Play ${item.audios[0]}`}
+                              title={`Play full clip ${item.audios[0]}`}
                             >
                               <Volume2 className="w-3 h-3" /> {item.audios.length} audio
                             </button>
                             {onOpenWordClipAligner && (
                               <button
                                 type="button"
-                                onClick={() =>
+                                onClick={() => {
+                                  const af0 = item.audios![0];
+                                  const matchCut = wordCuts.find((c) => {
+                                    const bn = (c.audioFilename || c.audioUrl || '').replace(/^local_audio:/i, '').split(/[\\/]/).pop()?.toLowerCase() || '';
+                                    return bn === (af0.split(/[\\/]/).pop()?.toLowerCase() || '');
+                                  });
                                   onOpenWordClipAligner({
+                                    attestation: matchCut,
                                     targetWord: item.word,
-                                    entryType: item.entryType,
-                                    audioFilename: item.audios![0],
-                                    speaker: item.sender || 'Grandma',
+                                    entryType: matchCut
+                                      ? matchCut.target.kind === 'root_base' || matchCut.target.entryId.startsWith('r')
+                                        ? 'root'
+                                        : 'word'
+                                      : item.entryType,
+                                    entryId: matchCut?.target.entryId,
+                                    audioFilename: af0,
+                                    speaker: matchCut?.speaker || item.sender || 'Grandma',
+                                    startSec: matchCut?.startSec,
+                                    endSec: matchCut?.endSec,
                                     contextLd: item.rawLine || item.context?.[0],
                                     contextHe: item.meaning_he,
                                     contextEn: item.meaning_en,
-                                  })
-                                }
+                                  });
+                                }}
                                 className="px-1.5 rounded border border-[#0F5C6E]/35 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
                                 title="Define where this word starts & ends in the voice note (AI) and link to Glossary"
                               >
-                                <Scissors className="w-2.5 h-2.5" /> Clip Word (AI)
+                                <Scissors className="w-2.5 h-2.5" /> {bestCut ? 'Edit Cut (AI)' : 'Clip Word (AI)'}
                               </button>
                             )}
                           </>
@@ -1276,37 +1322,67 @@ export function StagingDetectorsView({
                               <span className="text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E]">
                                 Voice notes:
                               </span>
-                              {item.audios.map((af) => (
-                                <div key={af} className="inline-flex items-center gap-0.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => void handlePlayStagingAudio(item.id, af)}
-                                    className="px-2 py-0.5 rounded-l border border-[#0F5C6E]/35 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/12 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer hover:bg-[#0F5C6E]/15"
-                                  >
-                                    <Play className="w-3 h-3" /> {af}
-                                  </button>
-                                  {onOpenWordClipAligner && (
+                              {item.audios.map((af) => {
+                                const afBase = af.split(/[\\/]/).pop()?.toLowerCase() || '';
+                                const afCut = wordCuts.find((c) => {
+                                  const bn = (c.audioFilename || c.audioUrl || '').replace(/^local_audio:/i, '').split(/[\\/]/).pop()?.toLowerCase() || '';
+                                  return Boolean(bn && bn === afBase);
+                                });
+                                const playingAfCut = Boolean(afCut && activePlayback?.attestation.id === afCut.id);
+                                return (
+                                  <div key={af} className="inline-flex items-center gap-0.5">
+                                    {afCut && (
+                                      <button
+                                        type="button"
+                                        onClick={() => (playingAfCut ? stopPlayback() : playAttestation(afCut))}
+                                        title={`Play saved cut (${afCut.startSec.toFixed(2)}s–${afCut.endSec.toFixed(2)}s)`}
+                                        className={`px-1.5 py-0.5 rounded-l border border-r-0 font-mono text-[10.5px] inline-flex items-center gap-1 cursor-pointer ${
+                                          playingAfCut
+                                            ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                                            : 'border-emerald-500/45 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300'
+                                        }`}
+                                      >
+                                        <Play className="w-2.5 h-2.5 fill-current" /> Cut
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
-                                      onClick={() =>
-                                        onOpenWordClipAligner({
-                                          targetWord: item.word,
-                                          entryType: item.entryType,
-                                          audioFilename: af,
-                                          speaker: item.sender || 'Grandma',
-                                          contextLd: item.rawLine || item.context?.[0],
-                                          contextHe: item.meaning_he,
-                                          contextEn: item.meaning_en,
-                                        })
-                                      }
-                                      title={`Define word start/end in ${af} (AI) & link to Glossary`}
-                                      className="px-1.5 py-0.5 rounded-r border border-l-0 border-[#0F5C6E]/35 bg-white dark:bg-[#1A1E24] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-mono text-[10.5px] inline-flex items-center gap-0.5 cursor-pointer"
+                                      onClick={() => void handlePlayStagingAudio(item.id, af)}
+                                      className={`px-2 py-0.5 ${afCut ? '' : 'rounded-l'} border border-[#0F5C6E]/35 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/12 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer hover:bg-[#0F5C6E]/15`}
                                     >
-                                      <Scissors className="w-3 h-3" /> Clip
+                                      <Play className="w-3 h-3" /> {af}
                                     </button>
-                                  )}
-                                </div>
-                              ))}
+                                    {onOpenWordClipAligner && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onOpenWordClipAligner({
+                                            attestation: afCut,
+                                            targetWord: item.word,
+                                            entryType: afCut
+                                              ? afCut.target.kind === 'root_base' || afCut.target.entryId.startsWith('r')
+                                                ? 'root'
+                                                : 'word'
+                                              : item.entryType,
+                                            entryId: afCut?.target.entryId,
+                                            audioFilename: af,
+                                            speaker: afCut?.speaker || item.sender || 'Grandma',
+                                            startSec: afCut?.startSec,
+                                            endSec: afCut?.endSec,
+                                            contextLd: item.rawLine || item.context?.[0],
+                                            contextHe: item.meaning_he,
+                                            contextEn: item.meaning_en,
+                                          })
+                                        }
+                                        title={`Define word start/end in ${af} (AI) & link to Glossary`}
+                                        className="px-1.5 py-0.5 rounded-r border border-l-0 border-[#0F5C6E]/35 bg-white dark:bg-[#1A1E24] text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-mono text-[10.5px] inline-flex items-center gap-0.5 cursor-pointer"
+                                      >
+                                        <Scissors className="w-3 h-3" /> {afCut ? 'Edit' : 'Clip'}
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
 

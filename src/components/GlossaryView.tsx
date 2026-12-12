@@ -27,6 +27,7 @@ import type {
 } from '../../shared/types';
 import { computeNaghadaIpa } from '../../shared/naghadaIpa';
 import { api } from '../lib/api';
+import { prewarmCutAudio } from '../lib/audioSlice';
 import type { EntityIndex } from '../lib/entityResolver';
 import { foldClientSearch, generateNaghadaParadigm, guessConsonantSkeleton } from '../lib/conjugator';
 import { EntityRefLink } from './EntityRefLink';
@@ -601,15 +602,35 @@ export function GlossaryView({
   }, [dirty, mode, filteredWords, filteredRoots, draftWord?.id, draftRoot?.id]);
 
   // Helper to get form-exact audio attestations for a specific slot (e.g. axni under w0385.forms.plural!)
-  const getSlotAttestations = (entryId: string, kind: string, surface: string, formKey?: string): Attestation[] => {
+  const getSlotAttestations = (
+    entryId: string,
+    kind: string,
+    surface: string,
+    formKey?: string,
+    stemId?: string,
+    baseKey?: string,
+  ): Attestation[] => {
     const list = attestationsByEntry.get(entryId) || [];
     const targetFold = foldClientSearch(surface);
     return list.filter(
       (a) =>
         a.target.kind === kind &&
         (!formKey || a.target.formKey === formKey) &&
+        (!stemId || !a.target.stemId || a.target.stemId === stemId) &&
+        (!baseKey || !a.target.baseKey || a.target.baseKey === baseKey) &&
         foldClientSearch(a.target.surface) === targetFold,
     );
+  };
+
+  const getBestEntryCut = (entryId: string, preferredHeadword?: string): Attestation | undefined => {
+    const list = attestationsByEntry.get(entryId);
+    if (!list || list.length === 0) return undefined;
+    if (preferredHeadword) {
+      const f = foldClientSearch(preferredHeadword);
+      const exact = list.find((a) => foldClientSearch(a.target.surface) === f);
+      if (exact) return exact;
+    }
+    return list.find((a) => a.target.kind === 'word_head') || list.find((a) => a.verified) || list[0];
   };
 
   const activeList = mode === 'word' ? filteredWords : filteredRoots;
@@ -619,6 +640,29 @@ export function GlossaryView({
   }, [activeEntryId]);
   const entryAttestations = activeEntryId ? attestationsByEntry.get(activeEntryId) || [] : [];
   const entryBacklinks = activeEntryId ? backlinks.get(activeEntryId) || [] : [];
+
+  // Prewarm decoded & trimmed AudioBuffers for the active entry's first 3 cuts so Play is 0ms instant & zero-bleed
+  useEffect(() => {
+    if (!entryAttestations.length) return;
+    let cancelled = false;
+    void (async () => {
+      for (const att of entryAttestations.slice(0, 3)) {
+        if (cancelled) break;
+        const stored = await api
+          .getAudioBlobByRef({
+            audioUrl: att.audioUrl,
+            filename: att.audioFilename,
+            driveFileId: att.driveFileId,
+          })
+          .catch(() => null);
+        if (cancelled || !stored?.blob) continue;
+        await prewarmCutAudio(stored.blob, stored.filename || att.recordingId, att.startSec, att.endSec);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeEntryId, entryAttestations.length]);
 
   return (
     <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -707,17 +751,30 @@ export function GlossaryView({
           {mode === 'word'
             ? filteredWords.slice(0, visibleLimit).map((w) => {
                 const isActive = draftWord?.id === w.id;
-                const audioCount = attestationsByEntry.get(w.id)?.length || 0;
+                const wCuts = attestationsByEntry.get(w.id) || [];
+                const bestCut = wCuts.length > 0 ? getBestEntryCut(w.id, w.word) : undefined;
+                const isRowPlaying =
+                  Boolean(activePlayback?.playing) &&
+                  wCuts.some((a) => a.id === activePlayback?.attestation.id);
                 const firstM = w.meanings?.[0];
                 return (
-                  <button
+                  <div
                     key={w.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => selectWord(w.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        selectWord(w.id);
+                      }
+                    }}
                     className={`w-full text-left px-3 py-2 flex items-start justify-between gap-2 transition-colors cursor-pointer ${
-                      isActive
-                        ? 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12'
-                        : 'hover:bg-[#EFECE3]/60 dark:hover:bg-[#1C2026]'
+                      isRowPlaying
+                        ? 'bg-[#0F5C6E]/14 dark:bg-[#38BDF8]/16'
+                        : isActive
+                          ? 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12'
+                          : 'hover:bg-[#EFECE3]/60 dark:hover:bg-[#1C2026]'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
@@ -740,30 +797,64 @@ export function GlossaryView({
                     </div>
                     <div className="flex flex-col items-end gap-0.5 shrink-0">
                       <span className="font-mono text-[10px] text-[#8A867C] dark:text-[#6B7280]">{w.id}</span>
-                      {audioCount > 0 && (
-                        <span className="inline-flex items-center gap-0.5 font-mono text-[10px] text-[#0F5C6E] dark:text-[#38BDF8]">
-                          <Volume2 className="w-2.5 h-2.5" />
-                          {audioCount}
-                        </span>
+                      {bestCut && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isRowPlaying && onStopAttestation) onStopAttestation();
+                            else onPlayAttestation(bestCut);
+                          }}
+                          title={`Play cut "${bestCut.target.surface}" (${bestCut.speaker}, ${bestCut.startSec.toFixed(2)}s–${bestCut.endSec.toFixed(2)}s · ${wCuts.length} cut${wCuts.length > 1 ? 's' : ''})`}
+                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer transition-colors ${
+                            isRowPlaying
+                              ? 'bg-[#0F5C6E] text-white'
+                              : 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/15 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E] hover:text-white'
+                          }`}
+                        >
+                          {isRowPlaying ? (
+                            <span className="flex items-end gap-[1.5px] h-2.5 w-2.5">
+                              <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                              <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                              <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                            </span>
+                          ) : (
+                            <Play className="w-2.5 h-2.5 fill-current" />
+                          )}
+                          {wCuts.length}
+                        </button>
                       )}
                     </div>
-                  </button>
+                  </div>
                 );
               })
             : filteredRoots.slice(0, visibleLimit).map((r) => {
                 const isActive = draftRoot?.id === r.id;
-                const audioCount = attestationsByEntry.get(r.id)?.length || 0;
+                const rCuts = attestationsByEntry.get(r.id) || [];
+                const bestCut = rCuts.length > 0 ? getBestEntryCut(r.id, r.root) : undefined;
+                const isRowPlaying =
+                  Boolean(activePlayback?.playing) &&
+                  rCuts.some((a) => a.id === activePlayback?.attestation.id);
                 const firstM = r.stems?.[0]?.meanings?.[0];
                 const stemLabels = (r.stems || []).map((s) => s.stem).join('/');
                 return (
-                  <button
+                  <div
                     key={r.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => selectRoot(r.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        selectRoot(r.id);
+                      }
+                    }}
                     className={`w-full text-left px-3 py-2 flex items-start justify-between gap-2 transition-colors cursor-pointer ${
-                      isActive
-                        ? 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12'
-                        : 'hover:bg-[#EFECE3]/60 dark:hover:bg-[#1C2026]'
+                      isRowPlaying
+                        ? 'bg-[#0F5C6E]/14 dark:bg-[#38BDF8]/16'
+                        : isActive
+                          ? 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12'
+                          : 'hover:bg-[#EFECE3]/60 dark:hover:bg-[#1C2026]'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
@@ -788,14 +879,35 @@ export function GlossaryView({
                     </div>
                     <div className="flex flex-col items-end gap-0.5 shrink-0">
                       <span className="font-mono text-[10px] text-[#8A867C] dark:text-[#6B7280]">{r.id}</span>
-                      {audioCount > 0 && (
-                        <span className="inline-flex items-center gap-0.5 font-mono text-[10px] text-[#0F5C6E] dark:text-[#38BDF8]">
-                          <Volume2 className="w-2.5 h-2.5" />
-                          {audioCount}
-                        </span>
+                      {bestCut && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isRowPlaying && onStopAttestation) onStopAttestation();
+                            else onPlayAttestation(bestCut);
+                          }}
+                          title={`Play cut "${bestCut.target.surface}" (${bestCut.speaker}, ${bestCut.startSec.toFixed(2)}s–${bestCut.endSec.toFixed(2)}s · ${rCuts.length} cut${rCuts.length > 1 ? 's' : ''})`}
+                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded font-mono text-[10px] cursor-pointer transition-colors ${
+                            isRowPlaying
+                              ? 'bg-[#0F5C6E] text-white'
+                              : 'bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/15 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E] hover:text-white'
+                          }`}
+                        >
+                          {isRowPlaying ? (
+                            <span className="flex items-end gap-[1.5px] h-2.5 w-2.5">
+                              <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                              <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                              <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                            </span>
+                          ) : (
+                            <Play className="w-2.5 h-2.5 fill-current" />
+                          )}
+                          {rCuts.length}
+                        </button>
                       )}
                     </div>
-                  </button>
+                  </div>
                 );
               })}
           {visibleLimit < activeList.length && (
@@ -1588,21 +1700,93 @@ export function GlossaryView({
             </>
           ) : mode === 'root' && draftRoot ? (
             <>
-              {/* Root Header */}
+              {/* Root Header & Root Audio Cuts */}
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                 <div className="sm:col-span-5">
                   <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
                     Naghada Root Skeleton
                   </label>
-                  <input
-                    value={draftRoot.root}
-                    onChange={(e) => {
-                      setDraftRoot({ ...draftRoot, root: e.target.value });
-                      setDirty(true);
-                    }}
-                    placeholder="e.g. ∅-d-y, +r-x-š, h-w-y/∅"
-                    className="w-full h-9 px-2.5 text-base font-mono font-semibold rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
-                  />
+                  <div className="flex items-center gap-1.5">
+                    {(() => {
+                      const rootCuts = draftRoot.id ? attestationsByEntry.get(draftRoot.id) || [] : [];
+                      const bestRootCut = rootCuts[0];
+                      const isRootPlaying = Boolean(
+                        activePlayback?.playing && rootCuts.some((a) => a.id === activePlayback.attestation.id),
+                      );
+                      return (
+                        <>
+                          <div className="relative flex-1 overflow-hidden rounded">
+                            {isRootPlaying && activePlayback && (
+                              <div
+                                className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/18 dark:bg-[#38BDF8]/22 transition-[width] duration-75"
+                                style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+                              />
+                            )}
+                            <input
+                              value={draftRoot.root}
+                              onChange={(e) => {
+                                setDraftRoot({ ...draftRoot, root: e.target.value });
+                                setDirty(true);
+                              }}
+                              placeholder="e.g. ∅-d-y, +r-x-š, h-w-y/∅"
+                              className={`relative w-full h-9 px-2.5 text-base font-mono font-semibold rounded border bg-white/90 dark:bg-[#171A1E]/90 ${
+                                isRootPlaying
+                                  ? 'border-[#0F5C6E] dark:border-[#38BDF8] animate-word-pulse'
+                                  : 'border-[#D8D4C8] dark:border-[#2C323B]'
+                              }`}
+                            />
+                          </div>
+                          {bestRootCut && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                isRootPlaying && onStopAttestation
+                                  ? onStopAttestation()
+                                  : onPlayAttestation(bestRootCut)
+                              }
+                              title={`Play cut "${bestRootCut.target.surface}" (${bestRootCut.speaker}, ${bestRootCut.startSec.toFixed(2)}s–${bestRootCut.endSec.toFixed(2)}s)`}
+                              className={`h-9 px-2 rounded border inline-flex items-center gap-1 text-xs font-mono shrink-0 cursor-pointer transition-all ${
+                                isRootPlaying
+                                  ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white animate-word-pulse'
+                                  : 'border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10'
+                              }`}
+                            >
+                              {isRootPlaying ? (
+                                <span className="flex items-end gap-[2px] h-3.5 w-3.5">
+                                  <span className="w-[2.5px] h-full rounded-full bg-white animate-eq-bar-1" />
+                                  <span className="w-[2.5px] h-full rounded-full bg-white animate-eq-bar-2" />
+                                  <span className="w-[2.5px] h-full rounded-full bg-white animate-eq-bar-3" />
+                                </span>
+                              ) : (
+                                <Play className="w-3 h-3 fill-current" />
+                              )}
+                              <span>{rootCuts.length}</span>
+                            </button>
+                          )}
+                          {draftRoot.id && onOpenWordClipAligner && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenWordClipAligner({
+                                  targetWord: draftRoot.stems?.[0]?.bases?.realis || draftRoot.root,
+                                  entryType: 'root',
+                                  entryId: draftRoot.id,
+                                  slotKind: 'root_conjugated',
+                                  stemId: draftRoot.stems?.[0]?.id,
+                                  contextEn: draftRoot.stems?.[0]?.meanings?.[0]?.meaning_en,
+                                  contextHe: draftRoot.stems?.[0]?.meanings?.[0]?.meaning_he,
+                                })
+                              }
+                              title="Define & link spoken audio cut for this root (AI / Waveform)"
+                              className="h-9 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[#6C6960] hover:text-[#0F5C6E] dark:text-[#9CA3AF] dark:hover:text-[#38BDF8] inline-flex items-center shrink-0 cursor-pointer"
+                            >
+                              <Scissors className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
                 </div>
                 <div className="sm:col-span-5">
                   <label className="block text-[11px] font-medium text-[#6C6960] dark:text-[#8E959E] mb-1">
@@ -1649,7 +1833,7 @@ export function GlossaryView({
                 />
               </div>
 
-              {/* Embedded Live Naghada Conjugator Preview (from conjugator/lishan-conjugation.js) */}
+              {/* Embedded Live Naghada Conjugator Preview (with Recording Cut Playback & Clipping) */}
               {showConjugator && paradigm && (
                 <div className="p-3 rounded border border-[#0F5C6E]/30 bg-[#0F5C6E]/5 dark:bg-[#38BDF8]/8 text-xs space-y-2">
                   <div className="flex items-center justify-between">
@@ -1672,13 +1856,74 @@ export function GlossaryView({
                           <div className="font-semibold text-[11px] text-[#57544C] dark:text-[#9CA3AF] mb-1">
                             {row.label}
                           </div>
-                          <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11.5px]">
-                            {row.forms.map((f) => (
-                              <span key={f.morph}>
-                                <span className="text-[#8A867C] mr-1">{f.morph}:</span>
-                                <span className="text-[#171614] dark:text-white">{f.form}</span>
-                              </span>
-                            ))}
+                          <div className="flex flex-wrap gap-x-2.5 gap-y-1 font-mono text-[11.5px]">
+                            {row.forms.map((f) => {
+                              const fFold = foldClientSearch(f.form);
+                              const formCut = entryAttestations.find(
+                                (a) => foldClientSearch(a.target.surface) === fFold,
+                              );
+                              const isFormCutPlaying = Boolean(
+                                formCut && activePlayback?.playing && activePlayback.attestation.id === formCut.id,
+                              );
+                              return (
+                                <span
+                                  key={f.morph}
+                                  className={`group inline-flex items-center gap-1 rounded px-1 py-0.5 transition-colors ${
+                                    isFormCutPlaying
+                                      ? 'bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8]'
+                                      : formCut
+                                        ? 'bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/12'
+                                        : ''
+                                  }`}
+                                >
+                                  <span className="text-[#8A867C]">{f.morph}:</span>
+                                  <span className="text-[#171614] dark:text-white">{f.form}</span>
+                                  {formCut && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        isFormCutPlaying && onStopAttestation
+                                          ? onStopAttestation()
+                                          : onPlayAttestation(formCut)
+                                      }
+                                      title={`Play recording cut "${formCut.target.surface}" (${formCut.startSec.toFixed(2)}s–${formCut.endSec.toFixed(2)}s)`}
+                                      className="text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center cursor-pointer"
+                                    >
+                                      {isFormCutPlaying ? (
+                                        <span className="flex items-end gap-[1px] h-2.5 w-2.5">
+                                          <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                                          <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                                          <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                                        </span>
+                                      ) : (
+                                        <Play className="w-2.5 h-2.5 fill-current" />
+                                      )}
+                                    </button>
+                                  )}
+                                  {draftRoot.id && onOpenWordClipAligner && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenWordClipAligner({
+                                          attestation: formCut,
+                                          targetWord: f.form,
+                                          entryType: 'root',
+                                          entryId: draftRoot.id,
+                                          slotKind: 'root_conjugated',
+                                          stemId: draftRoot.stems?.[0]?.id,
+                                          contextEn: draftRoot.stems?.[0]?.meanings?.[0]?.meaning_en,
+                                          contextHe: draftRoot.stems?.[0]?.meanings?.[0]?.meaning_he,
+                                        })
+                                      }
+                                      title={formCut ? `Edit cut for "${f.form}"` : `Clip audio for "${f.form}"`}
+                                      className="opacity-0 group-hover:opacity-100 text-[#8A867C] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] transition-opacity cursor-pointer"
+                                    >
+                                      <Scissors className="w-2.5 h-2.5" />
+                                    </button>
+                                  )}
+                                </span>
+                              );
+                            })}
                           </div>
                         </div>
                       ))}
@@ -1767,7 +2012,9 @@ export function GlossaryView({
                       {(['realis', 'irrealis', 'past', 'imperative'] as const).map((bk) => {
                         const val = st.bases?.[bk] || '';
                         const baseAtts =
-                          draftRoot.id && val ? getSlotAttestations(draftRoot.id, 'root_base', val) : [];
+                          draftRoot.id && val
+                            ? getSlotAttestations(draftRoot.id, 'root_base', val, undefined, st.id, bk)
+                            : [];
                         const isBasePlaying =
                           Boolean(activePlayback?.playing) &&
                           baseAtts.some((a) => a.id === activePlayback?.attestation.id);
