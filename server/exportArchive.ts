@@ -986,6 +986,21 @@ export function generateCldfPackageFiles(
     contributorRows,
   );
 
+  // Deterministic modification marker derived from corpus timestamps so unchanged CLDF never churns hashes
+  let latestStamp = '';
+  for (const a of filteredAtts) {
+    if (a.createdAt && a.createdAt > latestStamp) latestStamp = a.createdAt;
+  }
+  for (const sp of visibleSpeakers) {
+    if (sp.updatedAt && sp.updatedAt > latestStamp) latestStamp = sp.updatedAt;
+  }
+  for (const g of igtList) {
+    if (g.updatedAt && g.updatedAt > latestStamp) latestStamp = g.updatedAt;
+  }
+  for (const m of entryMeta) {
+    if (m.updatedAt && m.updatedAt > latestStamp) latestStamp = m.updatedAt;
+  }
+
   const cldfMetadata = {
     '@context': ['http://www.w3.org/ns/csvw', { '@language': 'en' }],
     'dc:conformsTo': 'http://cldf.clld.org/v1.0/terms.rdf#Dictionary',
@@ -993,7 +1008,7 @@ export function generateCldfPackageFiles(
     'dc:description':
       'Endangered-language lexicographical database, Leipzig IGT examples, speaker provenance, and form-exact audio attestation archive for the Naghada (Naqadeh / Solduz) dialect of Jewish Neo-Aramaic (Lishán Didán, ISO 639-3: trg, Glottolog: lish1246).',
     'dc:language': 'trg-Latn-x-naghada',
-    'dc:modified': new Date().toISOString(),
+    ...(latestStamp ? { 'dc:modified': latestStamp } : {}),
     tables: [
       {
         url: 'languages.csv',

@@ -476,6 +476,7 @@ export interface DriveSyncPlan {
   curatedFiles: string[];
   workbenchFiles: string[];
   audioUploads: Array<{ filename: string; bytes: number; mimeType: string }>;
+  skippedUnchangedCount?: number;
 }
 
 export interface PrivacyStatus {

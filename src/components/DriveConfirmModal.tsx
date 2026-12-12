@@ -86,17 +86,28 @@ export function DriveConfirmModal({
           </div>
 
           <div className="space-y-1.5">
-            <div className="font-medium flex items-center justify-between">
+            <div className="font-medium flex items-center justify-between gap-2">
               <span>
-                {plan.isNewVault ? 'Create Vault & Write' : 'Update'} Curated Archive ({plan.curatedFiles.length} items)
+                {plan.isNewVault ? 'Create Vault & Write' : 'Update'} Curated Archive ({plan.curatedFiles.length} changed)
               </span>
+              {(plan.skippedUnchangedCount ?? 0) > 0 && (
+                <span className="font-mono text-[10.5px] text-emerald-700 dark:text-emerald-400">
+                  {plan.skippedUnchangedCount} unchanged skipped
+                </span>
+              )}
             </div>
             <div className="max-h-32 overflow-y-auto p-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] font-mono text-[10.5px] text-[#57544C] dark:text-[#9CA3AF] space-y-0.5">
-              {plan.curatedFiles.map((f) => (
-                <div key={f} className="truncate">
-                  {f}
+              {plan.curatedFiles.length > 0 ? (
+                plan.curatedFiles.map((f) => (
+                  <div key={f} className="truncate">
+                    {f}
+                  </div>
+                ))
+              ) : (
+                <div className="text-emerald-700 dark:text-emerald-400">
+                  All curated files are already up to date on Drive.
                 </div>
-              ))}
+              )}
             </div>
           </div>
 

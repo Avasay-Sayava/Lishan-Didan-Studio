@@ -28,6 +28,7 @@ import { foldForSearch } from '../../server/yaml';
 import { getSegmentAudioRef, localStore, parseWhatsAppMessageMeta } from './localStore';
 import { emitTerminalLog } from './terminalLog';
 import {
+  alignWordTimingsToAudioBuffer,
   decodeAudioBlobCached,
   encodeAudioSliceToWav,
   encodeSliceUnderLimit,
@@ -776,6 +777,46 @@ export const api = {
       };
     };
 
+    const postAlignSegments = async (
+      res: { provider: string; model: string; segments: TimestampedSegmentResult[] },
+      knownBuf?: AudioBuffer,
+    ) => {
+      let audioBuf = knownBuf;
+      if (!audioBuf) {
+        try {
+          audioBuf = await decodeAudioBlobCached(payload.file, origName);
+        } catch {
+          return res;
+        }
+      }
+      const shifts: number[] = [];
+      const alignedSegs = res.segments.map((seg) => {
+        if (!seg.words?.length) return seg;
+        const { words: alignedWords, shiftSec } = alignWordTimingsToAudioBuffer(audioBuf!, seg.words);
+        if (Math.abs(shiftSec) >= 0.03) shifts.push(shiftSec);
+        if (!alignedWords.length) return seg;
+        const nextStart = Number(Math.max(0, alignedWords[0].start).toFixed(2));
+        const nextEnd = Number(
+          Math.max(nextStart + 0.1, alignedWords[alignedWords.length - 1].end).toFixed(2),
+        );
+        return {
+          ...seg,
+          start: nextStart,
+          end: nextEnd,
+          words: alignedWords,
+        };
+      });
+      if (shifts.length > 0) {
+        const avgShift = shifts.reduce((a, b) => a + b, 0) / shifts.length;
+        const sign = avgShift >= 0 ? '+' : '';
+        emitTerminalLog(
+          `Acoustic waveform align shifted AI stamps by ${sign}${avgShift.toFixed(2)}s across ${shifts.length} segment${shifts.length === 1 ? '' : 's'}`,
+          { category: 'audio', level: 'info', source: 'ai-stamp' },
+        );
+      }
+      return { ...res, segments: alignedSegs };
+    };
+
     // Fast path: small audio file (<= 8 MB) and not a focused single-segment slice inside a large clip
     const isSingleFocusedWindow =
       payload.segments.length === 1 &&
@@ -784,7 +825,8 @@ export const api = {
       payload.segments[0].end > payload.segments[0].start;
 
     if (payload.file.size <= MAX_AI_AUDIO_BYTES && !(isSingleFocusedWindow && payload.file.size > 2 * 1024 * 1024)) {
-      return sendWindow(payload.file, origName, payload.segments, 0, payload.durationSec);
+      const res = await sendWindow(payload.file, origName, payload.segments, 0, payload.durationSec);
+      return postAlignSegments(res);
     }
 
     // Decode in browser (cached) so we can slice exact focused windows or compact 16kHz speech chunks!
@@ -793,7 +835,8 @@ export const api = {
       buf = await decodeAudioBlobCached(payload.file, origName);
     } catch (err) {
       if (payload.file.size <= MAX_AI_AUDIO_BYTES) {
-        return sendWindow(payload.file, origName, payload.segments, 0, payload.durationSec);
+        const res = await sendWindow(payload.file, origName, payload.segments, 0, payload.durationSec);
+        return postAlignSegments(res);
       }
       throw new Error(
         `Audio is ${(payload.file.size / 1024 / 1024).toFixed(1)} MB and browser could not decode it to slice (${
@@ -814,7 +857,8 @@ export const api = {
             `Sliced segment ${seg.id} (${slice.offsetSec.toFixed(1)}s–${(slice.offsetSec + slice.durationSec).toFixed(1)}s, ${(slice.blob.size / 1024).toFixed(0)} KB) for AI Stamp`,
             { category: 'audio', level: 'info', source: 'ai-stamp' },
           );
-          return sendWindow(slice.blob, wavFilenameFor(origName, seg.id), payload.segments, slice.offsetSec, slice.durationSec);
+          const res = await sendWindow(slice.blob, wavFilenameFor(origName, seg.id), payload.segments, slice.offsetSec, slice.durationSec);
+          return postAlignSegments(res, buf);
         }
       }
     }
@@ -868,7 +912,7 @@ export const api = {
         merged.push(...res.segments);
       }
       if (merged.length > 0) {
-        return { provider: lastProvider, model: lastModel, segments: merged };
+        return postAlignSegments({ provider: lastProvider, model: lastModel, segments: merged }, buf);
       }
     }
 
@@ -879,7 +923,8 @@ export const api = {
         `Compressed ${(payload.file.size / 1024 / 1024).toFixed(1)} MB → ${(compact.blob.size / 1024 / 1024).toFixed(1)} MB WAV for AI Timestamp`,
         { category: 'audio', level: 'info', source: 'ai-stamp' },
       );
-      return sendWindow(compact.blob, wavFilenameFor(origName, 'speech'), payload.segments, 0, compact.durationSec);
+      const res = await sendWindow(compact.blob, wavFilenameFor(origName, 'speech'), payload.segments, 0, compact.durationSec);
+      return postAlignSegments(res, buf);
     }
 
     // Case 4: Very long untimed recording (> 16 min) without segment hints -> partition proportionally by text length
@@ -918,7 +963,29 @@ export const api = {
       lastModel = res.model;
       merged.push(...res.segments);
     }
-    return { provider: lastProvider, model: lastModel, segments: merged };
+    return postAlignSegments({ provider: lastProvider, model: lastModel, segments: merged }, buf);
+  },
+
+  aiTranslateSegment: async (payload: {
+    ld: string;
+    en?: string;
+    he?: string;
+    preferredProvider?: AIProviderId;
+  }) => {
+    await localStore.ensureLoaded();
+    return jsonFetch<{ data: { en: string; he: string }; provider: AIProviderId; model: string }>(
+      '/api/ai/translate-segment',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ld: payload.ld,
+          en: payload.en,
+          he: payload.he,
+          preferredProvider: payload.preferredProvider,
+          fewShotContext: buildFewShotContext(),
+        }),
+      },
+    );
   },
 
   // ---- Client-Driven Batch Jobs (Pausable / Cancellable) ----
@@ -1174,8 +1241,6 @@ export const api = {
                           ...s,
                           end: s.end > 0 ? s.end : Number(endSec.toFixed(2)),
                           ld: res.ld || '',
-                          en: res.en || s.en || '',
-                          he: res.he || s.he || '',
                           words: res.words || s.words || [],
                         }
                       : s,
@@ -1191,8 +1256,8 @@ export const api = {
                       end: Number(endSec.toFixed(2)),
                       sender: item.speaker || 'WhatsApp',
                       ld: res.ld || '',
-                      en: res.en || '',
-                      he: res.he || '',
+                      en: '',
+                      he: '',
                       words: res.words || [],
                     },
                   ],
@@ -1266,8 +1331,6 @@ export const api = {
               ...s,
               end: s.end > 0 ? s.end : Number(endSec.toFixed(2)),
               ld: res.ld || '',
-              en: res.en || s.en || '',
-              he: res.he || s.he || '',
               words: res.words || s.words || [],
             }
           : s,

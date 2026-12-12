@@ -604,29 +604,64 @@ export async function runAITextTask<T = unknown>(options: {
   throw new Error(`All enabled AI providers failed: ${errors.join(' | ')}`);
 }
 
-// Fuzzy SequenceMatcher-style alignment mapping Whisper word timestamps onto reference Naghada transcript words
+// Split text into atomic word tokens, cutting between '-'s (e.g. "əm-rēši" -> ["əm", "rēši"])
+function splitTokensForStamping(text: string): string[] {
+  const out: string[] = [];
+  for (const raw of (text || '').split(/\s+/).filter(Boolean)) {
+    const parts = raw.split('-').filter((p) => p.length > 0);
+    if (parts.length > 1) {
+      out.push(...parts);
+    } else {
+      out.push(raw);
+    }
+  }
+  return out;
+}
+
+// Expand any AI-returned word timing that contains internal '-' into proportional sub-word timings
+function expandHyphenatedTimings(words: WordTiming[]): WordTiming[] {
+  const out: WordTiming[] = [];
+  for (const w of words) {
+    const parts = (w.word || '').split('-').filter((p) => p.length > 0);
+    if (parts.length <= 1) {
+      out.push(w);
+      continue;
+    }
+    const totalChars = Math.max(1, parts.reduce((acc, p) => acc + p.length, 0));
+    const dur = Math.max(0.05, w.end - w.start);
+    let cur = w.start;
+    parts.forEach((part, idx) => {
+      const share = dur * (part.length / totalChars);
+      const s = Number(cur.toFixed(2));
+      const e = idx === parts.length - 1 ? w.end : Number(Math.max(s + 0.04, cur + share).toFixed(2));
+      cur += share;
+      out.push({ word: part, start: s, end: e, confidence: w.confidence });
+    });
+  }
+  return out;
+}
+
+// Fuzzy SequenceMatcher-style alignment mapping Whisper/AI word timestamps onto reference Naghada transcript words
 function alignWordsToReference(whisperWords: WordTiming[], referenceText: string): WordTiming[] {
-  const refTokens = referenceText
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter(Boolean);
-  if (refTokens.length === 0) return whisperWords;
-  if (whisperWords.length === 0) return [];
+  const refTokens = splitTokensForStamping(referenceText);
+  const expanded = expandHyphenatedTimings(whisperWords);
+  if (refTokens.length === 0) return expanded;
+  if (expanded.length === 0) return [];
 
   const norm = (s: string) => foldForSearch(s);
   const out: WordTiming[] = [];
-  const ratio = whisperWords.length / refTokens.length;
+  const ratio = expanded.length / refTokens.length;
 
   for (let i = 0; i < refTokens.length; i++) {
     const target = norm(refTokens[i]);
-    const approx = Math.min(whisperWords.length - 1, Math.floor(i * ratio));
+    const approx = Math.min(expanded.length - 1, Math.floor(i * ratio));
     let bestIdx = approx;
     let bestScore = -1;
 
     const winStart = Math.max(0, approx - 3);
-    const winEnd = Math.min(whisperWords.length - 1, approx + 3);
+    const winEnd = Math.min(expanded.length - 1, approx + 3);
     for (let j = winStart; j <= winEnd; j++) {
-      const cand = norm(whisperWords[j].word);
+      const cand = norm(expanded[j].word);
       let score = 0;
       if (cand === target) score = 3;
       else if (cand.startsWith(target.slice(0, 2)) || target.startsWith(cand.slice(0, 2))) score = 1.5;
@@ -636,7 +671,7 @@ function alignWordsToReference(whisperWords: WordTiming[], referenceText: string
         bestIdx = j;
       }
     }
-    const w = whisperWords[bestIdx];
+    const w = expanded[bestIdx];
     out.push({
       word: refTokens[i],
       start: Number(w.start.toFixed(2)),
@@ -720,25 +755,23 @@ export async function transcribeOrAlignAudio(options: {
   const model = options.referenceText ? 'gemini-4-hydrogen' : options.model || 'gemini-3.5-transcribe';
 
   const prompt = options.referenceText
-    ? `Listen carefully to this Naghada Jewish Neo-Aramaic (Lishan Didan) audio clip.
-Align the spoken audio to this reference transcript and estimate start/end seconds for each word, plus English and Hebrew translations.
+    ? `Listen carefully to this Naghada Jewish Neo-Aramaic (Lishan Didan) audio clip (speakers may code-switch with Hebrew or Persian).
+Align the spoken audio to this reference transcript and estimate start/end seconds for each word.
+CRITICAL: Transcribe ONLY what is actually spoken. Do NOT translate between Hebrew, Lishan Didan, and English, and do NOT generate translations.
 Reference transcript:
 ${options.referenceText}
 
 Return ONLY valid JSON:
 {
-  "ld": "cleaned Naghada transcript",
-  "en": "natural English translation",
-  "he": "natural Hebrew translation",
+  "ld": "cleaned verbatim transcript",
   "words": [{"word": "token", "start": 0.0, "end": 0.45}]
 }`
-    : `Transcribe this Naghada Jewish Neo-Aramaic (Lishan Didan) recording (note speakers may code-switch with Hebrew or Persian).
-Use Naghada Latin transcription (ə, š, č, ž, ṣ, ṭ, ā, ē, ī, ō, ū, + for emphatic) and mark uncertain words with [?].
+    : `Transcribe this Naghada Jewish Neo-Aramaic (Lishan Didan) recording verbatim (note speakers may code-switch with Hebrew or Persian).
+Use Naghada Latin transcription (ə, š, č, ž, ṣ, ṭ, ā, ē, ī, ō, ū, + for emphatic) for Lishan Didan words, keep spoken Hebrew words in Hebrew script, and mark uncertain words with [?].
+CRITICAL: Transcribe ONLY what is spoken. Do NOT translate Hebrew into Lishan Didan or Lishan Didan into Hebrew/English, and do NOT include any translations.
 Return ONLY valid JSON:
 {
-  "ld": "Naghada Lishan Didan transcript",
-  "en": "English translation",
-  "he": "Hebrew translation",
+  "ld": "verbatim transcript",
   "words": [{"word": "token", "start": 0.0, "end": 0.45}]
 }`;
 
@@ -1007,19 +1040,21 @@ export async function timestampExistingTranscript(options: {
   };
 
   const sanitizeWordList = (rawWords: WordTiming[], segText: string, fallbackStart: number, fallbackEnd: number): WordTiming[] => {
-    const refTokens = segText.split(/\s+/).filter(Boolean);
-    const cleaned = (rawWords || [])
-      .filter((w) => w && typeof w.word === 'string' && w.word.trim())
-      .map((w) => {
-        const s = clampTime(Number(w.start));
-        const e = clampTime(Math.max(s + 0.05, Number(w.end)));
-        return {
-          word: w.word.trim(),
-          start: s,
-          end: e,
-          confidence: typeof w.confidence === 'number' && Number.isFinite(w.confidence) ? Number(w.confidence.toFixed(2)) : 0.9,
-        };
-      });
+    const refTokens = splitTokensForStamping(segText);
+    const cleaned = expandHyphenatedTimings(
+      (rawWords || [])
+        .filter((w) => w && typeof w.word === 'string' && w.word.trim())
+        .map((w) => {
+          const s = clampTime(Number(w.start));
+          const e = clampTime(Math.max(s + 0.05, Number(w.end)));
+          return {
+            word: w.word.trim(),
+            start: s,
+            end: e,
+            confidence: typeof w.confidence === 'number' && Number.isFinite(w.confidence) ? Number(w.confidence.toFixed(2)) : 0.9,
+          };
+        }),
+    );
 
     if (cleaned.length === refTokens.length) {
       // Preserve exact user spelling on every token while keeping AI's timestamps
@@ -1062,7 +1097,7 @@ export async function timestampExistingTranscript(options: {
     let cursor = 0;
     const out: TimestampedSegmentResult[] = [];
     for (const seg of validSegs) {
-      const count = seg.ld.split(/\s+/).filter(Boolean).length;
+      const count = splitTokensForStamping(seg.ld).length;
       const slice = allWords.slice(cursor, cursor + count);
       cursor += count;
       const start = slice.length ? clampTime(slice[0].start) : clampTime(seg.start ?? 0);
@@ -1096,12 +1131,15 @@ export async function timestampExistingTranscript(options: {
   const prompt = `Listen carefully with precise timing to this Naghada Jewish Neo-Aramaic (Lishan Didan) audio recording${
     maxDur ? ` (total duration: ${maxDur.toFixed(2)}s)` : ''
   }.
-Your task is FORCED ALIGNMENT (timestamping): align the EXISTING transcript segments below to the exact times they are spoken in the audio.
+Your task is FORCED ALIGNMENT (timestamping): align the EXISTING transcript segments below to the EXACT acoustic times each word is actually spoken in the audio.
 
 CRITICAL RULES:
 1. Do NOT rewrite, translate, or alter the spelling of the words in the existing transcript — keep every word token in each segment in the exact order given.
-2. For each segment id, output accurate "start" and "end" times in seconds (0.01s precision) AND a "words" array with exact {"word", "start", "end"} for every word token in that segment.
-3. Timestamps must be monotonically non-decreasing within each segment and stay within the audio duration.
+2. Split hyphenated words at every '-' (e.g. "əm-rēši" → two separate word entries "əm" and "rēši") and timestamp each hyphen-separated part individually.
+3. Acoustic onset precision: set each word's "start" at the EXACT moment the speaker's first phoneme of that word actually begins sounding in the audio — NEVER 0.3s–0.6s early during the preceding silence, breath, or pause! Set "end" when the final phoneme of that word finishes sounding.
+4. Any "(approx window ...)" bracket is only a rough search hint — always measure exact timestamps strictly from the actual audio waveform timing, not from the rough bracket.
+5. For each segment id, output accurate "start" and "end" times in seconds (0.01s precision) AND a "words" array with exact {"word", "start", "end"} for every word token (splitting on both spaces and hyphens '-') in that segment.
+6. Timestamps must be monotonically non-decreasing within each segment and stay within the audio duration.
 
 Existing transcript segments to timestamp:
 ${segLines}

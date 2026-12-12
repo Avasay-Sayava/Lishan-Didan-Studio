@@ -853,7 +853,11 @@ export function WordClipAlignerModal({
       });
       if (selectedWordObj.forms) {
         for (const [fKey, val] of Object.entries(selectedWordObj.forms)) {
-          const vals = Array.isArray(val) ? val : typeof val === 'string' && val.trim() ? [val] : [];
+          const vals = Array.isArray(val)
+            ? val
+            : typeof val === 'string' && val.trim()
+              ? val.split(/[,/]+/).map((s) => s.trim()).filter(Boolean)
+              : [];
           for (const v of vals) {
             const clean = v.trim();
             if (!clean) continue;
@@ -910,10 +914,29 @@ export function WordClipAlignerModal({
       setSelectedSlotKey('');
       return;
     }
-    const foldedTarget = foldForSearch(initial?.targetWord || targetWord);
+    const explicitTarget = foldForSearch(initial?.targetWord || '');
+    const foldedTarget = explicitTarget || foldForSearch(targetWord);
     const att = initial?.attestation;
     if (att && att.target.entryId === selectedEntryId) {
       const attSurface = foldForSearch(att.target.surface);
+      // If caller explicitly passed a different targetWord (e.g. clicking "axni" to fix an old "axnan" cut),
+      // prefer the exact slot for the clicked targetWord so saving immediately fixes the slot!
+      if (explicitTarget && explicitTarget !== attSurface) {
+        const requestedWithForm = slotOptions.find(
+          (o) =>
+            (o.slot.formKey || '') === (initial?.formKey || att.target.formKey || '') &&
+            foldForSearch(o.slot.surface) === explicitTarget,
+        );
+        if (requestedWithForm) {
+          setSelectedSlotKey(requestedWithForm.key);
+          return;
+        }
+        const requestedAny = slotOptions.find((o) => foldForSearch(o.slot.surface) === explicitTarget);
+        if (requestedAny) {
+          setSelectedSlotKey(requestedAny.key);
+          return;
+        }
+      }
       const exactWithSurface = slotOptions.find(
         (o) =>
           o.slot.kind === att.target.kind &&

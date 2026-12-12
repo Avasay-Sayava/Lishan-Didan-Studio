@@ -29,6 +29,7 @@ import {
   extractConsonantSkeleton,
   foldForSearch,
   nextId,
+  normalizeDeepText,
   normalizeOrthography,
   parseRootsYaml,
   parseWordsYaml,
@@ -558,6 +559,7 @@ export interface WorkspaceState {
   driveFolderId?: string;
   driveFolderUrl?: string;
   driveAudioIndex: Record<string, { fileId: string; name: string; mimeType: string; size: number }>;
+  driveFileHashes?: Record<string, string>;
   githubRepo: string;
   githubBranch: string;
 }
@@ -584,6 +586,7 @@ function emptyWorkspace(): WorkspaceState {
     whatsappMessages: [],
     dirtyCount: 0,
     driveAudioIndex: {},
+    driveFileHashes: {},
     githubRepo: '',
     githubBranch: 'main',
   };
@@ -846,12 +849,12 @@ class LocalStudioStore {
       ...m,
       id: m.id || nextId(allM, 'm'),
     }));
-    const entry: WordEntry = {
+    const entry: WordEntry = normalizeDeepText({
       ...input,
       id,
       word: normalizeOrthography(input.word || '').trim(),
       meanings,
-    };
+    });
     this.pushUndo(`${isNew ? 'Add' : 'Edit'} word "${entry.word}"`);
     this.state.words = sortWordsInPlace([
       ...this.state.words.filter((w) => w.id !== id),
@@ -893,12 +896,12 @@ class LocalStudioStore {
         id: m.id || nextId(allItems, 'm'),
       })),
     }));
-    const entry: RootEntry = {
+    const entry: RootEntry = normalizeDeepText({
       ...input,
       id,
       root: normalizeOrthography(input.root || '').trim(),
       stems,
-    };
+    });
     this.pushUndo(`${isNew ? 'Add' : 'Edit'} root "${entry.root}"`);
     this.state.roots = sortRootsInPlace([
       ...this.state.roots.filter((r) => r.id !== id),
@@ -1164,7 +1167,7 @@ class LocalStudioStore {
       rawInitials && !/[()[\]{}&/\\,.:;]/.test(rawInitials)
         ? rawInitials
         : this.computeSpeakerInitials(cleanName);
-    const record: SpeakerProfile = {
+    const record: SpeakerProfile = normalizeDeepText({
       id,
       name: cleanName,
       initials,
@@ -1176,7 +1179,7 @@ class LocalStudioStore {
       accessTier: profile.accessTier || 'family_private',
       notes: (profile.notes || '').trim() || undefined,
       updatedAt: now,
-    };
+    });
     this.state.speakers = [...this.state.speakers.filter((s) => s.id !== id), record].sort((a, b) =>
       a.name.localeCompare(b.name),
     );
@@ -1200,7 +1203,7 @@ class LocalStudioStore {
   ): Promise<{ igt: IgtGloss; meta: StudioMeta }> {
     await this.ensureLoaded();
     const id = `${recordingId}::${segmentId}`;
-    const record: IgtGloss = {
+    const record: IgtGloss = normalizeDeepText({
       id,
       recordingId,
       segmentId,
@@ -1210,7 +1213,7 @@ class LocalStudioStore {
       verified: Boolean(payload.verified),
       provider: payload.provider,
       updatedAt: new Date().toISOString(),
-    };
+    });
     this.state.igt = [...this.state.igt.filter((g) => g.id !== id), record];
     this.state.dirtyCount++;
     await this.persist();
@@ -1230,7 +1233,7 @@ class LocalStudioStore {
     payload: Partial<EntryAcademicMeta>,
   ): Promise<{ entryMeta: EntryAcademicMeta; meta: StudioMeta }> {
     await this.ensureLoaded();
-    const record: EntryAcademicMeta = {
+    const record: EntryAcademicMeta = normalizeDeepText({
       entryId,
       ipaOverride: payload.ipaOverride || undefined,
       dialectTags: Array.isArray(payload.dialectTags) ? payload.dialectTags : [],
@@ -1239,7 +1242,7 @@ class LocalStudioStore {
       comparativeUrmia: payload.comparativeUrmia || undefined,
       academicNote: payload.academicNote || undefined,
       updatedAt: new Date().toISOString(),
-    };
+    });
     this.state.entryMeta = [...this.state.entryMeta.filter((m) => m.entryId !== entryId), record];
     this.state.dirtyCount++;
     await this.persist();
@@ -1248,10 +1251,10 @@ class LocalStudioStore {
 
   async saveTranscript(rec: TranscriptRecording): Promise<{ transcript: TranscriptRecording; meta: StudioMeta }> {
     await this.ensureLoaded();
-    const record: TranscriptRecording = {
+    const record: TranscriptRecording = normalizeDeepText({
       ...rec,
       id: rec.id || `rec_${Date.now()}`,
-    };
+    });
     const idx = this.state.transcripts.findIndex((t) => t.id === record.id);
     if (idx >= 0) {
       this.state.transcripts = this.state.transcripts.map((t, i) => (i === idx ? record : t));
@@ -1274,13 +1277,13 @@ class LocalStudioStore {
     if (idx < 0) throw new Error(`Recording "${id}" not found`);
     const existing = this.state.transcripts[idx];
     this.pushUndo(`Rename "${existing.title}"`);
-    const updated: TranscriptRecording = {
+    const updated: TranscriptRecording = normalizeDeepText({
       ...existing,
       title: patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
       speaker: patch.speaker !== undefined ? patch.speaker.trim() || undefined : existing.speaker,
       notes: patch.notes !== undefined ? patch.notes.trim() || undefined : existing.notes,
       month: patch.month !== undefined ? patch.month.trim() || undefined : existing.month,
-    };
+    });
     this.state.transcripts = this.state.transcripts.map((t, i) => (i === idx ? updated : t));
     this.syncSpeakersFromCorpus();
     this.state.dirtyCount++;
@@ -1302,11 +1305,11 @@ class LocalStudioStore {
 
   async saveAttestation(att: Omit<Attestation, 'id' | 'createdAt'> & { id?: string }): Promise<{ attestation: Attestation; meta: StudioMeta }> {
     await this.ensureLoaded();
-    const record: Attestation = {
+    const record: Attestation = normalizeDeepText({
       ...att,
       id: att.id || `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       createdAt: new Date().toISOString(),
-    };
+    });
     this.state.attestations = [record, ...this.state.attestations.filter((a) => a.id !== record.id)];
     this.syncSpeakersFromCorpus();
     this.state.dirtyCount++;
@@ -1329,7 +1332,7 @@ class LocalStudioStore {
     const existing = item.id ? this.state.staging.find((s) => s.id === item.id) : undefined;
     const mergedWord = item.word !== undefined ? item.word : existing?.word || '';
     const cleanWord = normalizeOrthography(mergedWord).trim();
-    const record: StagingCandidate = {
+    const record: StagingCandidate = normalizeDeepText({
       ...(existing || {}),
       ...item,
       id: item.id || existing?.id || `stg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1359,7 +1362,7 @@ class LocalStudioStore {
       confidence: item.confidence !== undefined ? item.confidence : existing?.confidence,
       status: item.status || existing?.status || 'pending',
       createdAt: item.createdAt || existing?.createdAt || new Date().toISOString(),
-    };
+    });
     const idx = this.state.staging.findIndex((s) => s.id === record.id);
     if (idx >= 0) {
       const next = [...this.state.staging];
@@ -2089,6 +2092,7 @@ class LocalStudioStore {
       dismissed: this.state.dismissed,
       whatsappMessages: this.state.whatsappMessages,
       pendingAudio,
+      lastSyncedHashes: this.state.driveFileHashes || {},
     };
   }
 
@@ -2097,12 +2101,19 @@ class LocalStudioStore {
     folderUrl: string;
     syncedAt: string;
     uploadedAudio: Record<string, { fileId: string; name: string; mimeType: string; size: number }>;
+    syncedFileHashes?: Record<string, string>;
   }) {
     await this.ensureLoaded();
     this.state.driveFolderId = result.folderId;
     this.state.driveFolderUrl = result.folderUrl;
     this.state.lastDriveSyncAt = result.syncedAt;
     this.state.driveAudioIndex = { ...this.state.driveAudioIndex, ...result.uploadedAudio };
+    if (result.syncedFileHashes) {
+      this.state.driveFileHashes = {
+        ...(this.state.driveFileHashes || {}),
+        ...result.syncedFileHashes,
+      };
+    }
     this.state.dirtyCount = 0;
 
     // Mark local audio blobs synced with their Drive file IDs in parallel
@@ -2166,6 +2177,7 @@ class LocalStudioStore {
     this.state.driveFolderId = res.folderId;
     this.state.driveFolderUrl = res.folderUrl;
     this.state.driveAudioIndex = res.audioIndex || {};
+    this.state.driveFileHashes = {};
     this.state.lastDriveSyncAt = new Date().toISOString();
     this.state.dirtyCount = 0;
     this.relinkWhatsAppMessagesToTranscripts(await idbGetAllKeys(STORE_AUDIO).catch(() => [] as string[]));

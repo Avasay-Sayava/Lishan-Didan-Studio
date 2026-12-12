@@ -401,3 +401,222 @@ export function wavFilenameFor(origFilename: string, suffix?: string): string {
   const base = (origFilename || 'clip').replace(/\.[^.]+$/, '');
   return `${base}${suffix ? `_${suffix}` : ''}.wav`;
 }
+
+/**
+ * Acoustic speech-envelope alignment for AI word timestamps.
+ *
+ * Multimodal LLMs routinely get relative word lengths & spacing right but anticipate
+ * spoken onsets by ~0.25–0.75s (marking words early in the preceding silence).
+ * This computes a 10ms RMS + positive onset-flux envelope directly from the decoded
+ * AudioBuffer, finds the optimal global time shift delta in [-0.35s, +1.15s] that maximizes
+ * energy inside words and onset alignment at speech bursts, shifts the segment cleanly,
+ * and trims leading dead silence off each word start.
+ */
+export function alignWordTimingsToAudioBuffer<
+  T extends { word: string; start: number; end: number },
+>(
+  buffer: AudioBuffer,
+  words: T[],
+  opts?: {
+    minShiftSec?: number;
+    maxShiftSec?: number;
+  },
+): { words: T[]; shiftSec: number; start: number; end: number } {
+  if (!words.length || !buffer || buffer.duration <= 0.1) {
+    const s = words[0]?.start ?? 0;
+    const e = words[words.length - 1]?.end ?? s;
+    return { words, shiftSec: 0, start: s, end: e };
+  }
+
+  const minShift = opts?.minShiftSec ?? -0.35;
+  const maxShift = opts?.maxShiftSec ?? 1.15;
+  const frameSec = 0.01; // 10ms resolution
+  const sr = buffer.sampleRate;
+  const frameSamples = Math.max(1, Math.floor(sr * frameSec));
+  const dur = buffer.duration;
+
+  const rawStart = Math.max(0, words[0].start);
+  const rawEnd = Math.min(dur, Math.max(rawStart + 0.1, words[words.length - 1].end));
+  const winStart = Math.max(0, rawStart + Math.min(-0.6, minShift - 0.3));
+  const winEnd = Math.min(dur, rawEnd + Math.max(1.4, maxShift + 0.3));
+  const totalFrames = Math.max(10, Math.ceil((winEnd - winStart) / frameSec));
+
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
+
+  // 1. Compute 10ms RMS energy envelope in [winStart..winEnd]
+  const rms = new Float32Array(totalFrames);
+  const sortedRms: number[] = [];
+  for (let f = 0; f < totalFrames; f++) {
+    const t0 = winStart + f * frameSec;
+    const idx0 = Math.max(0, Math.min(buffer.length - 1, Math.floor(t0 * sr)));
+    const idx1 = Math.min(buffer.length, idx0 + frameSamples);
+    let sumSq = 0;
+    const count = Math.max(1, idx1 - idx0);
+    for (let i = idx0; i < idx1; i++) {
+      const v = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+      sumSq += v * v;
+    }
+    const val = Math.sqrt(sumSq / count);
+    rms[f] = val;
+    sortedRms.push(val);
+  }
+  sortedRms.sort((a, b) => a - b);
+  const noiseFloor = sortedRms[Math.floor(sortedRms.length * 0.15)] || 0.001;
+  const peakLevel = sortedRms[Math.floor(sortedRms.length * 0.96)] || 0.05;
+  const dynRange = Math.max(0.004, peakLevel - noiseFloor);
+  // Speech threshold (just above background room noise)
+  const speechThresh = noiseFloor + dynRange * 0.14;
+
+  // Normalized speech activity [0..1] + positive onset flux [0..1]
+  const activity = new Float32Array(totalFrames);
+  const onsetFlux = new Float32Array(totalFrames);
+  for (let f = 0; f < totalFrames; f++) {
+    const norm = Math.max(0, Math.min(1, (rms[f] - noiseFloor) / dynRange));
+    // Soft speech gate: strongly rewards active speech, penalizes silence
+    activity[f] = rms[f] >= speechThresh ? Math.pow(norm, 0.55) : -0.45;
+  }
+  for (let f = 2; f < totalFrames; f++) {
+    const prevAvg = 0.5 * (rms[f - 1] + rms[f - 2]);
+    const diff = rms[f] - prevAvg;
+    if (diff > 0 && rms[f] >= speechThresh) {
+      onsetFlux[f] = Math.min(1, diff / (dynRange * 0.35));
+    }
+  }
+
+  // Identify burst onsets in the AI transcript (word 0 + any word preceded by a pause >= 0.14s)
+  const burstStarts: number[] = [];
+  for (let i = 0; i < words.length; i++) {
+    if (i === 0 || words[i].start - words[i - 1].end >= 0.14) {
+      burstStarts.push(words[i].start);
+    }
+  }
+
+  const timeToFrame = (t: number) => Math.round((t - winStart) / frameSec);
+
+  // 2. Search global shift delta in [minShift..maxShift] in 10ms steps
+  let bestShift = 0;
+  let bestScore = -Infinity;
+  const stepSec = 0.01;
+  for (let delta = minShift; delta <= maxShift + 1e-6; delta += stepSec) {
+    let score = 0;
+
+    // A) Energy inside predicted word spans vs pauses
+    for (let i = 0; i < words.length; i++) {
+      const s = words[i].start + delta;
+      const e = words[i].end + delta;
+      if (s < 0 || e > dur) {
+        score -= 2.0;
+        continue;
+      }
+      const f0 = Math.max(0, Math.min(totalFrames - 1, timeToFrame(s)));
+      const f1 = Math.max(f0 + 1, Math.min(totalFrames, timeToFrame(e)));
+      let wordSum = 0;
+      for (let f = f0; f < f1; f++) wordSum += activity[f];
+      score += wordSum / Math.max(1, f1 - f0);
+
+      // Reward silence inside explicit inter-word pauses (>= 0.22s)
+      if (i > 0) {
+        const gapStart = words[i - 1].end + delta + 0.04;
+        const gapEnd = s - 0.04;
+        if (gapEnd - gapStart >= 0.14) {
+          const g0 = Math.max(0, Math.min(totalFrames - 1, timeToFrame(gapStart)));
+          const g1 = Math.max(g0 + 1, Math.min(totalFrames, timeToFrame(gapEnd)));
+          let gapSilence = 0;
+          for (let f = g0; f < g1; f++) {
+            gapSilence += rms[f] < speechThresh ? 0.45 : -0.35;
+          }
+          score += (gapSilence / Math.max(1, g1 - g0)) * 0.9;
+        }
+      }
+    }
+
+    // B) Onset alignment: speech-burst starts should align with positive acoustic onset flux
+    //    AND immediately follow quieter frames (silence -> consonant transition)
+    for (const bs of burstStarts) {
+      const f = timeToFrame(bs + delta);
+      if (f < 2 || f >= totalFrames - 2) continue;
+      const localOnset = Math.max(onsetFlux[f - 1], onsetFlux[f], onsetFlux[f + 1]);
+      const preQuiet = rms[Math.max(0, f - 3)] < speechThresh && rms[Math.max(0, f - 2)] < speechThresh ? 0.55 : 0;
+      const postSpeech = rms[Math.min(totalFrames - 1, f + 2)] >= speechThresh ? 0.45 : -0.45;
+      score += (localOnset * 1.4 + preQuiet + postSpeech) * 1.1;
+    }
+
+    // Mild regularization so we don't jump wildly on flat/noisy recordings, with slight preference
+    // for small positive shifts only when acoustic score clearly improves
+    const penalty = delta < 0 ? Math.abs(delta) * 0.35 : Math.max(0, delta - 0.7) * 0.25;
+    score -= penalty;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestShift = delta;
+    }
+  }
+
+  // Only apply the shift if it meaningfully beats delta = 0
+  let zeroScore = 0;
+  {
+    for (let i = 0; i < words.length; i++) {
+      const f0 = Math.max(0, Math.min(totalFrames - 1, timeToFrame(words[i].start)));
+      const f1 = Math.max(f0 + 1, Math.min(totalFrames, timeToFrame(words[i].end)));
+      let wordSum = 0;
+      for (let f = f0; f < f1; f++) wordSum += activity[f];
+      zeroScore += wordSum / Math.max(1, f1 - f0);
+    }
+    for (const bs of burstStarts) {
+      const f = timeToFrame(bs);
+      if (f >= 2 && f < totalFrames - 2) {
+        const localOnset = Math.max(onsetFlux[f - 1], onsetFlux[f], onsetFlux[f + 1]);
+        const preQuiet = rms[Math.max(0, f - 3)] < speechThresh && rms[Math.max(0, f - 2)] < speechThresh ? 0.55 : 0;
+        const postSpeech = rms[Math.min(totalFrames - 1, f + 2)] >= speechThresh ? 0.45 : -0.45;
+        zeroScore += (localOnset * 1.4 + preQuiet + postSpeech) * 1.1;
+      }
+    }
+  }
+
+  const appliedShift = bestScore > zeroScore + 0.12 ? Number(bestShift.toFixed(2)) : 0;
+
+  // 3. Apply global shift + gentle per-word leading-silence trim (max +0.12s) while preserving monotonicity
+  const shifted = words.map((w) => {
+    let s = Math.max(0, Math.min(dur - 0.05, w.start + appliedShift));
+    let e = Math.max(s + 0.05, Math.min(dur, w.end + appliedShift));
+
+    // If word start falls in dead silence and actual speech begins within the next 0.12s, trim leading silence
+    const fStart = Math.max(0, Math.min(totalFrames - 1, timeToFrame(s)));
+    const fEnd = Math.max(fStart + 1, Math.min(totalFrames - 1, timeToFrame(e)));
+    if (rms[fStart] < speechThresh) {
+      const maxTrimFrames = Math.min(12, Math.floor((fEnd - fStart) * 0.45));
+      for (let k = 1; k <= maxTrimFrames; k++) {
+        if (rms[fStart + k] >= speechThresh) {
+          // Leave 20ms natural consonant onset margin
+          const trimmedFrame = Math.max(fStart, fStart + k - 2);
+          s = Math.max(0, winStart + trimmedFrame * frameSec);
+          break;
+        }
+      }
+    }
+    if (e < s + 0.05) e = Math.min(dur, s + 0.05);
+    return {
+      ...w,
+      start: Number(s.toFixed(2)),
+      end: Number(e.toFixed(2)),
+    };
+  });
+
+  // Enforce strict monotonicity
+  for (let i = 1; i < shifted.length; i++) {
+    if (shifted[i].start < shifted[i - 1].start) {
+      shifted[i].start = shifted[i - 1].start;
+    }
+    if (shifted[i].end < shifted[i].start + 0.05) {
+      shifted[i].end = Number(Math.min(dur, shifted[i].start + 0.05).toFixed(2));
+    }
+  }
+
+  return {
+    words: shifted,
+    shiftSec: appliedShift,
+    start: shifted[0].start,
+    end: shifted[shifted.length - 1].end,
+  };
+}

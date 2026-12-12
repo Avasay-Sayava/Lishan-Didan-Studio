@@ -448,6 +448,23 @@ export async function pullFromDriveVault(includeWorkbench = true): Promise<Drive
   };
 }
 
+/**
+ * Fast synchronous deterministic 64-bit content fingerprint (dual 32-bit FNV-1a + length)
+ * used to skip re-uploading unchanged curated, CLDF, and workbench files to Google Drive.
+ */
+export function hashDriveContent(str: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${str.length.toString(36)}_${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+}
+
 export interface DriveSyncSnapshot {
   words: WordEntry[];
   roots: RootEntry[];
@@ -460,33 +477,242 @@ export interface DriveSyncSnapshot {
   dismissed: Array<{ key: string; category: string; created_at: string }>;
   whatsappMessages: WhatsAppMessage[];
   pendingAudio: Array<{ filename: string; blob: Blob; mimeType: string; bytes: number }>;
+  lastSyncedHashes?: Record<string, string>;
 }
 
-// Build exact human-readable plan BEFORE asking user confirmation
+interface SyncTextFileSpec {
+  key: string;
+  label: string;
+  planLabel: string;
+  group: 'curated' | 'cldf' | 'workbench';
+  folder: 'root' | 'glossary' | 'studio' | 'cldf' | 'workbench';
+  name: string;
+  content: string;
+  mimeType: string;
+  hash: string;
+  audioDependent?: boolean;
+}
+
+function buildSnapshotTextFiles(
+  snapshot: DriveSyncSnapshot,
+  includeWorkbench: boolean,
+  overrideTranscripts?: TranscriptRecording[],
+  overrideAttestations?: Attestation[],
+): SyncTextFileSpec[] {
+  const transcripts = overrideTranscripts ?? snapshot.transcripts;
+  const attestations = overrideAttestations ?? snapshot.attestations;
+  const specs: SyncTextFileSpec[] = [];
+
+  const pushSpec = (
+    item: Omit<SyncTextFileSpec, 'hash'>,
+  ) => {
+    specs.push({ ...item, hash: hashDriveContent(item.content) });
+  };
+
+  pushSpec({
+    key: 'glossary/words.yaml',
+    label: `glossary/words.yaml (${snapshot.words.length}w)`,
+    planLabel: `glossary/words.yaml (${snapshot.words.length} words)`,
+    group: 'curated',
+    folder: 'glossary',
+    name: 'words.yaml',
+    content: dumpCanonicalYaml(snapshot.words, false),
+    mimeType: 'text/yaml',
+  });
+  pushSpec({
+    key: 'glossary/roots.yaml',
+    label: `glossary/roots.yaml (${snapshot.roots.length}r)`,
+    planLabel: `glossary/roots.yaml (${snapshot.roots.length} roots)`,
+    group: 'curated',
+    folder: 'glossary',
+    name: 'roots.yaml',
+    content: dumpCanonicalYaml(snapshot.roots, true),
+    mimeType: 'text/yaml',
+  });
+  pushSpec({
+    key: 'CITATION.cff',
+    label: 'CITATION.cff',
+    planLabel: 'CITATION.cff',
+    group: 'curated',
+    folder: 'root',
+    name: 'CITATION.cff',
+    content: generateCitationCff(snapshot.words.length, snapshot.roots.length, 'Private Google Drive Vault'),
+    mimeType: 'text/yaml',
+  });
+  pushSpec({
+    key: 'README.md',
+    label: 'README.md',
+    planLabel: 'README.md',
+    group: 'curated',
+    folder: 'root',
+    name: 'README.md',
+    content: generateRepoReadme(
+      snapshot.words.length,
+      snapshot.roots.length,
+      attestations.length,
+      snapshot.igt.length,
+    ),
+    mimeType: 'text/markdown',
+  });
+  pushSpec({
+    key: 'studio/transcripts.json',
+    label: `studio/transcripts.json (${transcripts.length} clips)`,
+    planLabel: `studio/transcripts.json (${transcripts.length} recordings)`,
+    group: 'curated',
+    folder: 'studio',
+    name: 'transcripts.json',
+    content: JSON.stringify(transcripts, null, 2) + '\n',
+    mimeType: 'application/json',
+    audioDependent: true,
+  });
+  pushSpec({
+    key: 'studio/attestations.json',
+    label: `studio/attestations.json (${attestations.length} cuts)`,
+    planLabel: `studio/attestations.json (${attestations.length} audio cuts)`,
+    group: 'curated',
+    folder: 'studio',
+    name: 'attestations.json',
+    content: JSON.stringify(attestations, null, 2) + '\n',
+    mimeType: 'application/json',
+    audioDependent: true,
+  });
+  pushSpec({
+    key: 'studio/speakers.json',
+    label: `studio/speakers.json (${snapshot.speakers.length})`,
+    planLabel: `studio/speakers.json (${snapshot.speakers.length} speakers)`,
+    group: 'curated',
+    folder: 'studio',
+    name: 'speakers.json',
+    content: JSON.stringify(snapshot.speakers, null, 2) + '\n',
+    mimeType: 'application/json',
+  });
+  pushSpec({
+    key: 'studio/igt.json',
+    label: `studio/igt.json (${snapshot.igt.length})`,
+    planLabel: `studio/igt.json (${snapshot.igt.length} Leipzig glosses)`,
+    group: 'curated',
+    folder: 'studio',
+    name: 'igt.json',
+    content: JSON.stringify(snapshot.igt, null, 2) + '\n',
+    mimeType: 'application/json',
+  });
+  pushSpec({
+    key: 'studio/academic_meta.json',
+    label: `studio/academic_meta.json (${snapshot.entryMeta.length})`,
+    planLabel: `studio/academic_meta.json (${snapshot.entryMeta.length} metadata records)`,
+    group: 'curated',
+    folder: 'studio',
+    name: 'academic_meta.json',
+    content: JSON.stringify(snapshot.entryMeta, null, 2) + '\n',
+    mimeType: 'application/json',
+  });
+
+  const cldfFiles = generateCldfPackageFiles(
+    snapshot.words,
+    snapshot.roots,
+    attestations,
+    snapshot.speakers,
+    snapshot.igt,
+    snapshot.entryMeta,
+    false,
+  );
+  for (const f of cldfFiles) {
+    const name = f.path.replace(/^cldf\//, '');
+    const cleanPath = `cldf/${name}`;
+    pushSpec({
+      key: cleanPath,
+      label: cleanPath,
+      planLabel: cleanPath,
+      group: 'cldf',
+      folder: 'cldf',
+      name,
+      content: f.content,
+      mimeType: name.endsWith('.json') ? 'application/json' : 'text/csv',
+      audioDependent: name === 'attestations.csv' || name === 'media.csv',
+    });
+  }
+
+  if (includeWorkbench) {
+    pushSpec({
+      key: 'workbench/staging.json',
+      label: `workbench/staging.json (${snapshot.staging.length})`,
+      planLabel: `workbench/staging.json (${snapshot.staging.length} staged items — excluded from exports)`,
+      group: 'workbench',
+      folder: 'workbench',
+      name: 'staging.json',
+      content: JSON.stringify(snapshot.staging, null, 2) + '\n',
+      mimeType: 'application/json',
+    });
+    pushSpec({
+      key: 'workbench/dismissed.json',
+      label: `workbench/dismissed.json (${snapshot.dismissed.length})`,
+      planLabel: `workbench/dismissed.json (${snapshot.dismissed.length} detector flags — excluded from exports)`,
+      group: 'workbench',
+      folder: 'workbench',
+      name: 'dismissed.json',
+      content: JSON.stringify(snapshot.dismissed, null, 2) + '\n',
+      mimeType: 'application/json',
+    });
+    pushSpec({
+      key: 'workbench/whatsapp_chat.json',
+      label: `workbench/whatsapp_chat.json (${snapshot.whatsappMessages.length})`,
+      planLabel: `workbench/whatsapp_chat.json (${snapshot.whatsappMessages.length} chat messages — excluded from exports)`,
+      group: 'workbench',
+      folder: 'workbench',
+      name: 'whatsapp_chat.json',
+      content: JSON.stringify(snapshot.whatsappMessages, null, 2) + '\n',
+      mimeType: 'application/json',
+    });
+  }
+
+  return specs;
+}
+
+function isSpecDirty(
+  spec: SyncTextFileSpec,
+  lastHashes: Record<string, string>,
+  isNewVault: boolean,
+  hasPendingAudio: boolean,
+): boolean {
+  if (isNewVault) return true;
+  if (hasPendingAudio && spec.audioDependent) return true;
+  const prev = lastHashes[spec.key];
+  return !prev || prev !== spec.hash;
+}
+
+// Build exact human-readable plan BEFORE asking user confirmation (diffing unchanged files!)
 export function buildDriveSyncPlan(
   snapshot: DriveSyncSnapshot,
   isNewVault: boolean,
   includeWorkbench: boolean,
 ): DriveSyncPlan {
-  const curatedFiles = [
-    `glossary/words.yaml (${snapshot.words.length} words)`,
-    `glossary/roots.yaml (${snapshot.roots.length} roots)`,
-    `studio/transcripts.json (${snapshot.transcripts.length} recordings)`,
-    `studio/attestations.json (${snapshot.attestations.length} audio cuts)`,
-    `studio/speakers.json (${snapshot.speakers.length} speakers)`,
-    `studio/igt.json (${snapshot.igt.length} Leipzig glosses)`,
-    `studio/academic_meta.json (${snapshot.entryMeta.length} metadata records)`,
-    'cldf/* (W3C CSVW CLDF v1.0 tables)',
-    'CITATION.cff & README.md',
-  ];
+  const lastHashes = snapshot.lastSyncedHashes || {};
+  const hasPendingAudio = snapshot.pendingAudio.length > 0;
+  const specs = buildSnapshotTextFiles(snapshot, includeWorkbench);
 
-  const workbenchFiles = includeWorkbench
-    ? [
-        `workbench/staging.json (${snapshot.staging.length} staged items — excluded from exports)`,
-        `workbench/dismissed.json (${snapshot.dismissed.length} detector flags — excluded from exports)`,
-        `workbench/whatsapp_chat.json (${snapshot.whatsappMessages.length} chat messages — excluded from exports)`,
-      ]
-    : [];
+  const curatedFiles: string[] = [];
+  const workbenchFiles: string[] = [];
+  let changedCldfCount = 0;
+  let skippedUnchangedCount = 0;
+
+  for (const spec of specs) {
+    const dirty = isSpecDirty(spec, lastHashes, isNewVault, hasPendingAudio);
+    if (!dirty) {
+      skippedUnchangedCount++;
+      continue;
+    }
+    if (spec.group === 'curated') {
+      curatedFiles.push(spec.planLabel);
+    } else if (spec.group === 'cldf') {
+      changedCldfCount++;
+    } else if (spec.group === 'workbench') {
+      workbenchFiles.push(spec.planLabel);
+    }
+  }
+
+  if (changedCldfCount > 0) {
+    curatedFiles.push(`cldf/* (${changedCldfCount} changed W3C CLDF table${changedCldfCount === 1 ? '' : 's'})`);
+  }
 
   return {
     folderName: DRIVE_VAULT_FOLDER_NAME,
@@ -499,15 +725,18 @@ export function buildDriveSyncPlan(
       bytes: a.bytes,
       mimeType: a.mimeType,
     })),
+    skippedUnchangedCount,
   };
 }
 
-// Exact per-file checklist for live background progress UI
+// Exact per-file checklist for live background progress UI (only includes files expected to upload!)
 export function buildDriveSyncFileList(
   snapshot: DriveSyncSnapshot,
   includeWorkbench: boolean,
 ): DriveSyncFileItem[] {
   const items: DriveSyncFileItem[] = [];
+  const lastHashes = snapshot.lastSyncedHashes || {};
+  const hasPendingAudio = snapshot.pendingAudio.length > 0;
 
   for (const clip of snapshot.pendingAudio) {
     items.push({
@@ -519,52 +748,13 @@ export function buildDriveSyncFileList(
     });
   }
 
-  const curated: Array<[string, string]> = [
-    ['glossary/words.yaml', `glossary/words.yaml (${snapshot.words.length}w)`],
-    ['glossary/roots.yaml', `glossary/roots.yaml (${snapshot.roots.length}r)`],
-    ['CITATION.cff', 'CITATION.cff'],
-    ['README.md', 'README.md'],
-    ['studio/transcripts.json', `studio/transcripts.json (${snapshot.transcripts.length} clips)`],
-    ['studio/attestations.json', `studio/attestations.json (${snapshot.attestations.length} cuts)`],
-    ['studio/speakers.json', `studio/speakers.json (${snapshot.speakers.length})`],
-    ['studio/igt.json', `studio/igt.json (${snapshot.igt.length})`],
-    ['studio/academic_meta.json', `studio/academic_meta.json (${snapshot.entryMeta.length})`],
-  ];
-  for (const [key, label] of curated) {
-    items.push({ key, label, group: 'curated', status: 'pending' });
-  }
-
-  const cldfFiles = generateCldfPackageFiles(
-    snapshot.words,
-    snapshot.roots,
-    snapshot.attestations,
-    snapshot.speakers,
-    snapshot.igt,
-    snapshot.entryMeta,
-    false,
-  );
-  for (const f of cldfFiles) {
-    const cleanPath = f.path.startsWith('cldf/') ? f.path : `cldf/${f.path}`;
-    items.push({ key: cleanPath, label: cleanPath, group: 'cldf', status: 'pending' });
-  }
-
-  if (includeWorkbench) {
+  const specs = buildSnapshotTextFiles(snapshot, includeWorkbench);
+  for (const spec of specs) {
+    if (!isSpecDirty(spec, lastHashes, false, hasPendingAudio)) continue;
     items.push({
-      key: 'workbench/staging.json',
-      label: `workbench/staging.json (${snapshot.staging.length})`,
-      group: 'workbench',
-      status: 'pending',
-    });
-    items.push({
-      key: 'workbench/dismissed.json',
-      label: `workbench/dismissed.json (${snapshot.dismissed.length})`,
-      group: 'workbench',
-      status: 'pending',
-    });
-    items.push({
-      key: 'workbench/whatsapp_chat.json',
-      label: `workbench/whatsapp_chat.json (${snapshot.whatsappMessages.length})`,
-      group: 'workbench',
+      key: spec.key,
+      label: spec.label,
+      group: spec.group,
       status: 'pending',
     });
   }
@@ -583,25 +773,24 @@ export async function executeDriveSync(
   folderUrl: string;
   syncedAt: string;
   uploadedAudio: Record<string, { fileId: string; name: string; mimeType: string; size: number }>;
+  syncedFileHashes: Record<string, string>;
+  uploadedCount: number;
+  skippedCount: number;
 }> {
-  const cldfPreview = generateCldfPackageFiles(
-    snapshot.words,
-    snapshot.roots,
-    snapshot.attestations,
-    snapshot.speakers,
-    snapshot.igt,
-    snapshot.entryMeta,
-    false,
-  );
-  const totalFiles =
-    snapshot.pendingAudio.length + 9 + cldfPreview.length + (includeWorkbench ? 3 : 0);
+  const prevHashes = snapshot.lastSyncedHashes || {};
+  const syncedFileHashes: Record<string, string> = { ...prevHashes };
   let completedFiles = 0;
+  let uploadedCount = 0;
+  let skippedCount = 0;
+  let totalPlannedUploads = 0;
   let activeWorkers = 0;
 
-  const formatProgress = (label: string) =>
-    activeWorkers > 1
-      ? `${completedFiles}/${totalFiles} · ${activeWorkers} workers · ${label}`
-      : `${completedFiles}/${totalFiles} · ${label}`;
+  const formatProgress = (label: string) => {
+    const denom = Math.max(totalPlannedUploads, completedFiles, 1);
+    return activeWorkers > 1
+      ? `${completedFiles}/${denom} · ${activeWorkers} workers · ${label}`
+      : `${completedFiles}/${denom} · ${label}`;
+  };
 
   const trackUpload = async <T,>(key: string, displayLabel: string, fn: () => Promise<T>): Promise<T> => {
     activeWorkers++;
@@ -610,6 +799,7 @@ export async function executeDriveSync(
     try {
       const res = await fn();
       completedFiles++;
+      uploadedCount++;
       onFileUpdate?.(key, 'done');
       onProgress?.(formatProgress(displayLabel));
       return res;
@@ -622,7 +812,7 @@ export async function executeDriveSync(
     }
   };
 
-  onProgress?.(`0/${totalFiles} · Opening Drive vault folder…`);
+  onProgress?.('Opening Drive vault & checking changed files…');
   const root = await ensureFolder(DRIVE_VAULT_FOLDER_NAME);
   const [glossaryDir, studioDir, cldfDir, audioDir, workbenchDir] = await Promise.all([
     ensureFolder('glossary', root.id),
@@ -642,12 +832,21 @@ export async function executeDriveSync(
   ]);
 
   const idMap = (list: DriveFileEntry[]) => new Map(list.map((f) => [f.name, f.id]));
-  const rootIds = idMap(rootList);
-  const glossaryIds = idMap(glossaryList);
-  const studioIds = idMap(studioList);
-  const cldfIds = idMap(cldfList);
+  const folderIdMap: Record<SyncTextFileSpec['folder'], string | null> = {
+    root: root.id,
+    glossary: glossaryDir.id,
+    studio: studioDir.id,
+    cldf: cldfDir.id,
+    workbench: workbenchDir?.id || null,
+  };
+  const existingIdMaps: Record<SyncTextFileSpec['folder'], Map<string, string>> = {
+    root: idMap(rootList),
+    glossary: idMap(glossaryList),
+    studio: idMap(studioList),
+    cldf: idMap(cldfList),
+    workbench: idMap(workbenchList),
+  };
   const audioEntryMap = new Map(audioList.map((f) => [f.name, f]));
-  const workbenchIds = idMap(workbenchList);
 
   const uploadedAudio: Record<string, { fileId: string; name: string; mimeType: string; size: number }> = {};
   for (const af of audioList) {
@@ -659,7 +858,6 @@ export async function executeDriveSync(
     };
   }
 
-  // Stage 1 (Parallel Pool): Upload new/changed audio clips AND all non-audio-dependent curated/workbench files together!
   type UploadJob = { key: string; label: string; run: () => Promise<void> };
   const phase1Jobs: UploadJob[] = [];
 
@@ -668,7 +866,7 @@ export async function executeDriveSync(
     const existingSize = existing?.size != null ? Number(existing.size) : -1;
     // Skip re-uploading audio files that already exist on Drive with the exact same byte size
     if (existing && existingSize > 0 && existingSize === clip.bytes) {
-      completedFiles++;
+      skippedCount++;
       onFileUpdate?.(`audio/${clip.filename}`, 'done');
       uploadedAudio[clip.filename] = {
         fileId: existing.id,
@@ -699,154 +897,39 @@ export async function executeDriveSync(
     });
   }
 
-  // Non-audio-dependent files can upload concurrently with audio in the same parallel worker pool
-  phase1Jobs.push(
-    {
-      key: 'glossary/words.yaml',
-      label: 'glossary/words.yaml',
+  // Stage 1: Queue only changed OR missing-on-Drive non-audio-dependent text files
+  const preSpecs = buildSnapshotTextFiles(snapshot, includeWorkbench);
+  const nonAudioSpecs = preSpecs.filter((s) => !s.audioDependent && s.group !== 'cldf');
+  for (const spec of nonAudioSpecs) {
+    const parentId = folderIdMap[spec.folder];
+    if (!parentId) continue;
+    const existingId = existingIdMaps[spec.folder].get(spec.name);
+    if (existingId && prevHashes[spec.key] === spec.hash) {
+      syncedFileHashes[spec.key] = spec.hash;
+      skippedCount++;
+      onFileUpdate?.(spec.key, 'done');
+      continue;
+    }
+    phase1Jobs.push({
+      key: spec.key,
+      label: spec.key,
       run: async () => {
-        await upsertFileBlob(
-          glossaryDir.id,
-          'words.yaml',
-          dumpCanonicalYaml(snapshot.words, false),
-          'text/yaml',
-          glossaryIds.get('words.yaml'),
-        );
+        await upsertFileBlob(parentId, spec.name, spec.content, spec.mimeType, existingId);
+        syncedFileHashes[spec.key] = spec.hash;
       },
-    },
-    {
-      key: 'glossary/roots.yaml',
-      label: 'glossary/roots.yaml',
-      run: async () => {
-        await upsertFileBlob(
-          glossaryDir.id,
-          'roots.yaml',
-          dumpCanonicalYaml(snapshot.roots, true),
-          'text/yaml',
-          glossaryIds.get('roots.yaml'),
-        );
-      },
-    },
-    {
-      key: 'CITATION.cff',
-      label: 'CITATION.cff',
-      run: async () => {
-        await upsertFileBlob(
-          root.id,
-          'CITATION.cff',
-          generateCitationCff(snapshot.words.length, snapshot.roots.length, 'Private Google Drive Vault'),
-          'text/yaml',
-          rootIds.get('CITATION.cff'),
-        );
-      },
-    },
-    {
-      key: 'README.md',
-      label: 'README.md',
-      run: async () => {
-        await upsertFileBlob(
-          root.id,
-          'README.md',
-          generateRepoReadme(
-            snapshot.words.length,
-            snapshot.roots.length,
-            snapshot.attestations.length,
-            snapshot.igt.length,
-          ),
-          'text/markdown',
-          rootIds.get('README.md'),
-        );
-      },
-    },
-    {
-      key: 'studio/speakers.json',
-      label: 'studio/speakers.json',
-      run: async () => {
-        await upsertFileBlob(
-          studioDir.id,
-          'speakers.json',
-          JSON.stringify(snapshot.speakers, null, 2) + '\n',
-          'application/json',
-          studioIds.get('speakers.json'),
-        );
-      },
-    },
-    {
-      key: 'studio/igt.json',
-      label: 'studio/igt.json',
-      run: async () => {
-        await upsertFileBlob(
-          studioDir.id,
-          'igt.json',
-          JSON.stringify(snapshot.igt, null, 2) + '\n',
-          'application/json',
-          studioIds.get('igt.json'),
-        );
-      },
-    },
-    {
-      key: 'studio/academic_meta.json',
-      label: 'studio/academic_meta.json',
-      run: async () => {
-        await upsertFileBlob(
-          studioDir.id,
-          'academic_meta.json',
-          JSON.stringify(snapshot.entryMeta, null, 2) + '\n',
-          'application/json',
-          studioIds.get('academic_meta.json'),
-        );
-      },
-    },
-  );
-
-  if (includeWorkbench && workbenchDir) {
-    phase1Jobs.push(
-      {
-        key: 'workbench/staging.json',
-        label: 'workbench/staging.json',
-        run: async () => {
-          await upsertFileBlob(
-            workbenchDir.id,
-            'staging.json',
-            JSON.stringify(snapshot.staging, null, 2) + '\n',
-            'application/json',
-            workbenchIds.get('staging.json'),
-          );
-        },
-      },
-      {
-        key: 'workbench/dismissed.json',
-        label: 'workbench/dismissed.json',
-        run: async () => {
-          await upsertFileBlob(
-            workbenchDir.id,
-            'dismissed.json',
-            JSON.stringify(snapshot.dismissed, null, 2) + '\n',
-            'application/json',
-            workbenchIds.get('dismissed.json'),
-          );
-        },
-      },
-      {
-        key: 'workbench/whatsapp_chat.json',
-        label: 'workbench/whatsapp_chat.json',
-        run: async () => {
-          await upsertFileBlob(
-            workbenchDir.id,
-            'whatsapp_chat.json',
-            JSON.stringify(snapshot.whatsappMessages, null, 2) + '\n',
-            'application/json',
-            workbenchIds.get('whatsapp_chat.json'),
-          );
-        },
-      },
-    );
+    });
   }
 
-  onProgress?.(`${completedFiles}/${totalFiles} · Starting ${Math.min(DRIVE_UPLOAD_CONCURRENCY, Math.max(1, phase1Jobs.length))} parallel workers…`);
-  await runWithWorkers(phase1Jobs, DRIVE_UPLOAD_CONCURRENCY, async (job) => {
-    await trackUpload(job.key, job.label, job.run);
-  });
+  // Estimate total uploads so progress denominator reflects actual uploads (not skipped unchanged files)
+  totalPlannedUploads = phase1Jobs.length;
+  if (phase1Jobs.length > 0) {
+    onProgress?.(
+      `0/${totalPlannedUploads} · Uploading ${phase1Jobs.length} changed file${phase1Jobs.length === 1 ? '' : 's'} (${Math.min(DRIVE_UPLOAD_CONCURRENCY, phase1Jobs.length)} workers)…`,
+    );
+    await runWithWorkers(phase1Jobs, DRIVE_UPLOAD_CONCURRENCY, async (job) => {
+      await trackUpload(job.key, job.label, job.run);
+    });
+  }
 
   // Enrich transcripts (including per-segment WhatsApp clips) and attestations with Drive file IDs
   const lookupUploadedId = (raw?: string): string | undefined => {
@@ -881,66 +964,45 @@ export async function executeDriveSync(
     return hitId ? { ...att, driveFileId: hitId } : att;
   });
 
-  // Stage 2 (Parallel Pool): Upload audio-dependent manifests (transcripts, attestations, CLDF tables)
-  const cldfFiles = generateCldfPackageFiles(
-    snapshot.words,
-    snapshot.roots,
-    syncedAttestations,
-    snapshot.speakers,
-    snapshot.igt,
-    snapshot.entryMeta,
-    false,
-  );
+  // Stage 2: Only upload changed OR missing-on-Drive audio-dependent manifests & CLDF tables
+  const postSpecs = buildSnapshotTextFiles(snapshot, includeWorkbench, syncedTranscripts, syncedAttestations);
+  const phase2Specs = postSpecs.filter((s) => s.audioDependent || s.group === 'cldf');
+  const phase2Jobs: UploadJob[] = [];
 
-  const phase2Jobs: UploadJob[] = [
-    {
-      key: 'studio/transcripts.json',
-      label: 'studio/transcripts.json',
+  for (const spec of phase2Specs) {
+    const parentId = folderIdMap[spec.folder];
+    if (!parentId) continue;
+    const existingId = existingIdMaps[spec.folder].get(spec.name);
+    if (existingId && prevHashes[spec.key] === spec.hash) {
+      syncedFileHashes[spec.key] = spec.hash;
+      skippedCount++;
+      onFileUpdate?.(spec.key, 'done');
+      continue;
+    }
+    phase2Jobs.push({
+      key: spec.key,
+      label: spec.key,
       run: async () => {
-        await upsertFileBlob(
-          studioDir.id,
-          'transcripts.json',
-          JSON.stringify(syncedTranscripts, null, 2) + '\n',
-          'application/json',
-          studioIds.get('transcripts.json'),
-        );
+        await upsertFileBlob(parentId, spec.name, spec.content, spec.mimeType, existingId);
+        syncedFileHashes[spec.key] = spec.hash;
       },
-    },
-    {
-      key: 'studio/attestations.json',
-      label: 'studio/attestations.json',
-      run: async () => {
-        await upsertFileBlob(
-          studioDir.id,
-          'attestations.json',
-          JSON.stringify(syncedAttestations, null, 2) + '\n',
-          'application/json',
-          studioIds.get('attestations.json'),
-        );
-      },
-    },
-    ...cldfFiles.map((f) => {
-      const name = f.path.replace(/^cldf\//, '');
-      const cleanKey = `cldf/${name}`;
-      const mime = name.endsWith('.json') ? 'application/json' : 'text/csv';
-      return {
-        key: cleanKey,
-        label: cleanKey,
-        run: async () => {
-          await upsertFileBlob(cldfDir.id, name, f.content, mime, cldfIds.get(name));
-        },
-      };
-    }),
-  ];
+    });
+  }
 
-  await runWithWorkers(phase2Jobs, DRIVE_UPLOAD_CONCURRENCY, async (job) => {
-    await trackUpload(job.key, job.label, job.run);
-  });
+  totalPlannedUploads = completedFiles + phase2Jobs.length;
+  if (phase2Jobs.length > 0) {
+    await runWithWorkers(phase2Jobs, DRIVE_UPLOAD_CONCURRENCY, async (job) => {
+      await trackUpload(job.key, job.label, job.run);
+    });
+  }
 
   return {
     folderId: root.id,
     folderUrl: `https://drive.google.com/drive/folders/${root.id}`,
     syncedAt: new Date().toISOString(),
     uploadedAudio,
+    syncedFileHashes,
+    uploadedCount,
+    skippedCount,
   };
 }

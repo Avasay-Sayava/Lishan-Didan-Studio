@@ -7,6 +7,7 @@ import {
   Eraser,
   FolderOpen,
   Inbox,
+  Languages,
   Link2,
   MessageSquare,
   Paperclip,
@@ -139,6 +140,15 @@ export function ChatView({
   const [audioSet, setAudioSet] = useState<Set<string>>(new Set());
   const [pickingAudioMsgId, setPickingAudioMsgId] = useState<string | null>(null);
   const [relinkingAudio, setRelinkingAudio] = useState(false);
+  const [translatingKey, setTranslatingKey] = useState<string | null>(null);
+
+  const isHebrewDominant = (text?: string): boolean => {
+    if (!text) return false;
+    const heb = (text.match(/[\u0590-\u05FF]/g) || []).length;
+    if (heb === 0) return false;
+    const lat = (text.match(/[A-Za-z\u00C0-\u024F\u1E00-\u1EFF]/g) || []).length;
+    return heb >= lat;
+  };
 
   const fmtChatSec = (s: number) => {
     const n = Number.isFinite(s) && s >= 0 ? s : 0;
@@ -644,6 +654,46 @@ export function ChatView({
       onNotify(`Updated voice-note transcript (${seg.id})`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not save transcript', 'error');
+    }
+  };
+
+  const handleTranslateChatSeg = async (rec: TranscriptRecording, seg: TranscriptSegment) => {
+    if (!seg.ld?.trim()) return;
+    const key = `${rec.id}::${seg.id}`;
+    setTranslatingKey(key);
+    try {
+      const res = await api.aiTranslateSegment({ ld: seg.ld, en: seg.en, he: seg.he });
+      await api.saveTranscript({
+        ...rec,
+        segments: rec.segments.map((s) =>
+          s.id === seg.id
+            ? { ...s, en: res.data.en || s.en || '', he: res.data.he || s.he || '' }
+            : s,
+        ),
+      });
+      onRefreshBootstrap();
+      onNotify(`Generated translation via ${res.provider}/${res.model}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Translation failed', 'error');
+    } finally {
+      setTranslatingKey(null);
+    }
+  };
+
+  const handleDeleteChatTranslation = async (
+    rec: TranscriptRecording,
+    seg: TranscriptSegment,
+    lang: 'en' | 'he',
+  ) => {
+    try {
+      await api.saveTranscript({
+        ...rec,
+        segments: rec.segments.map((s) => (s.id === seg.id ? { ...s, [lang]: '' } : s)),
+      });
+      onRefreshBootstrap();
+      onNotify(`Deleted ${lang === 'he' ? 'Hebrew' : 'English'} translation`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not delete translation', 'error');
     }
   };
 
@@ -1747,6 +1797,18 @@ export function ChatView({
                                   {stampingKey === playKey ? 'Stamping…' : 'AI Stamp'}
                                 </button>
                               )}
+                              {aiEnabled && linked && linked.seg.ld?.trim() && (
+                                <button
+                                  type="button"
+                                  disabled={translatingKey === playKey}
+                                  onClick={() => void handleTranslateChatSeg(linked.rec, linked.seg)}
+                                  title="Generate English & Hebrew translation on demand"
+                                  className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                  <Languages className="w-3 h-3" />
+                                  {translatingKey === playKey ? 'Translating…' : 'Translate'}
+                                </button>
+                              )}
                               {linked && onOpenWordClipAligner && (
                                 <button
                                   type="button"
@@ -1937,86 +1999,126 @@ export function ChatView({
                                 </button>
                               </div>
                             </div>
-                          ) : linked?.seg.ld?.trim() ? (
-                            <div className="pt-1 border-t border-[#E4E1D8] dark:border-[#252A30] space-y-0.5 text-xs">
-                              {linked.seg.words?.length ? (
-                                <div className="font-medium text-[#171614] dark:text-white flex flex-wrap gap-x-1 gap-y-0.5 leading-relaxed">
-                                  {linked.seg.words.map((w, wi) => {
-                                    const active =
-                                      loadedKey === playKey && chatCurTime >= w.start && chatCurTime <= w.end;
-                                    const pct = active
-                                      ? Math.max(
-                                          0,
-                                          Math.min(100, ((chatCurTime - w.start) / Math.max(0.05, w.end - w.start)) * 100),
-                                        )
-                                      : 0;
-                                    return (
-                                      <button
-                                        key={`${playKey}-w-${wi}`}
-                                        type="button"
-                                        onClick={() => void handleChatWordJump(playKey, audioRefObj, w.start)}
-                                        title={`${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`}
-                                        className={`relative overflow-hidden px-1 rounded transition-all cursor-pointer ${
-                                          active
-                                            ? `bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0B3F4C] dark:text-white font-semibold ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8] ${
-                                                isPlaying ? 'scale-[1.04] animate-word-pulse' : ''
-                                              }`
-                                            : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
-                                        }`}
-                                      >
-                                        {active && (
-                                          <span
-                                            className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/30 dark:bg-[#38BDF8]/35 transition-[width] duration-75"
-                                            style={{ width: `${pct}%` }}
-                                          />
-                                        )}
-                                        <span className="relative">{w.word}</span>
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              ) : segCuts.length > 0 ? (
-                                <div className="font-medium text-[#171614] dark:text-white flex flex-wrap gap-x-1 gap-y-0.5 leading-relaxed">
-                                  {linked.seg.ld.split(/\s+/).filter(Boolean).map((tok, ti) => {
-                                    const tokFold = foldClientSearch(tok.replace(/^[,.;:!?()"'״׳]+|[,.;:!?()"'״׳]+$/g, ''));
-                                    const matchedCut = segCuts.find(
-                                      (c) => foldClientSearch(c.target.surface) === tokFold,
-                                    );
-                                    if (!matchedCut) return <span key={`${playKey}-t-${ti}`}>{tok}</span>;
-                                    const cutPlaying =
-                                      activePlayback?.attestation.id === matchedCut.id && activePlayback.playing;
-                                    return (
-                                      <button
-                                        key={`${playKey}-t-${ti}`}
-                                        type="button"
-                                        onClick={() =>
-                                          cutPlaying ? stopPlayback() : playAttestation(matchedCut)
-                                        }
-                                        title={`Play saved cut "${matchedCut.target.surface}" (${matchedCut.startSec.toFixed(2)}s–${matchedCut.endSec.toFixed(2)}s)`}
-                                        className={`px-1 rounded underline decoration-dotted underline-offset-2 transition-all cursor-pointer ${
-                                          cutPlaying
-                                            ? 'bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0F5C6E] dark:text-[#7DD3FC] font-semibold ring-1 ring-[#0F5C6E] animate-word-pulse'
-                                            : 'decoration-[#0F5C6E]/60 dark:decoration-[#38BDF8]/60 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
-                                        }`}
-                                      >
-                                        {tok}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              ) : (
-                                <div className="font-medium text-[#171614] dark:text-white">{linked.seg.ld}</div>
-                              )}
-                              {linked.seg.he && (
-                                <div dir="rtl" className="font-hebrew text-[#57544C] dark:text-[#9CA3AF]">
-                                  {linked.seg.he}
-                                </div>
-                              )}
-                              {linked.seg.en && (
-                                <div className="text-[#57544C] dark:text-[#9CA3AF]">{linked.seg.en}</div>
-                              )}
-                            </div>
-                          ) : null}
+                          ) : linked?.seg.ld?.trim() ? (() => {
+                            const isHebLine = isHebrewDominant(linked.seg.ld);
+                            return (
+                              <div className="pt-1 border-t border-[#E4E1D8] dark:border-[#252A30] space-y-0.5 text-xs">
+                                {linked.seg.words?.length ? (
+                                  <div
+                                    dir={isHebLine ? 'rtl' : 'ltr'}
+                                    className={`font-medium text-[#171614] dark:text-white flex flex-wrap gap-x-1 gap-y-0.5 leading-relaxed ${
+                                      isHebLine ? 'font-hebrew text-right' : ''
+                                    }`}
+                                  >
+                                    {linked.seg.words.map((w, wi) => {
+                                      const active =
+                                        loadedKey === playKey && chatCurTime >= w.start && chatCurTime <= w.end;
+                                      const pct = active
+                                        ? Math.max(
+                                            0,
+                                            Math.min(100, ((chatCurTime - w.start) / Math.max(0.05, w.end - w.start)) * 100),
+                                          )
+                                        : 0;
+                                      return (
+                                        <button
+                                          key={`${playKey}-w-${wi}`}
+                                          type="button"
+                                          onClick={() => void handleChatWordJump(playKey, audioRefObj, w.start)}
+                                          title={`${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`}
+                                          className={`relative overflow-hidden px-1 rounded transition-all cursor-pointer ${
+                                            active
+                                              ? `bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0B3F4C] dark:text-white font-semibold ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8] ${
+                                                  isPlaying ? 'scale-[1.04] animate-word-pulse' : ''
+                                                }`
+                                              : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
+                                          }`}
+                                        >
+                                          {active && (
+                                            <span
+                                              className={`pointer-events-none absolute inset-y-0 ${
+                                                isHebLine ? 'right-0' : 'left-0'
+                                              } bg-[#0F5C6E]/30 dark:bg-[#38BDF8]/35 transition-[width] duration-75`}
+                                              style={{ width: `${pct}%` }}
+                                            />
+                                          )}
+                                          <span className="relative">{w.word}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : segCuts.length > 0 ? (
+                                  <div
+                                    dir={isHebLine ? 'rtl' : 'ltr'}
+                                    className={`font-medium text-[#171614] dark:text-white flex flex-wrap gap-x-1 gap-y-0.5 leading-relaxed ${
+                                      isHebLine ? 'font-hebrew text-right' : ''
+                                    }`}
+                                  >
+                                    {linked.seg.ld.split(/\s+/).filter(Boolean).map((tok, ti) => {
+                                      const tokFold = foldClientSearch(tok.replace(/^[,.;:!?()"'״׳]+|[,.;:!?()"'״׳]+$/g, ''));
+                                      const matchedCut = segCuts.find(
+                                        (c) => foldClientSearch(c.target.surface) === tokFold,
+                                      );
+                                      if (!matchedCut) return <span key={`${playKey}-t-${ti}`}>{tok}</span>;
+                                      const cutPlaying =
+                                        activePlayback?.attestation.id === matchedCut.id && activePlayback.playing;
+                                      return (
+                                        <button
+                                          key={`${playKey}-t-${ti}`}
+                                          type="button"
+                                          onClick={() =>
+                                            cutPlaying ? stopPlayback() : playAttestation(matchedCut)
+                                          }
+                                          title={`Play saved cut "${matchedCut.target.surface}" (${matchedCut.startSec.toFixed(2)}s–${matchedCut.endSec.toFixed(2)}s)`}
+                                          className={`px-1 rounded underline decoration-dotted underline-offset-2 transition-all cursor-pointer ${
+                                            cutPlaying
+                                              ? 'bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0F5C6E] dark:text-[#7DD3FC] font-semibold ring-1 ring-[#0F5C6E] animate-word-pulse'
+                                              : 'decoration-[#0F5C6E]/60 dark:decoration-[#38BDF8]/60 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
+                                          }`}
+                                        >
+                                          {tok}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : (
+                                  <div
+                                    dir={isHebLine ? 'rtl' : 'auto'}
+                                    className={`font-medium text-[#171614] dark:text-white ${isHebLine ? 'font-hebrew text-right' : ''}`}
+                                  >
+                                    {linked.seg.ld}
+                                  </div>
+                                )}
+                                {linked.seg.he && (
+                                  <div className="flex items-start justify-between gap-1.5 group">
+                                    <div dir="rtl" className="font-hebrew text-[#57544C] dark:text-[#9CA3AF] flex-1">
+                                      {linked.seg.he}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteChatTranslation(linked.rec, linked.seg, 'he')}
+                                      title="Delete Hebrew translation"
+                                      className="p-0.5 text-[#8A867C] hover:text-red-500 opacity-60 group-hover:opacity-100 cursor-pointer shrink-0"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                )}
+                                {linked.seg.en && (
+                                  <div className="flex items-start justify-between gap-1.5 group">
+                                    <div className="text-[#57544C] dark:text-[#9CA3AF] flex-1">{linked.seg.en}</div>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteChatTranslation(linked.rec, linked.seg, 'en')}
+                                      title="Delete English translation"
+                                      className="p-0.5 text-[#8A867C] hover:text-red-500 opacity-60 group-hover:opacity-100 cursor-pointer shrink-0"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })() : null}
 
                           {/* Saved Zero-Bleed Word Cuts inside this voice note */}
                           {segCuts.length > 0 && (
@@ -2208,6 +2310,18 @@ export function ChatView({
                                   {stampingKey === key ? 'Stamping…' : 'AI Stamp'}
                                 </button>
                               )}
+                              {aiEnabled && seg.ld?.trim() && (
+                                <button
+                                  type="button"
+                                  disabled={translatingKey === key}
+                                  onClick={() => void handleTranslateChatSeg(rec, seg)}
+                                  title="Generate English & Hebrew translation on demand"
+                                  className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                >
+                                  <Languages className="w-3 h-3" />
+                                  {translatingKey === key ? 'Translating…' : 'Translate'}
+                                </button>
+                              )}
                               {onOpenWordClipAligner && (
                                 <button
                                   type="button"
@@ -2347,55 +2461,92 @@ export function ChatView({
                                 </button>
                               </div>
                             </div>
-                          ) : seg.ld?.trim() ? (
-                            <div className="pt-1 border-t border-[#ECEAE2] dark:border-[#232830] space-y-0.5">
-                              {seg.words?.length ? (
-                                <div className="font-medium text-[#171614] dark:text-white flex flex-wrap gap-x-1 gap-y-0.5 leading-relaxed">
-                                  {seg.words.map((w, wi) => {
-                                    const active =
-                                      loadedKey === key && chatCurTime >= w.start && chatCurTime <= w.end;
-                                    const pct = active
-                                      ? Math.max(
-                                          0,
-                                          Math.min(100, ((chatCurTime - w.start) / Math.max(0.05, w.end - w.start)) * 100),
-                                        )
-                                      : 0;
-                                    return (
-                                      <button
-                                        key={`${key}-uw-${wi}`}
-                                        type="button"
-                                        onClick={() => void handleChatWordJump(key, audioObj, w.start)}
-                                        title={`${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`}
-                                        className={`relative overflow-hidden px-1 rounded transition-all cursor-pointer ${
-                                          active
-                                            ? `bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0B3F4C] dark:text-white font-semibold ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8] ${
-                                                isPlaying ? 'scale-[1.04] animate-word-pulse' : ''
-                                              }`
-                                            : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
-                                        }`}
-                                      >
-                                        {active && (
-                                          <span
-                                            className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/30 dark:bg-[#38BDF8]/35 transition-[width] duration-75"
-                                            style={{ width: `${pct}%` }}
-                                          />
-                                        )}
-                                        <span className="relative">{w.word}</span>
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              ) : (
-                                <div className="font-medium text-[#171614] dark:text-white">{seg.ld}</div>
-                              )}
-                              {seg.he && (
-                                <div dir="rtl" className="font-hebrew text-[#57544C] dark:text-[#9CA3AF]">
-                                  {seg.he}
-                                </div>
-                              )}
-                              {seg.en && <div className="text-[#57544C] dark:text-[#9CA3AF]">{seg.en}</div>}
-                            </div>
-                          ) : null}
+                          ) : seg.ld?.trim() ? (() => {
+                            const isHebU = isHebrewDominant(seg.ld);
+                            return (
+                              <div className="pt-1 border-t border-[#ECEAE2] dark:border-[#232830] space-y-0.5">
+                                {seg.words?.length ? (
+                                  <div
+                                    dir={isHebU ? 'rtl' : 'ltr'}
+                                    className={`font-medium text-[#171614] dark:text-white flex flex-wrap gap-x-1 gap-y-0.5 leading-relaxed ${
+                                      isHebU ? 'font-hebrew text-right' : ''
+                                    }`}
+                                  >
+                                    {seg.words.map((w, wi) => {
+                                      const active =
+                                        loadedKey === key && chatCurTime >= w.start && chatCurTime <= w.end;
+                                      const pct = active
+                                        ? Math.max(
+                                            0,
+                                            Math.min(100, ((chatCurTime - w.start) / Math.max(0.05, w.end - w.start)) * 100),
+                                          )
+                                        : 0;
+                                      return (
+                                        <button
+                                          key={`${key}-uw-${wi}`}
+                                          type="button"
+                                          onClick={() => void handleChatWordJump(key, audioObj, w.start)}
+                                          title={`${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`}
+                                          className={`relative overflow-hidden px-1 rounded transition-all cursor-pointer ${
+                                            active
+                                              ? `bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/25 text-[#0B3F4C] dark:text-white font-semibold ring-1 ring-[#0F5C6E] dark:ring-[#38BDF8] ${
+                                                  isPlaying ? 'scale-[1.04] animate-word-pulse' : ''
+                                                }`
+                                              : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
+                                          }`}
+                                        >
+                                          {active && (
+                                            <span
+                                              className={`pointer-events-none absolute inset-y-0 ${
+                                                isHebU ? 'right-0' : 'left-0'
+                                              } bg-[#0F5C6E]/30 dark:bg-[#38BDF8]/35 transition-[width] duration-75`}
+                                              style={{ width: `${pct}%` }}
+                                            />
+                                          )}
+                                          <span className="relative">{w.word}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : (
+                                  <div
+                                    dir={isHebU ? 'rtl' : 'auto'}
+                                    className={`font-medium text-[#171614] dark:text-white ${isHebU ? 'font-hebrew text-right' : ''}`}
+                                  >
+                                    {seg.ld}
+                                  </div>
+                                )}
+                                {seg.he && (
+                                  <div className="flex items-start justify-between gap-1.5 group">
+                                    <div dir="rtl" className="font-hebrew text-[#57544C] dark:text-[#9CA3AF] flex-1">
+                                      {seg.he}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteChatTranslation(rec, seg, 'he')}
+                                      title="Delete Hebrew translation"
+                                      className="p-0.5 text-[#8A867C] hover:text-red-500 opacity-60 group-hover:opacity-100 cursor-pointer shrink-0"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                )}
+                                {seg.en && (
+                                  <div className="flex items-start justify-between gap-1.5 group">
+                                    <div className="text-[#57544C] dark:text-[#9CA3AF] flex-1">{seg.en}</div>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteChatTranslation(rec, seg, 'en')}
+                                      title="Delete English translation"
+                                      className="p-0.5 text-[#8A867C] hover:text-red-500 opacity-60 group-hover:opacity-100 cursor-pointer shrink-0"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })() : null}
 
                           {uSegCuts.length > 0 && (
                             <div className="pt-1 border-t border-[#ECEAE2] dark:border-[#232830] flex flex-wrap items-center gap-1">

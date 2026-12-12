@@ -336,11 +336,12 @@ export default function App() {
         );
         await localStore.markDriveSynced(result);
         await loadBootstrap(true);
-        const audioUploadedCount = Object.keys(result.uploadedAudio).length;
+        const uploadedCount = result.uploadedCount ?? 0;
+        const skippedCount = result.skippedCount ?? 0;
         notify(
-          `Drive sync complete${
-            audioUploadedCount ? ` (+${audioUploadedCount} audio)` : ''
-          }`,
+          uploadedCount > 0
+            ? `Drive sync complete (${uploadedCount} uploaded${skippedCount > 0 ? `, ${skippedCount} unchanged skipped` : ''})`
+            : `Drive already up to date (${skippedCount} unchanged files verified)`,
         );
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Google Drive sync failed', 'error');

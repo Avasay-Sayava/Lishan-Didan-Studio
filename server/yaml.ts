@@ -98,14 +98,80 @@ const ORTHO_MAP: Record<string, string> = {
   ţ: 't',
   Ţ: 'T',
   Ț: 'T',
+  ğ: 'ġ',
+  Ğ: 'Ġ',
 };
 
 export function normalizeOrthography(input: string): string {
   if (!input) return '';
   let s = input.normalize('NFC');
-  s = s.replace(/z\u0327/gi, (m) => (m[0] === 'Z' ? 'Ž' : 'ž'));
-  s = s.replace(/[şŞçÇțţŢȚ]/g, (ch) => ORTHO_MAP[ch] ?? ch);
+  // Fix combining-cedilla / comma-below sequences that NFC does not compose (e.g. z + U+0327)
+  s = s.replace(/z[\u0327\u0326]/gi, (m) => (m[0] === 'Z' ? 'Ž' : 'ž'));
+  s = s.replace(/s[\u0327\u0326]/gi, (m) => (m[0] === 'S' ? 'Š' : 'š'));
+  s = s.replace(/c[\u0327\u0326]/gi, (m) => (m[0] === 'C' ? 'Č' : 'č'));
+  s = s.replace(/t[\u0327\u0326]/gi, (m) => (m[0] === 'T' ? 'T' : 't'));
+  s = s.replace(/[şŞçÇțţŢȚğĞ]/g, (ch) => ORTHO_MAP[ch] ?? ch);
   return s.normalize('NFC');
+}
+
+const SKIP_ORTHO_KEYS = new Set([
+  'id',
+  'entryId',
+  'recordingId',
+  'segmentId',
+  'stemId',
+  'audio_url',
+  'audioUrl',
+  'audio_file',
+  'audioFilename',
+  'local_filename',
+  'driveFileId',
+  'createdAt',
+  'updatedAt',
+  'ts',
+  'url',
+  'mimeType',
+  'date',
+  'time',
+  'month',
+  'source',
+  'sourceType',
+  'kind',
+  'formKey',
+  'baseKey',
+  'status',
+  'accessTier',
+  'ipaOverride',
+  'photoURL',
+  'email',
+  'uid',
+  'provider',
+  'model',
+]);
+
+/**
+ * Recursively normalize diacritics & Unicode NFC across all linguistic text fields
+ * of any saved record (words, roots, transcripts, segments, stamps, cuts, IGT, staging)
+ * while leaving IDs, filenames, URLs, and timestamps untouched.
+ */
+export function normalizeDeepText<T>(value: T, keyName?: string): T {
+  if (typeof value === 'string') {
+    if (keyName && SKIP_ORTHO_KEYS.has(keyName)) return value;
+    // Skip URLs and local_audio pointers
+    if (/^(?:https?:\/\/|local_audio:|blob:|data:)/i.test(value)) return value;
+    return normalizeOrthography(value) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeDeepText(item, keyName)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = v === undefined ? undefined : normalizeDeepText(v, k);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 export function foldForSearch(input: string): string {
@@ -170,7 +236,7 @@ const TRANSIENT_KEYS = new Set(['domains']);
 
 export function normalizeOrderedData(item: unknown, keyOrder: string[], stripTransient = false): unknown {
   if (typeof item === 'string') {
-    return item.normalize('NFC');
+    return normalizeOrthography(item);
   }
   if (Array.isArray(item)) {
     return item.map((x) => normalizeOrderedData(x, keyOrder, stripTransient));
@@ -181,13 +247,13 @@ export function normalizeOrderedData(item: unknown, keyOrder: string[], stripTra
     for (const k of keyOrder) {
       if (stripTransient && TRANSIENT_KEYS.has(k)) continue;
       if (k in rec && rec[k] !== undefined) {
-        ordered[k] = normalizeOrderedData(rec[k], keyOrder, stripTransient);
+        ordered[k] = SKIP_ORTHO_KEYS.has(k) ? rec[k] : normalizeOrderedData(rec[k], keyOrder, stripTransient);
       }
     }
     for (const k of Object.keys(rec)) {
       if (stripTransient && TRANSIENT_KEYS.has(k)) continue;
       if (!(k in ordered) && rec[k] !== undefined) {
-        ordered[k] = normalizeOrderedData(rec[k], keyOrder, stripTransient);
+        ordered[k] = SKIP_ORTHO_KEYS.has(k) ? rec[k] : normalizeOrderedData(rec[k], keyOrder, stripTransient);
       }
     }
     return ordered;
