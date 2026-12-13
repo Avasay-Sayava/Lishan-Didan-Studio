@@ -89,39 +89,61 @@ function transliterateWordToken(raw: string): string {
 
   // Detect Naghada suprasegmental emphasis marker '+'
   const isEmphaticWord = token.includes('+') || /[ṣṭḍẓ]/.test(token);
-  const clean = token.replace(/[+∅]/g, '');
-  if (!clean) return '';
+  const cleanRaw = token.replace(/[+∅ˈˌ]/g, '');
+  if (!cleanRaw) return '';
+
+  // Split into base+combining clusters so accented vowels (e.g. e + grave, a + macron + grave, ə + grave)
+  // map cleanly to their vowel IPA while recording explicit stress position (acute U+0301 or nuclear grave U+0300).
+  const clusters: Array<{ base: string; stressed: boolean }> = [];
+  const nfd = cleanRaw.normalize('NFD');
+  let i = 0;
+  while (i < nfd.length) {
+    const ch = nfd[i];
+    let comb = '';
+    i++;
+    while (i < nfd.length && /[\u0300-\u036f]/.test(nfd[i])) {
+      comb += nfd[i];
+      i++;
+    }
+    const stressed = /[\u0300\u0301\u030F]/.test(comb);
+    const nonStressComb = comb.replace(/[\u0300\u0301\u030F]/g, '');
+    const normalizedChar = (ch + nonStressComb).normalize('NFC');
+    clusters.push({ base: normalizedChar, stressed });
+  }
 
   const out: string[] = [];
   const vowelPositions: number[] = [];
+  let explicitStressedVowelPos: number | null = null;
 
-  for (let i = 0; i < clean.length; i++) {
-    const ch = clean[i];
-    // Handle digraphs if ever written in ASCII notes (sh/ch/zh/kh/gh)
-    const two = clean.slice(i, i + 2);
+  for (let idx = 0; idx < clusters.length; idx++) {
+    const { base: ch, stressed } = clusters[idx];
+    const nextCh = clusters[idx + 1]?.base || '';
+    const two = ch + nextCh;
     if (two === 'sh') {
       out.push(isEmphaticWord ? 'ʃˤ' : 'ʃ');
-      i++;
+      idx++;
       continue;
     }
     if (two === 'ch') {
       out.push(isEmphaticWord ? 'tʃˤ' : 'tʃ');
-      i++;
+      idx++;
       continue;
     }
     if (two === 'kh') {
       out.push('x');
-      i++;
+      idx++;
       continue;
     }
     if (two === 'gh') {
       out.push('ɣ');
-      i++;
+      idx++;
       continue;
     }
 
     if (isVowelChar(ch)) {
-      vowelPositions.push(out.length);
+      const pos = out.length;
+      vowelPositions.push(pos);
+      if (stressed) explicitStressedVowelPos = pos;
       out.push((isEmphaticWord ? VOWEL_EMPHATIC : VOWEL_PLAIN)[ch] || ch);
     } else if (ch in CONS_MAP) {
       const mapped = CONS_MAP[ch];
@@ -135,17 +157,22 @@ function transliterateWordToken(raw: string): string {
     }
   }
 
-  // Insert primary stress mark (Naghada nouns/verbs typically carry penultimate stress, or ultimate if monosyllabic/final long)
-  if (vowelPositions.length >= 2) {
-    const targetVowelIdx = vowelPositions[vowelPositions.length - 2];
-    const stressPos = Math.max(0, targetVowelIdx - 1);
-    if (out[stressPos] && out[stressPos] !== '.') {
-      out.splice(stressPos, 0, 'ˈ');
+  // Naghada default word stress is word-final (ultimate), unless an explicit stress/nuclear stress mark is present.
+  if (vowelPositions.length >= 1) {
+    const targetVowelIdx =
+      explicitStressedVowelPos !== null
+        ? explicitStressedVowelPos
+        : vowelPositions[vowelPositions.length - 1];
+    if (vowelPositions.length === 1) {
+      out.unshift('ˈ');
     } else {
-      out.splice(targetVowelIdx, 0, 'ˈ');
+      const stressPos = Math.max(0, targetVowelIdx - 1);
+      if (out[stressPos] && out[stressPos] !== '.') {
+        out.splice(stressPos, 0, 'ˈ');
+      } else {
+        out.splice(targetVowelIdx, 0, 'ˈ');
+      }
     }
-  } else if (vowelPositions.length === 1) {
-    out.unshift('ˈ');
   }
 
   const joined = out.join('');

@@ -80,7 +80,9 @@ import { emitTerminalLog, getClientTerminalLogs, subscribeTerminalLogs } from '.
 import {
   DEFAULT_CUT_PAD_AFTER_SEC,
   DEFAULT_CUT_PAD_BEFORE_SEC,
+  getExactCutPlaybackPref,
   playPrecomputedCut,
+  setExactCutPlaybackPref,
   type ActiveCutPlaybackHandle,
 } from './lib/audioSlice';
 import { AudioCutProvider, type PlaySliceRequest } from './lib/audioCutContext';
@@ -91,6 +93,8 @@ import {
   type FontPreferences,
 } from './lib/fontPrefs';
 import { FontSettingsModal } from './components/FontSettingsModal';
+import { ActiveOperationsBar } from './components/ActiveOperationsBar';
+import { isAbortError, startTrackedOperation } from './lib/requestTracker';
 
 type TabId = 'glossary' | 'transcripts' | 'chat' | 'staging' | 'grandma' | 'sync';
 
@@ -147,6 +151,11 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'error' } | null>(null);
   const [activePlayback, setActivePlayback] = useState<ActiveAttestationPlayback | null>(null);
   const [alignerInitial, setAlignerInitial] = useState<WordClipAlignerInitial | null>(null);
+  const [exactCutPlayback, setExactCutPlaybackState] = useState<boolean>(() => getExactCutPlaybackPref());
+  const setExactCutPlayback = useCallback((exact: boolean) => {
+    setExactCutPlaybackState(exact);
+    setExactCutPlaybackPref(exact);
+  }, []);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const sliceAudioRef = useRef<HTMLAudioElement>(null);
@@ -154,6 +163,8 @@ export default function App() {
   const cutHandleRef = useRef<ActiveCutPlaybackHandle | null>(null);
   const playSeqRef = useRef<number>(0);
   const playbackHideTimer = useRef<number | null>(null);
+  const driveSyncCancelRef = useRef<(() => void) | null>(null);
+  const drivePullCancelRef = useRef<(() => void) | null>(null);
 
   const resolver = useMemo(() => buildEntityIndex(words, roots), [words, roots]);
   const entryMetaMap = useMemo(() => new Map(entryMeta.map((m) => [m.entryId, m])), [entryMeta]);
@@ -261,13 +272,16 @@ export default function App() {
   };
 
   const handlePullFromDrive = async (includeWorkbench = true) => {
+    if (drivePullBusy) return;
     if (!getDriveAccessToken()) {
       const ok = await handleConnectDrive();
       if (!ok) return;
     }
+    const op = startTrackedOperation('Pull from Google Drive', 'sync');
+    drivePullCancelRef.current = () => op.cancel();
     setDrivePullBusy(true);
     try {
-      const res = await pullFromDriveVault(includeWorkbench);
+      const res = await pullFromDriveVault(includeWorkbench, op.signal);
       await localStore.applyDrivePull(res);
       await loadBootstrap(true);
       notify(
@@ -276,8 +290,14 @@ export default function App() {
         }`,
       );
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Drive pull failed', 'error');
+      if (isAbortError(err)) {
+        notify('Drive pull cancelled');
+      } else {
+        notify(err instanceof Error ? err.message : 'Drive pull failed', 'error');
+      }
     } finally {
+      op.finish();
+      drivePullCancelRef.current = null;
       setDrivePullBusy(false);
     }
   };
@@ -326,6 +346,10 @@ export default function App() {
     setSyncProgress('Connecting to Drive…');
     notify('Syncing to Google Drive in background…');
 
+    const op = startTrackedOperation('Sync to Google Drive', 'sync');
+    op.update('Connecting to Drive…');
+    driveSyncCancelRef.current = () => op.cancel();
+
     void (async () => {
       try {
         const result = await executeDriveSync(
@@ -333,6 +357,7 @@ export default function App() {
           includeWb,
           (step: string) => {
             setSyncProgress(step);
+            op.update(step);
             emitTerminalLog(step, { category: 'sync', level: 'info', source: 'drive-sync' });
           },
           (key, status, error) => {
@@ -348,6 +373,7 @@ export default function App() {
               });
             }
           },
+          op.signal,
         );
         await localStore.markDriveSynced(result);
         await loadBootstrap(true);
@@ -359,8 +385,14 @@ export default function App() {
             : `Drive already up to date (${skippedCount} unchanged files verified)`,
         );
       } catch (err) {
-        notify(err instanceof Error ? err.message : 'Google Drive sync failed', 'error');
+        if (isAbortError(err)) {
+          notify('Google Drive sync cancelled');
+        } else {
+          notify(err instanceof Error ? err.message : 'Google Drive sync failed', 'error');
+        }
       } finally {
+        op.finish();
+        driveSyncCancelRef.current = null;
         setSyncBusy(false);
         setSyncProgress('');
       }
@@ -481,6 +513,7 @@ export default function App() {
           filename: stored.filename || audioRefObj.filename || att.recordingId,
           startSec,
           endSec,
+          exact: exactCutPlayback,
           onStart: ({ startSec: s }) => {
             if (seq !== playSeqRef.current) return;
             setActivePlayback({ attestation: att, progress: 0, currentSec: s, playing: true });
@@ -520,8 +553,8 @@ export default function App() {
     try {
       const el = sliceAudioRef.current;
       if (!el) return;
-      const bufStart = Math.max(0, startSec - DEFAULT_CUT_PAD_BEFORE_SEC);
-      const bufEnd = endSec + DEFAULT_CUT_PAD_AFTER_SEC;
+      const bufStart = Math.max(0, startSec - (exactCutPlayback ? 0 : DEFAULT_CUT_PAD_BEFORE_SEC));
+      const bufEnd = endSec + (exactCutPlayback ? 0 : DEFAULT_CUT_PAD_AFTER_SEC);
       const span = Math.max(0.1, bufEnd - bufStart);
 
       if (el.src !== playableSrc) {
@@ -554,7 +587,7 @@ export default function App() {
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to play audio clip', 'error');
     }
-  }, [transcripts, notify]);
+  }, [transcripts, notify, exactCutPlayback]);
 
   const handlePlaySlice = useCallback(
     (req: PlaySliceRequest) => {
@@ -632,6 +665,8 @@ export default function App() {
       words={words}
       roots={roots}
       activePlayback={activePlayback}
+      exactCutPlayback={exactCutPlayback}
+      setExactCutPlayback={setExactCutPlayback}
       playAttestation={(att) => void handlePlayAttestation(att)}
       playSlice={handlePlaySlice}
       stopPlayback={handleStopAttestation}
@@ -775,6 +810,24 @@ export default function App() {
             <Redo2 className="w-3.5 h-3.5" />
           </button>
 
+          <button
+            type="button"
+            onClick={() => setExactCutPlayback(!exactCutPlayback)}
+            title={
+              exactCutPlayback
+                ? 'Cut playback mode: Exact 0ms (no widening) — click for Padded (+45/+65ms)'
+                : 'Cut playback mode: Padded (+45/+65ms cushion) — click for Exact 0ms'
+            }
+            className={`hidden sm:inline-flex h-7 px-2 rounded border font-mono text-[10.5px] items-center gap-1 cursor-pointer whitespace-nowrap ${
+              exactCutPlayback
+                ? 'border-amber-500/80 bg-amber-500/15 text-amber-800 dark:text-amber-300 font-semibold'
+                : 'border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[#57544C] dark:text-[#9CA3AF]'
+            }`}
+          >
+            <Scissors className="w-3 h-3" />
+            <span>{exactCutPlayback ? 'Exact 0ms' : 'Padded'}</span>
+          </button>
+
           {aiEnabled && (
             <button
               type="button"
@@ -872,6 +925,7 @@ export default function App() {
       </header>
 
       <DiacriticBar visible={showDiacritics} />
+      <ActiveOperationsBar jobs={jobs} onNotify={notify} />
 
       {/* Minimal 1-Line Empty Workspace Strip */}
       {isEmptyWorkspace && tab !== 'sync' && (
@@ -1080,6 +1134,8 @@ export default function App() {
             onDisconnectDrive={() => void handleDisconnectDrive()}
             onPullFromDrive={(incWb) => void handlePullFromDrive(incWb)}
             onRequestDriveSync={() => void handleRequestDriveSync()}
+            onCancelDriveSync={() => driveSyncCancelRef.current?.()}
+            onCancelDrivePull={() => drivePullCancelRef.current?.()}
             onRefreshBootstrap={() => void loadBootstrap(true)}
             onNotify={notify}
           />
@@ -1120,12 +1176,14 @@ export default function App() {
         open={syncModalOpen}
         user={driveUser}
         plan={syncPlan}
+        snapshot={syncSnapshot}
         includeWorkbench={includeWorkbenchSync}
         onToggleWorkbench={setIncludeWorkbenchSync}
         busy={syncBusy}
         progressText={syncProgress}
         onConfirm={handleConfirmDriveSync}
         onCancel={() => setSyncModalOpen(false)}
+        onNotify={notify}
       />
 
       {/* Local-Only AI Providers & Logs Slide-Over Drawer */}
@@ -1239,6 +1297,22 @@ export default function App() {
             </div>
 
             <div className="relative flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setExactCutPlayback(!exactCutPlayback)}
+                title={
+                  exactCutPlayback
+                    ? 'Exact 0ms cut (no widening) — click for Padded'
+                    : 'Padded cut (+45/+65ms) — click for Exact 0ms'
+                }
+                className={`h-7 px-1.5 rounded border font-mono text-[10px] cursor-pointer whitespace-nowrap ${
+                  exactCutPlayback
+                    ? 'border-amber-500/80 bg-amber-500/15 text-amber-800 dark:text-amber-300 font-semibold'
+                    : 'border-[#D8D4C8] dark:border-[#2C323B] text-[#6C6960] dark:text-[#8E959E] hover:border-[#0F5C6E]'
+                }`}
+              >
+                {exactCutPlayback ? 'Exact' : 'Pad'}
+              </button>
               {activePlayback.playing ? (
                 <button
                   type="button"

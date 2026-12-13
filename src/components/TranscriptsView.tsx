@@ -8,6 +8,7 @@ import {
   Eraser,
   FolderOpen,
   Languages,
+  Lock,
   Pause,
   Pencil,
   Play,
@@ -16,7 +17,6 @@ import {
   RotateCcw,
   Scissors,
   Sparkles,
-  Timer,
   Trash2,
   Upload,
   Wand2,
@@ -40,18 +40,33 @@ import {
   refineWordCutToAudioBuffer,
 } from '../lib/audioSlice';
 import { useAudioCuts } from '../lib/audioCutContext';
-import { foldClientSearch } from '../lib/conjugator';
-import { getSegmentAudioRef, isMultiClipRecording, localStore } from '../lib/localStore';
+import { foldClientSearch, stripNuclearStress } from '../lib/conjugator';
+import {
+  getSegmentAudioRef,
+  isMultiClipRecording,
+  localStore,
+  sanitizeSegmentContextNotes,
+} from '../lib/localStore';
 import {
   buildBidiDisplayRuns,
   computeWordKaraokeState,
+  getLangSpanTheme,
+  getTranscriptLanguageMeta,
   isHebrewDominant,
   splitSentenceForTimingOrIgt,
+  TRANSCRIPT_LANGUAGES,
   type DisplayTokenGroup,
 } from '../lib/transcriptTokens';
+import { isAbortError } from '../lib/requestTracker';
+import {
+  reconcileWordStampsWithText,
+  resolveSegmentWordStamps,
+  type ResolvedWordStamp,
+} from '../lib/wordStampSync';
 import type { EntityIndex } from '../lib/entityResolver';
 import { AutoResizeTextarea } from './AutoResizeTextarea';
 import { EntityRefLink } from './EntityRefLink';
+import { InteractiveWaveformTimeline } from './InteractiveWaveformTimeline';
 import type { WordClipAlignerInitial } from './WordClipAlignerModal';
 
 interface TranscriptsViewProps {
@@ -144,6 +159,7 @@ export function TranscriptsView({
 
   // Audio deck state
   const audioRef = useRef<HTMLAudioElement>(null);
+  const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingSeekRef = useRef<{ sec: number; autoplay: boolean } | null>(null);
   const [playing, setPlaying] = useState(false);
   const [curTime, setCurTime] = useState(0);
@@ -151,11 +167,10 @@ export function TranscriptsView({
   const [speed, setSpeed] = useState(1);
   const [loopSeg, setLoopSeg] = useState<TranscriptSegment | null>(null);
 
-  // M-key manual word timing tapper
-  const [timingSegId, setTimingSegId] = useState<string | null>(null);
-  const [timingTokens, setTimingTokens] = useState<string[]>([]);
-  const [timingIdx, setTimingIdx] = useState(0);
-  const [timingCaptured, setTimingCaptured] = useState<WordTiming[]>([]);
+  // Expandable waveform views (inline per-segment + full-width recording timeline)
+  const [expandedWaveSegId, setExpandedWaveSegId] = useState<string | null>(null);
+  const [fullWidthWaveOpen, setFullWidthWaveOpen] = useState(false);
+
   const {
     activePlayback,
     playAttestation,
@@ -168,7 +183,7 @@ export function TranscriptsView({
 
   // Inline Word-Timestamp ("Stamps") Editor & AI Timestamping state
   const [stampsSegId, setStampsSegId] = useState<string | null>(null);
-  const [stampsDraft, setStampsDraft] = useState<WordTiming[]>([]);
+  const [stampsDraft, setStampsDraft] = useState<ResolvedWordStamp[]>([]);
   const [aiStampBusySegId, setAiStampBusySegId] = useState<string | null>(null);
   const [aiStampAllBusy, setAiStampAllBusy] = useState(false);
   const [aligningStampsSegId, setAligningStampsSegId] = useState<string | null>(null);
@@ -347,7 +362,7 @@ export function TranscriptsView({
         (focusTarget?.recordingId === selectedRec.id && focusTarget.segmentId
           ? selectedRec.segments.find((s) => s.id === focusTarget.segmentId)
           : undefined) ||
-        selectedRec.segments.find((s) => localStore.hasSegmentAudioInSet(s, audioKeys)) ||
+        selectedRec.segments.find((s) => localStore.hasSegmentAudioInSet(s, audioKeys, selectedRec)) ||
         selectedRec.segments[0];
 
       if (!targetSeg) {
@@ -471,25 +486,7 @@ export function TranscriptsView({
     };
   }, [playing, loopSeg]);
 
-  const captureNextWordStamp = () => {
-    if (!timingSegId || !audioRef.current) return;
-    const now = Number(audioRef.current.currentTime.toFixed(2));
-    if (timingIdx < timingTokens.length) {
-      setTimingCaptured((prev) => {
-        const copy = [...prev];
-        if (copy.length > 0 && copy[copy.length - 1].end <= copy[copy.length - 1].start) {
-          copy[copy.length - 1] = { ...copy[copy.length - 1], end: Math.max(now, copy[copy.length - 1].start + 0.08) };
-        } else if (copy.length > 0 && now > copy[copy.length - 1].start + 0.06) {
-          copy[copy.length - 1] = { ...copy[copy.length - 1], end: now };
-        }
-        copy.push({ word: timingTokens[timingIdx], start: now, end: Number((now + 0.35).toFixed(2)) });
-        return copy;
-      });
-      setTimingIdx((i) => i + 1);
-    }
-  };
-
-  // Space to play/pause & M-key manual word timing tapper!
+  // Space to play/pause audio deck
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -499,14 +496,11 @@ export function TranscriptsView({
         e.preventDefault();
         const a = audioRef.current;
         if (a) a.paused ? void a.play() : a.pause();
-      } else if (e.key.toLowerCase() === 'm' && timingSegId && audioRef.current) {
-        e.preventDefault();
-        captureNextWordStamp();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [resolvedAudioSrc, timingSegId, timingIdx, timingTokens]);
+  }, [resolvedAudioSrc]);
 
   const seekAndPlay = (sec: number, stopAtSec?: number) => {
     const a = audioRef.current;
@@ -562,6 +556,52 @@ export function TranscriptsView({
     }
   };
 
+  // Context-aware word playback:
+  // - If the recording/clip is ALREADY playing -> jump to the word and KEEP playing.
+  // - If paused/stopped -> play ONLY that word (respecting global Exact vs Padded) and STOP at word end.
+  const handlePlayWordSmart = async (
+    seg: TranscriptSegment,
+    startSec: number,
+    endSec: number,
+    wordLabel: string,
+  ) => {
+    if (!selectedRec) return;
+    const safeStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+    const safeEnd = Number.isFinite(endSec) ? endSec : safeStart;
+    const a = audioRef.current;
+    const ref = getSegmentAudioRef(seg, selectedRec);
+    const sameClipPlaying = Boolean(a && !a.paused && !a.ended) && (!ref.isSegmentOwn || activeSegId === seg.id);
+
+    if (sameClipPlaying && a) {
+      previewStopAtRef.current = null;
+      a.currentTime = safeStart;
+      setCurTime(safeStart);
+      void a.play().catch(() => {});
+      return;
+    }
+
+    if (safeEnd > safeStart + 0.02) {
+      void jumpToWordTime(seg, safeStart);
+      playSlice({
+        label: wordLabel || seg.id,
+        recordingId: selectedRec.id,
+        segmentId: seg.id,
+        audioFilename: ref.filename,
+        audioUrl: ref.audioUrl,
+        driveFileId: ref.driveFileId,
+        speaker: seg.sender || selectedRec.speaker || 'Naghada speaker',
+        startSec: safeStart,
+        endSec: safeEnd,
+        contextLd: seg.ld,
+        contextHe: seg.he,
+        contextEn: seg.en,
+      });
+      return;
+    }
+
+    await jumpToWordTime(seg, safeStart);
+  };
+
   const playSegment = async (seg: TranscriptSegment, startOverride?: number) => {
     if (!selectedRec) return;
     const targetSec = startOverride ?? seg.start ?? 0;
@@ -602,8 +642,10 @@ export function TranscriptsView({
     const startSec = typeof rawStart === 'number' && Number.isFinite(rawStart) ? rawStart : 0;
     const endSec = typeof rawEnd === 'number' && Number.isFinite(rawEnd) ? rawEnd : 0;
 
-    // Jump audio to clicked word: continues playing ONLY if already playing, otherwise jumps silently!
-    if (timed || (typeof seg.start === 'number' && Number.isFinite(seg.start))) {
+    // Context-aware playback: play ONLY word and stop if paused; jump and continue if already playing!
+    if (timed && endSec > startSec + 0.02) {
+      void handlePlayWordSmart(seg, startSec, endSec, clean);
+    } else if (typeof seg.start === 'number' && Number.isFinite(seg.start)) {
       void jumpToWordTime(seg, startSec);
     }
 
@@ -689,8 +731,9 @@ export function TranscriptsView({
     if (!inspected || !selectedRec) return;
     try {
       const g = inspected.aiGloss;
+      const stagedWord = stripNuclearStress(g?.lemma || inspected.token);
       await api.saveStaging({
-        word: g?.lemma || inspected.token,
+        word: stagedWord,
         entryType: 'word',
         pos: g?.pos,
         gender: g?.gender,
@@ -703,7 +746,7 @@ export function TranscriptsView({
         status: 'pending',
       });
       onRefreshBootstrap();
-      onNotify(`Added "${g?.lemma || inspected.token}" to Staging`);
+      onNotify(`Added "${stagedWord}" to Staging`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to add to Staging', 'error');
     }
@@ -712,9 +755,37 @@ export function TranscriptsView({
   const saveSegmentEdit = async () => {
     if (!selectedRec || !editDraft) return;
     setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const prevSeg = selectedRec.segments.find((s) => s.id === editDraft.id);
+    const segAudioRef = getSegmentAudioRef(editDraft, selectedRec);
+    const segCuts = getCutsForSegment(selectedRec.id, editDraft.id, segAudioRef.filename);
+    const hadStampsOrCuts = Boolean((prevSeg?.words && prevSeg.words.length > 0) || segCuts.length > 0);
+    let reconciledWords: WordTiming[] | undefined = editDraft.words;
+    if (!editDraft.ld?.trim()) {
+      reconciledWords = undefined;
+    } else if (hadStampsOrCuts) {
+      const reconciled = reconcileWordStampsWithText(editDraft.ld, prevSeg?.words || editDraft.words, {
+        segStart: editDraft.start,
+        segEnd: editDraft.end,
+        savedCuts: segCuts,
+      });
+      reconciledWords = reconciled.length ? reconciled : undefined;
+      if (stampsSegId === editDraft.id) {
+        setStampsDraft(
+          resolveSegmentWordStamps(
+            { ...editDraft, words: reconciledWords },
+            segCuts,
+            !segAudioRef.isSegmentOwn && duration > 0 ? duration : undefined,
+          ),
+        );
+      }
+    }
+    const updatedSeg: TranscriptSegment = {
+      ...editDraft,
+      words: reconciledWords,
+    };
     const nextRec: TranscriptRecording = {
       ...selectedRec,
-      segments: selectedRec.segments.map((s) => (s.id === editDraft.id ? editDraft : s)),
+      segments: selectedRec.segments.map((s) => (s.id === editDraft.id ? updatedSeg : s)),
     };
     try {
       const { transcript } = await api.saveTranscript(nextRec);
@@ -844,7 +915,40 @@ export function TranscriptsView({
     }
   };
 
-  const handleAddSegment = async () => {
+  const insertOrWrapEditMarkup = (prefix: string, suffix = '', placeholder = '') => {
+    if (!editDraft) return;
+    const el = editTextareaRef.current;
+    const cur = editDraft.ld || '';
+    if (!el) {
+      const added = `${prefix}${placeholder}${suffix}`;
+      const sep = cur.length > 0 && !/\s$/.test(cur) ? ' ' : '';
+      setEditDraft({ ...editDraft, ld: `${cur}${sep}${added}` });
+      return;
+    }
+    const selStart = el.selectionStart ?? cur.length;
+    const selEnd = el.selectionEnd ?? cur.length;
+    const selected = cur.slice(selStart, selEnd);
+    const body = selected || placeholder;
+    const before = cur.slice(0, selStart);
+    const after = cur.slice(selEnd);
+    const needLeadSpace = before.length > 0 && !/[\s(\[{]$/.test(before);
+    const needTrailSpace = after.length > 0 && !/^[\s,.;:!?)\]}]/.test(after);
+    const inserted = `${needLeadSpace ? ' ' : ''}${prefix}${body}${suffix}${needTrailSpace ? ' ' : ''}`;
+    const nextText = `${before}${inserted}${after}`;
+    setEditDraft({ ...editDraft, ld: nextText });
+    requestAnimationFrame(() => {
+      el.focus();
+      const leadOffset = (needLeadSpace ? 1 : 0) + prefix.length;
+      if (selected) {
+        const pos = selStart + inserted.length;
+        el.setSelectionRange(pos, pos);
+      } else {
+        el.setSelectionRange(selStart + leadOffset, selStart + leadOffset + body.length);
+      }
+    });
+  };
+
+  const handleAddSegment = async (kind: 'speech' | 'chatter' | 'aside' = 'speech') => {
     if (!selectedRec) return;
     setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
     const lastSeg = selectedRec.segments[selectedRec.segments.length - 1];
@@ -854,7 +958,8 @@ export function TranscriptsView({
       start: startSec,
       end: Number((startSec + 5).toFixed(1)),
       sender: selectedRec.speaker || undefined,
-      ld: '',
+      kind: kind === 'speech' ? undefined : kind,
+      ld: kind === 'chatter' ? '[chatter] ' : '',
       en: '',
       he: '',
     };
@@ -868,7 +973,7 @@ export function TranscriptsView({
       setVisibleSegs((n) => Math.max(n, transcript.segments.length));
       setEditingSegId(newSeg.id);
       setEditDraft(structuredClone(newSeg));
-      onNotify('Added new segment');
+      onNotify(kind === 'chatter' ? 'Added chatter segment' : 'Added new segment');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not add segment', 'error');
     }
@@ -895,20 +1000,56 @@ export function TranscriptsView({
     }
   };
 
-  const saveManualWordTimings = async () => {
-    if (!selectedRec || !timingSegId) return;
+  const handleSaveWaveformWords = async (seg: TranscriptSegment, nextWords: WordTiming[]) => {
+    if (!selectedRec) return;
+    const ref = getSegmentAudioRef(seg, selectedRec);
+    const segCuts = getCutsForSegment(selectedRec.id, seg.id, ref.filename);
+    const resolved = resolveSegmentWordStamps(
+      { ...seg, words: nextWords },
+      segCuts,
+      !ref.isSegmentOwn && duration > 0 ? duration : undefined,
+    );
+    const cleanWords: WordTiming[] = resolved.map((w) => ({
+      word: w.word,
+      start: w.start,
+      end: w.end,
+    }));
     setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
     const nextRec: TranscriptRecording = {
       ...selectedRec,
-      segments: selectedRec.segments.map((s) => (s.id === timingSegId ? { ...s, words: timingCaptured } : s)),
+      segments: selectedRec.segments.map((s) =>
+        s.id === seg.id ? { ...s, words: cleanWords.length ? cleanWords : undefined } : s,
+      ),
     };
     try {
       const { transcript } = await api.saveTranscript(nextRec);
       onTranscriptSaved(transcript);
-      setTimingSegId(null);
-      onNotify(`Saved ${timingCaptured.length} word timestamps`);
+      if (stampsSegId === seg.id) setStampsDraft(resolved);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to save timings', 'error');
+      onNotify(err instanceof Error ? err.message : 'Failed to save waveform timestamps', 'error');
+    }
+  };
+
+  const handleWaveformSegmentRangeChange = async (segId: string, startSec: number, endSec: number) => {
+    if (!selectedRec) return;
+    const safeStart = Number(Math.max(0, startSec).toFixed(2));
+    const safeEnd = Number(Math.max(safeStart + 0.1, endSec).toFixed(2));
+    setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
+    const nextRec: TranscriptRecording = {
+      ...selectedRec,
+      segments: selectedRec.segments.map((s) =>
+        s.id === segId ? { ...s, start: safeStart, end: safeEnd } : s,
+      ),
+    };
+    try {
+      const { transcript } = await api.saveTranscript(nextRec);
+      onTranscriptSaved(transcript);
+      if (loopSeg?.id === segId) {
+        const u = transcript.segments.find((s) => s.id === segId);
+        if (u) setLoopSeg(u);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to update chunk range', 'error');
     }
   };
 
@@ -918,31 +1059,22 @@ export function TranscriptsView({
       setStampsDraft([]);
       return;
     }
-    if (seg.words?.length) {
-      setStampsDraft(structuredClone(seg.words));
-    } else {
-      const toks = splitSentenceForTimingOrIgt(seg.ld || '');
-      const start = Number.isFinite(seg.start) ? seg.start : 0;
-      const end = Number.isFinite(seg.end) && seg.end > start ? seg.end : start + Math.max(1, toks.length * 0.45);
-      const span = Math.max(0.2, end - start);
-      const totalChars = Math.max(1, toks.reduce((acc, t) => acc + t.length, 0));
-      let cur = start;
-      setStampsDraft(
-        toks.map((tok, i) => {
-          const share = span * (tok.length / totalChars);
-          const s = Number(cur.toFixed(2));
-          const e = i === toks.length - 1 ? Number(Math.max(s + 0.05, end).toFixed(2)) : Number(Math.max(s + 0.05, cur + share).toFixed(2));
-          cur += share;
-          return { word: tok, start: s, end: e };
-        }),
-      );
-    }
+    if (!selectedRec) return;
+    const ref = getSegmentAudioRef(seg, selectedRec);
+    const segCuts = getCutsForSegment(selectedRec.id, seg.id, ref.filename);
+    const resolved = resolveSegmentWordStamps(
+      seg,
+      segCuts,
+      !ref.isSegmentOwn && duration > 0 ? duration : undefined,
+    );
+    setStampsDraft(resolved);
     setStampsSegId(seg.id);
   };
 
   const handleShiftStampsDraft = (deltaSec: number) => {
     setStampsDraft((prev) =>
       prev.map((w) => {
+        if (w.lockedByCut) return w;
         const s = Number(Math.max(0, w.start + deltaSec).toFixed(2));
         const e = Number(Math.max(s + 0.05, w.end + deltaSec).toFixed(2));
         return { ...w, start: s, end: e };
@@ -959,7 +1091,13 @@ export function TranscriptsView({
       if (!stored) throw new Error('Audio clip not available locally for waveform alignment.');
       const buf = await decodeAudioBlobCached(stored.blob, stored.filename);
       const { words: aligned, shiftSec } = alignWordTimingsToAudioBuffer(buf, stampsDraft);
-      setStampsDraft(aligned);
+      const segCuts = getCutsForSegment(selectedRec.id, seg.id, ref.filename || stored.filename);
+      const resolved = resolveSegmentWordStamps(
+        { ...seg, words: aligned },
+        segCuts,
+        !ref.isSegmentOwn && duration > 0 ? duration : undefined,
+      );
+      setStampsDraft(resolved);
       const sign = shiftSec >= 0 ? '+' : '';
       onNotify(
         Math.abs(shiftSec) >= 0.02
@@ -1076,15 +1214,26 @@ export function TranscriptsView({
 
   const handleSaveStampsEditor = async (segId: string) => {
     if (!selectedRec) return;
+    const targetSeg = selectedRec.segments.find((s) => s.id === segId);
+    if (!targetSeg) return;
     setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
-    const cleaned = stampsDraft
-      .map((w) => ({
-        ...w,
-        word: w.word.trim(),
-        start: Number(Math.max(0, Number(w.start) || 0).toFixed(2)),
-        end: Number(Math.max((Number(w.start) || 0) + 0.04, Number(w.end) || 0).toFixed(2)),
-      }))
-      .filter((w) => w.word.length > 0);
+    const ref = getSegmentAudioRef(targetSeg, selectedRec);
+    const segCuts = getCutsForSegment(selectedRec.id, segId, ref.filename);
+    const draftWords: WordTiming[] = stampsDraft.map((w) => ({
+      word: w.word.trim(),
+      start: Number(Math.max(0, Number(w.start) || 0).toFixed(2)),
+      end: Number(Math.max((Number(w.start) || 0) + 0.04, Number(w.end) || 0).toFixed(2)),
+    }));
+    const resolved = resolveSegmentWordStamps(
+      { ...targetSeg, words: draftWords },
+      segCuts,
+      !ref.isSegmentOwn && duration > 0 ? duration : undefined,
+    );
+    const cleaned: WordTiming[] = resolved.map((w) => ({
+      word: w.word,
+      start: w.start,
+      end: w.end,
+    }));
     const nextRec: TranscriptRecording = {
       ...selectedRec,
       segments: selectedRec.segments.map((s) =>
@@ -1208,6 +1357,17 @@ export function TranscriptsView({
       });
       const aligned = res.segments[0];
       if (!aligned) throw new Error('AI returned no timestamps');
+      const segCuts = getCutsForSegment(selectedRec.id, seg.id, ref.filename || stored.filename);
+      const resolvedAligned = resolveSegmentWordStamps(
+        { ...seg, start: aligned.start, end: aligned.end, words: aligned.words },
+        segCuts,
+        !ref.isSegmentOwn && duration > 0 ? duration : undefined,
+      );
+      const finalWords: WordTiming[] = resolvedAligned.map((w) => ({
+        word: w.word,
+        start: w.start,
+        end: w.end,
+      }));
       setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
       const nextRec: TranscriptRecording = {
         ...selectedRec,
@@ -1217,21 +1377,25 @@ export function TranscriptsView({
                 ...s,
                 start: aligned.start,
                 end: aligned.end,
-                words: aligned.words,
+                words: finalWords,
               }
             : s,
         ),
       };
       const { transcript } = await api.saveTranscript(nextRec);
       onTranscriptSaved(transcript);
-      if (stampsSegId === seg.id) setStampsDraft(aligned.words);
+      if (stampsSegId === seg.id) setStampsDraft(resolvedAligned);
       onNotify(
-        `Stamped ${aligned.words.length} word(s) on ${seg.id} (${aligned.start.toFixed(2)}s–${aligned.end.toFixed(2)}s)${
+        `Stamped ${finalWords.length} word(s) on ${seg.id} (${aligned.start.toFixed(2)}s–${aligned.end.toFixed(2)}s)${
           anchors.length > 0 ? ` using ${anchors.length} cut anchor${anchors.length === 1 ? '' : 's'}` : ''
         } via ${res.provider}/${res.model}`,
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'AI timestamping failed', 'error');
+      if (isAbortError(err)) {
+        onNotify('AI timestamping cancelled');
+      } else {
+        onNotify(err instanceof Error ? err.message : 'AI timestamping failed', 'error');
+      }
     } finally {
       setAiStampBusySegId(null);
     }
@@ -1248,7 +1412,7 @@ export function TranscriptsView({
     try {
       if (isMultiClip) {
         // Multi-clip monthly recording: timestamp each transcribed segment that has local/Drive audio
-        const targets = withText.filter((s) => localStore.hasSegmentAudioInSet(s, audioKeys));
+        const targets = withText.filter((s) => localStore.hasSegmentAudioInSet(s, audioKeys, selectedRec));
         if (targets.length === 0) {
           throw new Error('No audio attached for transcribed voice notes in this month.');
         }
@@ -1267,7 +1431,16 @@ export function TranscriptsView({
             provider: aiAudioProvider,
           });
           if (res.segments[0]) {
-            updatedMap.set(seg.id, res.segments[0]);
+            const segCuts = getCutsForSegment(selectedRec.id, seg.id, ref.filename || stored.filename);
+            const resolved = resolveSegmentWordStamps(
+              { ...seg, start: res.segments[0].start, end: res.segments[0].end, words: res.segments[0].words },
+              segCuts,
+            );
+            updatedMap.set(seg.id, {
+              start: res.segments[0].start,
+              end: res.segments[0].end,
+              words: resolved.map((w) => ({ word: w.word, start: w.start, end: w.end })),
+            });
             okCount++;
           }
         }
@@ -1312,7 +1485,19 @@ export function TranscriptsView({
         ...selectedRec,
         segments: selectedRec.segments.map((s) => {
           const hit = byId.get(s.id);
-          return hit ? { ...s, start: hit.start, end: hit.end, words: hit.words } : s;
+          if (!hit) return s;
+          const segCuts = getCutsForSegment(selectedRec.id, s.id, stored.filename);
+          const resolved = resolveSegmentWordStamps(
+            { ...s, start: hit.start, end: hit.end, words: hit.words },
+            segCuts,
+            duration > 0 ? duration : undefined,
+          );
+          return {
+            ...s,
+            start: hit.start,
+            end: hit.end,
+            words: resolved.map((w) => ({ word: w.word, start: w.start, end: w.end })),
+          };
         }),
       };
       const totalWords = res.segments.reduce((acc, s) => acc + s.words.length, 0);
@@ -1322,7 +1507,11 @@ export function TranscriptsView({
         `AI timestamped ${res.segments.length} segment(s) (${totalWords} words) via ${res.provider}/${res.model}`,
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'AI timestamping failed', 'error');
+      if (isAbortError(err)) {
+        onNotify('AI timestamping cancelled');
+      } else {
+        onNotify(err instanceof Error ? err.message : 'AI timestamping failed', 'error');
+      }
     } finally {
       setAiStampAllBusy(false);
     }
@@ -1390,7 +1579,6 @@ export function TranscriptsView({
             start: 0,
             end: res.words.length ? res.words[res.words.length - 1].end : 30,
             sender: nextRec.speaker || 'Speaker',
-            language: 'Naghada LD',
             ld: res.ld,
             en: '',
             he: '',
@@ -1405,7 +1593,11 @@ export function TranscriptsView({
       onTranscriptSaved(transcript);
       onNotify(`Transcribed via ${res.provider}/${res.model} (${res.words.length} timed words)`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'AI transcription failed', 'error');
+      if (isAbortError(err)) {
+        onNotify('AI transcription cancelled');
+      } else {
+        onNotify(err instanceof Error ? err.message : 'AI transcription failed', 'error');
+      }
     } finally {
       setAiAudioBusy(false);
     }
@@ -1442,7 +1634,11 @@ export function TranscriptsView({
       onTranscriptSaved(transcript);
       onNotify(`Transcribed ${stored.filename} via ${res.provider}/${res.model}`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Segment transcription failed', 'error');
+      if (isAbortError(err)) {
+        onNotify('Segment transcription cancelled');
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Segment transcription failed', 'error');
+      }
     } finally {
       setTranscribingSegId(null);
     }
@@ -1530,7 +1726,11 @@ export function TranscriptsView({
       });
       onNotify(`Drafted Leipzig IGT via ${res.provider}`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'AI IGT glossing failed', 'error');
+      if (isAbortError(err)) {
+        onNotify('AI IGT glossing cancelled');
+      } else {
+        onNotify(err instanceof Error ? err.message : 'AI IGT glossing failed', 'error');
+      }
     } finally {
       setIgtBusy(false);
     }
@@ -1713,7 +1913,7 @@ export function TranscriptsView({
                   setActiveSegId(null);
                   setMobileListOpen(false);
                   setLoopSeg(null);
-                  setTimingSegId(null);
+                  setExpandedWaveSegId(null);
                   setTimeEdit(null);
                   setRenamingRec(false);
                   setConfirmDeleteRecId(null);
@@ -1814,10 +2014,18 @@ export function TranscriptsView({
 
                 <button
                   type="button"
-                  onClick={() => void handleAddSegment()}
+                  onClick={() => void handleAddSegment('speech')}
                   className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-[#0F5C6E] text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" /> Segment
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleAddSegment('chatter')}
+                  title="Add a chatter / side-talk / non-speech segment"
+                  className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] hover:border-amber-500 text-xs text-[#6C6960] dark:text-[#9CA3AF] hover:text-[#171614] dark:hover:text-white inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" /> Chatter
                 </button>
 
                 {confirmDeleteRecId === selectedRec.id ? (
@@ -2163,6 +2371,18 @@ export function TranscriptsView({
                 <option value={1}>1.0×</option>
                 <option value={1.25}>1.25×</option>
               </select>
+              <button
+                type="button"
+                onClick={() => setFullWidthWaveOpen((v) => !v)}
+                title="Toggle full-width recording waveform & word locations"
+                className={`h-7 px-2 rounded border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0 ${
+                  fullWidthWaveOpen
+                    ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                    : 'border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-[#3F3D38] dark:text-[#C5C9D0] hover:border-[#0F5C6E]'
+                }`}
+              >
+                <AudioLines className="w-3.5 h-3.5" /> Waveform
+              </button>
               {loopSeg && (
                 <button
                   type="button"
@@ -2184,58 +2404,114 @@ export function TranscriptsView({
               )}
             </div>
 
-            {/* M-Key Word Timing Banner */}
-            {timingSegId && (
-              <div className="px-2.5 py-1.5 rounded border border-[#0F5C6E] bg-[#0F5C6E]/10 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <Timer className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8]" />
-                  <span>
-                    Press <kbd className="px-1.5 py-0.5 rounded bg-white dark:bg-[#1E2228] border font-mono font-semibold">M</kbd> as each word begins:{' '}
-                    <strong className="text-[#0F5C6E] dark:text-[#38BDF8]">
-                      {timingTokens[timingIdx] || 'All words stamped!'}
-                    </strong>{' '}
-                    <span className="font-mono text-[11px]">
-                      ({timingIdx}/{timingTokens.length})
-                    </span>
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={timingIdx >= timingTokens.length}
-                    onClick={captureNextWordStamp}
-                    className="h-6 px-2.5 rounded border border-[#0F5C6E] bg-white dark:bg-[#1E2228] text-[#0F5C6E] dark:text-[#38BDF8] text-xs font-semibold cursor-pointer disabled:opacity-40"
-                  >
-                    Tap Word (M)
-                  </button>
-                  <button
-                    type="button"
-                    disabled={timingIdx === 0}
-                    onClick={() => {
-                      setTimingCaptured((prev) => prev.slice(0, -1));
-                      setTimingIdx((i) => Math.max(0, i - 1));
-                    }}
-                    className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer disabled:opacity-40"
-                  >
-                    Back 1
-                  </button>
-                  <button
-                    type="button"
-                    onClick={saveManualWordTimings}
-                    className="h-6 px-2.5 rounded bg-[#0F5C6E] text-white text-xs font-medium cursor-pointer"
-                  >
-                    Save Timings
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTimingSegId(null)}
-                    className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-xs cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            )}
+            {/* Full-Width Recording Waveform Timeline */}
+            {fullWidthWaveOpen && (() => {
+              const activeFullSeg = isMultiClip
+                ? selectedRec.segments.find((s) => s.id === activeSegId) || selectedRec.segments[0]
+                : selectedRec.segments.find((s) => curTime >= s.start && curTime <= s.end) ||
+                  (expandedWaveSegId ? selectedRec.segments.find((s) => s.id === expandedWaveSegId) : undefined) ||
+                  selectedRec.segments[0];
+              const fullAudioRef = activeFullSeg && isMultiClip
+                ? getSegmentAudioRef(activeFullSeg, selectedRec)
+                : {
+                    audioUrl: selectedRec.audio_url,
+                    filename: selectedRec.local_filename,
+                    driveFileId: selectedRec.driveFileId,
+                  };
+              const fullSegCuts = activeFullSeg
+                ? getCutsForSegment(selectedRec.id, activeFullSeg.id, fullAudioRef.filename)
+                : [];
+              const fullWords: ResolvedWordStamp[] = activeFullSeg
+                ? resolveSegmentWordStamps(
+                    activeFullSeg,
+                    fullSegCuts,
+                    !isMultiClip && duration > 0 ? duration : undefined,
+                  )
+                : [];
+
+              return (
+                <InteractiveWaveformTimeline
+                  mode={isMultiClip ? 'segment' : 'recording'}
+                  audioRef={fullAudioRef}
+                  words={fullWords}
+                  segments={isMultiClip ? undefined : selectedRec.segments}
+                  activeSegmentId={activeFullSeg?.id}
+                  onSelectSegment={(seg) => {
+                    setExpandedWaveSegId(seg.id);
+                    void jumpToWordTime(seg, seg.start);
+                  }}
+                  onSegmentRangeChange={
+                    isMultiClip
+                      ? undefined
+                      : (segId, s, e) => void handleWaveformSegmentRangeChange(segId, s, e)
+                  }
+                  currentSec={curTime}
+                  isPlaying={playing}
+                  playbackRate={speed}
+                  onTogglePlaybackRate={() => setSpeed((s) => (s === 1 ? 0.75 : 1))}
+                  onTogglePlay={() => {
+                    const a = audioRef.current;
+                    if (a) a.paused ? void a.play() : a.pause();
+                  }}
+                  onSeek={(sec) => {
+                    const a = audioRef.current;
+                    if (a) {
+                      a.currentTime = Math.max(0, sec);
+                      setCurTime(Math.max(0, sec));
+                    }
+                  }}
+                  onPlayWord={(w) => {
+                    if (activeFullSeg) {
+                      void handlePlayWordSmart(activeFullSeg, w.start, w.end, w.word);
+                    }
+                  }}
+                  onWordsChange={(nextWords) => {
+                    if (activeFullSeg) {
+                      void handleSaveWaveformWords(activeFullSeg, nextWords);
+                    }
+                  }}
+                  onOpenCutAligner={
+                    onOpenWordClipAligner && activeFullSeg
+                      ? (w) =>
+                          onOpenWordClipAligner({
+                            targetWord: w.word,
+                            recordingId: selectedRec.id,
+                            segmentId: activeFullSeg.id,
+                            audioFilename: fullAudioRef.filename,
+                            audioUrl: fullAudioRef.audioUrl,
+                            driveFileId: fullAudioRef.driveFileId,
+                            speaker: activeFullSeg.sender || selectedRec.speaker || 'Grandma',
+                            startSec: w.start,
+                            endSec: w.end,
+                            contextLd: activeFullSeg.ld,
+                            contextHe: activeFullSeg.he,
+                            contextEn: activeFullSeg.en,
+                            attestation: w.lockedByCut,
+                          })
+                      : undefined
+                  }
+                  onAiStamp={
+                    aiEnabled && activeFullSeg?.ld?.trim()
+                      ? () => void handleAiTimestampSegment(activeFullSeg)
+                      : undefined
+                  }
+                  aiBusy={Boolean(activeFullSeg && aiStampBusySegId === activeFullSeg.id)}
+                  onAttachAudio={(file) => {
+                    if (isMultiClip && activeFullSeg) {
+                      void handleLinkSegmentAudio(selectedRec.id, activeFullSeg.id, file);
+                    } else {
+                      void handleLinkSingleAudio(selectedRec.id, file);
+                    }
+                  }}
+                  title={
+                    isMultiClip && activeFullSeg
+                      ? `Full Waveform · ${activeFullSeg.audio_file || activeFullSeg.id}`
+                      : `Full Recording Waveform · ${selectedRec.title}`
+                  }
+                  height={160}
+                />
+              );
+            })()}
           </div>
         )}
 
@@ -2276,7 +2552,7 @@ export function TranscriptsView({
               const isEditing = editingSegId === seg.id && editDraft;
               const segAudioRef = getSegmentAudioRef(seg, selectedRec);
               const segHasAudio = segAudioRef.isSegmentOwn
-                ? localStore.hasSegmentAudioInSet(seg, audioKeys)
+                ? localStore.hasSegmentAudioInSet(seg, audioKeys, selectedRec)
                 : Boolean(resolvedAudioSrc);
               const segCuts = getCutsForSegment(selectedRec.id, seg.id, segAudioRef.filename);
               const segCutByFold = new Map<string, Attestation>();
@@ -2287,14 +2563,34 @@ export function TranscriptsView({
               const isActive = segAudioRef.isSegmentOwn
                 ? activeSegId === seg.id && Boolean(resolvedAudioSrc)
                 : Boolean(resolvedAudioSrc) && curTime >= seg.start && curTime <= seg.end;
-              const { baseDir: segBaseDir, runs: bidiRuns } = buildBidiDisplayRuns(seg.id, seg.ld, seg.words);
+              const resolvedSegWords = resolveSegmentWordStamps(
+                seg,
+                segCuts,
+                !segAudioRef.isSegmentOwn && duration > 0 ? duration : undefined,
+              );
+              const wordsForDisplay =
+                (seg.words && seg.words.length > 0) || segCuts.length > 0 ? resolvedSegWords : undefined;
+              const { baseDir: segBaseDir, runs: bidiRuns } = buildBidiDisplayRuns(
+                seg.id,
+                seg.ld,
+                wordsForDisplay,
+              );
               const isHebSeg = segBaseDir === 'rtl';
+              const cleanSegNotes = sanitizeSegmentContextNotes(seg.notes);
+
+              const segLangMeta = seg.language ? getTranscriptLanguageMeta(seg.language) : undefined;
+              const showSegLang = Boolean(segLangMeta && segLangMeta.code !== 'ld' && segLangMeta.code !== 'mixed');
+              const isChatterSeg = seg.kind === 'chatter' || seg.kind === 'aside' || seg.kind === 'note';
 
               return (
                 <div
                   key={seg.id}
                   className={`px-4 py-2.5 space-y-1.5 transition-colors ${
-                    isActive ? 'bg-[#0F5C6E]/6 dark:bg-[#38BDF8]/8' : ''
+                    isActive
+                      ? 'bg-[#0F5C6E]/6 dark:bg-[#38BDF8]/8'
+                      : isChatterSeg
+                        ? 'bg-[#FAF9F5]/80 dark:bg-[#15181D]/60'
+                        : ''
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6C6960] dark:text-[#8E959E]">
@@ -2341,6 +2637,19 @@ export function TranscriptsView({
                       )}
                       {seg.date && <span>{seg.date}</span>}
                       <span dir="auto" className="font-sans">{seg.sender || selectedRec.speaker}</span>
+                      {seg.kind && seg.kind !== 'speech' && (
+                        <span className="font-sans italic text-[#6C6960] dark:text-[#9CA3AF]">
+                          · {seg.kind}
+                        </span>
+                      )}
+                      {showSegLang && segLangMeta && (
+                        <span
+                          title={`Segment language: ${segLangMeta.label}`}
+                          className="font-sans text-[#57544C] dark:text-[#9CA3AF]"
+                        >
+                          · {segLangMeta.label}
+                        </span>
+                      )}
                       {!segAudioRef.isSegmentOwn && <span>· {seg.id}</span>}
                       {seg.words?.length ? (
                         <span className="text-emerald-700 dark:text-emerald-400">· {seg.words.length} stamped</span>
@@ -2407,17 +2716,17 @@ export function TranscriptsView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          setTimingSegId(seg.id);
-                          setTimingTokens(splitSentenceForTimingOrIgt(seg.ld || ''));
-                          setTimingIdx(0);
-                          setTimingCaptured([]);
-                          void playSegment(seg);
-                        }}
-                        title="Tap M-key to stamp exact word timings live"
-                        className="h-5 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer"
+                        onClick={() =>
+                          setExpandedWaveSegId((cur) => (cur === seg.id ? null : seg.id))
+                        }
+                        title="Expand interactive audio waveform & drag-to-stamp words"
+                        className={`h-5 px-1.5 rounded border text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer ${
+                          expandedWaveSegId === seg.id
+                            ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                            : 'border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E]'
+                        }`}
                       >
-                        <Timer className="w-2.5 h-2.5" /> Tap M
+                        <AudioLines className="w-2.5 h-2.5" /> Wave
                       </button>
                       <button
                         type="button"
@@ -2675,9 +2984,9 @@ export function TranscriptsView({
                     );
                   })()}
 
-                  {seg.notes && !(isEditing && showEditDetails) && (
+                  {cleanSegNotes && !(isEditing && showEditDetails) && (
                     <div className="text-[11px] text-[#6C6960] dark:text-[#8E959E] bg-[#FAF9F5] dark:bg-[#16191D] px-2 py-1 rounded border border-[#ECEAE2] dark:border-[#232830]">
-                      {seg.notes}
+                      {cleanSegNotes}
                     </div>
                   )}
 
@@ -2690,6 +2999,7 @@ export function TranscriptsView({
                   {isEditing ? (
                     <div className="space-y-1.5 pt-0.5">
                       <AutoResizeTextarea
+                        textareaRef={editTextareaRef}
                         dir={isHebrewDominant(editDraft.ld) ? 'rtl' : 'ltr'}
                         value={editDraft.ld}
                         onChange={(e) => setEditDraft({ ...editDraft, ld: e.target.value })}
@@ -2705,11 +3015,69 @@ export function TranscriptsView({
                           }
                         }}
                         autoFocus
-                        placeholder="Naghada Lishan Didan transcript…"
+                        placeholder="Transcript… use [chatter], [laughter], or {he: עברית} / {fa: فارسی} for language switches"
                         className={`w-full px-2.5 py-2 text-[13.5px] leading-relaxed rounded border border-[#0F5C6E] bg-white dark:bg-[#171A1E] text-[#171614] dark:text-[#ECEEEB] focus:outline-none ${
                           isHebrewDominant(editDraft.ld) ? 'font-hebrew text-right' : ''
                         }`}
                       />
+                      {/* Fieldwork Quick-Insert Bar: Chatter / Non-Speech Annotations & Inline Language Switches */}
+                      <div className="flex flex-wrap items-center gap-1 text-[10.5px]">
+                        <select
+                          value={editDraft.kind || 'speech'}
+                          onChange={(e) => {
+                            const k = e.target.value as 'speech' | 'chatter' | 'aside' | 'note';
+                            setEditDraft({ ...editDraft, kind: k === 'speech' ? undefined : k });
+                          }}
+                          title="Segment type"
+                          className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#14171A] text-[#171614] dark:text-[#E5E7EB]"
+                        >
+                          <option value="speech">Speech</option>
+                          <option value="chatter">Chatter</option>
+                          <option value="aside">Aside</option>
+                          <option value="note">Note</option>
+                        </select>
+                        <select
+                          value={getTranscriptLanguageMeta(editDraft.language)?.code || 'ld'}
+                          onChange={(e) => {
+                            const lang = e.target.value;
+                            setEditDraft({ ...editDraft, language: lang === 'ld' ? undefined : lang });
+                          }}
+                          title="Primary language of this segment"
+                          className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#14171A] text-[#171614] dark:text-[#E5E7EB]"
+                        >
+                          {TRANSCRIPT_LANGUAGES.map((l) => (
+                            <option key={l.code} value={l.code}>
+                              {l.label}
+                            </option>
+                          ))}
+                        </select>
+                        <span className="text-[#C9C4B6] dark:text-[#2C323B] select-none">|</span>
+                        {(['[chatter]', '[laughter]', '[pause]', '[crosstalk]', '[?]'] as const).map((tag) => (
+                          <button
+                            key={tag}
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => insertOrWrapEditMarkup(tag)}
+                            title={`Insert ${tag} at cursor`}
+                            className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#14171A] hover:border-[#0F5C6E] text-[#57544C] dark:text-[#9CA3AF] font-mono text-[10px] cursor-pointer"
+                          >
+                            {tag}
+                          </button>
+                        ))}
+                        <span className="text-[#C9C4B6] dark:text-[#2C323B] select-none">|</span>
+                        {(['he', 'fa', 'ar', 'ku', 'en', 'ld'] as const).map((code) => (
+                          <button
+                            key={code}
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => insertOrWrapEditMarkup(`{${code}: `, '}', '…')}
+                            title={`Wrap selected text or insert inline ${code.toUpperCase()} language switch`}
+                            className="h-6 px-1.5 rounded border border-indigo-400/50 dark:border-indigo-500/40 bg-indigo-500/8 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/15 font-mono text-[10px] cursor-pointer"
+                          >
+                            {`{${code}: }`}
+                          </button>
+                        ))}
+                      </div>
                       {showEditDetails && (
                         <div className="p-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A] space-y-2 text-xs">
                           <div className="flex flex-wrap items-center gap-2">
@@ -2803,23 +3171,41 @@ export function TranscriptsView({
                     (() => {
                       const segIsLoadedAudio = segAudioRef.isSegmentOwn ? activeSegId === seg.id : true;
                       const activeChains = new Map<string, { maxActiveIdx: number; intensity: number }>();
+                      const chainPlayRanges = new Map<string, WordTiming>();
                       for (const run of bidiRuns) {
                         for (const grp of run.groups) {
                           for (const sub of grp.subs) {
                             if (!sub.chainId || typeof sub.chainIndex !== 'number') continue;
                             const tokenCut = sub.clean ? segCutByFold.get(foldClientSearch(sub.clean)) : undefined;
+                            const chainCut = sub.chainRaw ? segCutByFold.get(foldClientSearch(sub.chainRaw)) : undefined;
                             const effectiveTimed: WordTiming | undefined =
                               sub.timed ||
                               (tokenCut
                                 ? { word: sub.display, start: tokenCut.startSec, end: tokenCut.endSec }
                                 : undefined);
+                            // Track the full unsplit audio span of this hyphenated chain
+                            const candidateSpan: WordTiming | undefined = chainCut
+                              ? { word: sub.chainRaw || sub.display, start: chainCut.startSec, end: chainCut.endSec }
+                              : sub.chainTimed || effectiveTimed;
+                            if (candidateSpan) {
+                              const prevSpan = chainPlayRanges.get(sub.chainId);
+                              if (!prevSpan) {
+                                chainPlayRanges.set(sub.chainId, { ...candidateSpan });
+                              } else {
+                                prevSpan.start = Math.min(prevSpan.start, candidateSpan.start);
+                                prevSpan.end = Math.max(prevSpan.end, candidateSpan.end);
+                              }
+                            }
                             const karaoke = computeWordKaraokeState(
                               curTime,
                               effectiveTimed?.start,
                               effectiveTimed?.end,
                               Boolean(effectiveTimed) && Boolean(resolvedAudioSrc) && segIsLoadedAudio,
                             );
-                            const isCutPlaying = Boolean(tokenCut && activePlayback?.attestation.id === tokenCut.id);
+                            const isCutPlaying = Boolean(
+                              (tokenCut && activePlayback?.attestation.id === tokenCut.id) ||
+                                (chainCut && activePlayback?.attestation.id === chainCut.id),
+                            );
                             const inst = isCutPlaying ? 1 : karaoke.active ? karaoke.intensity : 0;
                             if (inst > 0) {
                               const prev = activeChains.get(sub.chainId);
@@ -2837,6 +3223,20 @@ export function TranscriptsView({
                       }
 
                       const renderTokenGroup = (group: DisplayTokenGroup) => {
+                        if (group.isAnnotation) {
+                          const isQ = group.rawText === '[?]';
+                          return (
+                            <span
+                              className={`inline-block align-baseline px-1.5 py-0 rounded font-sans italic text-[12px] select-none ${
+                                isQ
+                                  ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
+                                  : 'bg-[#EFECE3]/85 dark:bg-[#232830] text-[#6C6960] dark:text-[#9CA3AF]'
+                              }`}
+                            >
+                              {group.rawText}
+                            </span>
+                          );
+                        }
                         if (group.isStandalonePunct) {
                           return (
                             <span className="text-[#8A867C] select-none px-0.5">
@@ -2844,6 +3244,8 @@ export function TranscriptsView({
                             </span>
                           );
                         }
+                        const langMeta = group.langCode ? getTranscriptLanguageMeta(group.langCode) : undefined;
+                        const langFontCls = langMeta?.fontClass || '';
                         const subTokens = group.subs;
                         if (
                           subTokens.length === 1 &&
@@ -2853,18 +3255,26 @@ export function TranscriptsView({
                           const sub = subTokens[0];
                           const isUncertain = group.rawText.includes('[?]');
                           const tokenCut = sub.clean ? segCutByFold.get(foldClientSearch(sub.clean)) : undefined;
+                          const chainCut = sub.chainRaw ? segCutByFold.get(foldClientSearch(sub.chainRaw)) : undefined;
                           const effectiveTimed: WordTiming | undefined =
                             sub.timed ||
                             (tokenCut
                               ? { word: sub.display, start: tokenCut.startSec, end: tokenCut.endSec }
                               : undefined);
+                          const playTimed: WordTiming | undefined =
+                            (sub.chainId ? chainPlayRanges.get(sub.chainId) : undefined) ||
+                            sub.chainTimed ||
+                            effectiveTimed;
                           const karaoke = computeWordKaraokeState(
                             curTime,
                             effectiveTimed?.start,
                             effectiveTimed?.end,
                             Boolean(effectiveTimed) && Boolean(resolvedAudioSrc) && segIsLoadedAudio,
                           );
-                          const isCutPlaying = Boolean(tokenCut && activePlayback?.attestation.id === tokenCut.id);
+                          const isCutPlaying = Boolean(
+                            (tokenCut && activePlayback?.attestation.id === tokenCut.id) ||
+                              (chainCut && activePlayback?.attestation.id === chainCut.id),
+                          );
                           const chainInfo = sub.chainId ? activeChains.get(sub.chainId) : undefined;
                           const isPriorInChain = Boolean(
                             chainInfo && typeof sub.chainIndex === 'number' && chainInfo.maxActiveIdx > sub.chainIndex,
@@ -2880,71 +3290,86 @@ export function TranscriptsView({
                             : isCutPlaying
                               ? Math.max(0, Math.min(1, activePlayback?.progress ?? 1))
                               : karaoke.progress;
+                          const hasCut = Boolean(tokenCut || chainCut);
                           return (
-                            <button
-                              type="button"
-                              dir={sub.dir}
-                              onClick={() => void handleTokenClick(sub.display, seg, effectiveTimed)}
-                              title={
-                                tokenCut
-                                  ? `Saved cut (${tokenCut.startSec.toFixed(2)}s–${tokenCut.endSec.toFixed(2)}s) · Click to view cuts & inspect`
-                                  : effectiveTimed
-                                    ? `${effectiveTimed.start.toFixed(2)}s–${effectiveTimed.end.toFixed(2)}s · Click to jump & inspect`
-                                    : 'Click to inspect & jump to segment'
-                              }
-                              className={`inline-block relative align-baseline px-1 rounded transition-colors duration-150 cursor-pointer ${
-                                showGlow
-                                  ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
-                                  : isUncertain
-                                    ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
+                            <span className={langFontCls}>
+                              <button
+                                type="button"
+                                dir={sub.dir}
+                                onClick={() => void handleTokenClick(sub.display, seg, playTimed)}
+                                title={
+                                  sub.chainRaw && playTimed
+                                    ? `Play chain "${sub.chainRaw}" (${playTimed.start.toFixed(2)}s–${playTimed.end.toFixed(2)}s) · Inspect "${sub.clean || sub.display}"`
                                     : tokenCut
-                                      ? 'underline decoration-dotted decoration-[#0F5C6E]/80 dark:decoration-[#38BDF8]/80 underline-offset-4 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
-                                      : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
-                              }`}
-                            >
-                              {showGlow && (
-                                <span
-                                  className="pointer-events-none absolute inset-0"
-                                  style={{ opacity: glowIntensity }}
-                                >
+                                      ? `Saved cut (${tokenCut.startSec.toFixed(2)}s–${tokenCut.endSec.toFixed(2)}s) · Click to view cuts & inspect`
+                                      : effectiveTimed
+                                        ? `${effectiveTimed.start.toFixed(2)}s–${effectiveTimed.end.toFixed(2)}s · Click to jump & inspect`
+                                        : 'Click to inspect & jump to segment'
+                                }
+                                className={`inline-block relative align-baseline px-1 rounded transition-colors duration-150 cursor-pointer ${
+                                  showGlow
+                                    ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
+                                    : isUncertain
+                                      ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
+                                      : hasCut
+                                        ? 'underline decoration-dotted decoration-[#0F5C6E]/80 dark:decoration-[#38BDF8]/80 underline-offset-4 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
+                                        : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15 text-[#171614] dark:text-[#ECEEEB]'
+                                }`}
+                              >
+                                {showGlow && (
                                   <span
-                                    className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8] rounded-full"
-                                    style={{
-                                      transform: `scaleX(${sweepProgress})`,
-                                      transformOrigin: sub.dir === 'rtl' ? 'right center' : 'left center',
-                                      willChange: 'transform',
-                                    }}
-                                  />
-                                </span>
-                              )}
-                              <span className="relative">{sub.display}</span>
-                            </button>
+                                    className="pointer-events-none absolute inset-0"
+                                    style={{ opacity: glowIntensity }}
+                                  >
+                                    <span
+                                      className="absolute bottom-0 inset-x-0 h-[2px] bg-[#0F5C6E] dark:bg-[#38BDF8] rounded-full"
+                                      style={{
+                                        transform: `scaleX(${sweepProgress})`,
+                                        transformOrigin: sub.dir === 'rtl' ? 'right center' : 'left center',
+                                        willChange: 'transform',
+                                      }}
+                                    />
+                                  </span>
+                                )}
+                                <span className="relative">{sub.display}</span>
+                              </button>
+                            </span>
                           );
                         }
 
                         // Multi-part or hyphen-attached complex (e.g. g-bet-mədraš or ה-əlha):
-                        // whenever part N is active, all preceding parts (0..N-1) and their connecting '-' stay lit together.
+                        // Each part stays a separate clickable button for lookup/inspection,
+                        // clicking any part plays the FULL hyphenated chain, and whenever part N is active,
+                        // all preceding parts (0..N-1) and their connecting '-' stay lit together.
                         const subStates = subTokens.map((sub) => {
                           const tokenCut = sub.clean ? segCutByFold.get(foldClientSearch(sub.clean)) : undefined;
+                          const chainCut = sub.chainRaw ? segCutByFold.get(foldClientSearch(sub.chainRaw)) : undefined;
                           const effectiveTimed: WordTiming | undefined =
                             sub.timed ||
                             (tokenCut
                               ? { word: sub.display, start: tokenCut.startSec, end: tokenCut.endSec }
                               : undefined);
+                          const playTimed: WordTiming | undefined =
+                            (sub.chainId ? chainPlayRanges.get(sub.chainId) : undefined) ||
+                            sub.chainTimed ||
+                            effectiveTimed;
                           const karaoke = computeWordKaraokeState(
                             curTime,
                             effectiveTimed?.start,
                             effectiveTimed?.end,
                             Boolean(effectiveTimed) && Boolean(resolvedAudioSrc) && segIsLoadedAudio,
                           );
-                          const isCutPlaying = Boolean(tokenCut && activePlayback?.attestation.id === tokenCut.id);
-                          return { sub, tokenCut, effectiveTimed, karaoke, isCutPlaying };
+                          const isCutPlaying = Boolean(
+                            (tokenCut && activePlayback?.attestation.id === tokenCut.id) ||
+                              (chainCut && activePlayback?.attestation.id === chainCut.id),
+                          );
+                          return { sub, tokenCut, chainCut, effectiveTimed, playTimed, karaoke, isCutPlaying };
                         });
 
                         const groupDir = group.dir === 'neutral' ? segBaseDir : group.dir;
                         return (
-                          <span dir={groupDir} className="inline-flex items-baseline whitespace-nowrap">
-                            {subStates.map(({ sub, tokenCut, effectiveTimed, karaoke, isCutPlaying }, sIdx) => {
+                          <span dir={groupDir} className={`inline-flex items-baseline whitespace-nowrap ${langFontCls}`}>
+                            {subStates.map(({ sub, tokenCut, chainCut, effectiveTimed, playTimed, karaoke, isCutPlaying }, sIdx) => {
                               const isUncertain = sub.display.includes('[?]');
                               const chainInfo = sub.chainId ? activeChains.get(sub.chainId) : undefined;
                               const cIdx = typeof sub.chainIndex === 'number' ? sub.chainIndex : sIdx;
@@ -2966,6 +3391,7 @@ export function TranscriptsView({
                               const hyphenAfterLit = Boolean(
                                 sub.separatorAfter && chainInfo && chainInfo.maxActiveIdx > cIdx,
                               );
+                              const hasCut = Boolean(tokenCut || chainCut);
                               return (
                                 <span key={`${group.key}-h-${sIdx}`} className="inline-flex items-baseline">
                                   {sub.separatorBefore && (
@@ -2990,20 +3416,22 @@ export function TranscriptsView({
                                   <button
                                     type="button"
                                     dir={sub.dir}
-                                    onClick={() => void handleTokenClick(sub.display, seg, effectiveTimed)}
+                                    onClick={() => void handleTokenClick(sub.display, seg, playTimed)}
                                     title={
-                                      tokenCut
-                                        ? `Saved cut "${sub.clean || sub.display}" (${tokenCut.startSec.toFixed(2)}s–${tokenCut.endSec.toFixed(2)}s) · Click to view cuts & inspect`
-                                        : effectiveTimed
-                                          ? `${sub.clean || sub.display} (${effectiveTimed.start.toFixed(2)}s–${effectiveTimed.end.toFixed(2)}s) · Click to jump & inspect`
-                                          : `Inspect "${sub.clean || sub.display}" (part of ${group.rawText})`
+                                      playTimed
+                                        ? `Play chain "${sub.chainRaw || group.rawText}" (${playTimed.start.toFixed(2)}s–${playTimed.end.toFixed(2)}s) · Inspect "${sub.clean || sub.display}"`
+                                        : tokenCut
+                                          ? `Saved cut "${sub.clean || sub.display}" (${tokenCut.startSec.toFixed(2)}s–${tokenCut.endSec.toFixed(2)}s) · Click to view cuts & inspect`
+                                          : effectiveTimed
+                                            ? `${sub.clean || sub.display} (${effectiveTimed.start.toFixed(2)}s–${effectiveTimed.end.toFixed(2)}s) · Click to jump & inspect`
+                                            : `Inspect "${sub.clean || sub.display}" (part of ${group.rawText})`
                                     }
                                     className={`inline-block relative align-baseline px-0.5 rounded transition-colors duration-150 cursor-pointer ${
                                       showGlow
                                         ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
                                         : isUncertain
                                           ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
-                                          : tokenCut
+                                          : hasCut
                                             ? 'underline decoration-dotted decoration-[#0F5C6E]/80 dark:decoration-[#38BDF8]/80 underline-offset-4 hover:bg-[#0F5C6E]/15 dark:hover:bg-[#38BDF8]/20 text-[#171614] dark:text-[#ECEEEB]'
                                             : 'hover:bg-[#0F5C6E]/15 dark:hover:bg-[#38BDF8]/20 text-[#171614] dark:text-[#ECEEEB]'
                                     }`}
@@ -3069,6 +3497,39 @@ export function TranscriptsView({
                                   {renderTokenGroup(group)}
                                 </Fragment>
                               ));
+                              if (run.langCode) {
+                                const runLangMeta = getTranscriptLanguageMeta(run.langCode);
+                                const shortLabel = runLangMeta?.shortLabel || run.langCode.toUpperCase();
+                                const theme = getLangSpanTheme(run.langCode);
+                                return (
+                                  <Fragment key={run.key}>
+                                    {run.spaceBefore ? ' ' : null}
+                                    <bdi
+                                      dir={run.dir}
+                                      title={
+                                        runLangMeta
+                                          ? `Code-switch: ${runLangMeta.label}`
+                                          : `Language span: ${run.langCode}`
+                                      }
+                                      className={`inline border rounded-[4px] py-[1px] px-0.5 [box-decoration-break:clone] ${theme.frameClass} ${runLangMeta?.fontClass || ''}`}
+                                    >
+                                      <span
+                                        aria-hidden="true"
+                                        className={`inline-block align-baseline px-1 py-0 me-1 border-e font-mono text-[9px] font-bold uppercase tracking-wider leading-[1.45] rounded-s-[3px] select-none ${theme.startTagClass}`}
+                                      >
+                                        {shortLabel}
+                                      </span>
+                                      {runContent}
+                                      <span
+                                        aria-hidden="true"
+                                        className={`inline-block align-baseline px-1 ms-1 border-s font-mono text-[8.5px] font-semibold uppercase tracking-wider leading-[1.45] select-none ${theme.endCapClass}`}
+                                      >
+                                        /{shortLabel}
+                                      </span>
+                                    </bdi>
+                                  </Fragment>
+                                );
+                              }
                               if (run.dir !== segBaseDir) {
                                 return (
                                   <Fragment key={run.key}>
@@ -3239,12 +3700,84 @@ export function TranscriptsView({
 
                       {/* Cuts are shown in the Right Word Inspector when clicking a word */}
 
-                      {/* Inline Word-Timestamp ("Stamps") Editor — Edit, Shift, Waveform-Align, Add, AI-Align, or Delete */}
+                      {/* Expandable Inline Audio Waveform & Drag-to-Stamp View */}
+                      {expandedWaveSegId === seg.id && (
+                        <div className="mt-2">
+                          <InteractiveWaveformTimeline
+                            mode="segment"
+                            audioRef={segAudioRef}
+                            windowStartSec={!segAudioRef.isSegmentOwn ? seg.start : undefined}
+                            windowEndSec={
+                              !segAudioRef.isSegmentOwn && seg.end > seg.start ? seg.end : undefined
+                            }
+                            words={resolvedSegWords}
+                            currentSec={segAudioRef.isSegmentOwn ? (activeSegId === seg.id ? curTime : 0) : curTime}
+                            isPlaying={segAudioRef.isSegmentOwn ? activeSegId === seg.id && playing : playing}
+                            playbackRate={speed}
+                            onTogglePlaybackRate={() => setSpeed((s) => (s === 1 ? 0.75 : 1))}
+                            onTogglePlay={() => {
+                              const a = audioRef.current;
+                              if (
+                                a &&
+                                resolvedAudioSrc &&
+                                (!segAudioRef.isSegmentOwn || activeSegId === seg.id) &&
+                                !a.paused
+                              ) {
+                                a.pause();
+                              } else {
+                                void playSegment(seg);
+                              }
+                            }}
+                            onSeek={(sec) => void jumpToWordTime(seg, sec)}
+                            onPlayWord={(w) => void handlePlayWordSmart(seg, w.start, w.end, w.word)}
+                            onWordsChange={(nextWords) => void handleSaveWaveformWords(seg, nextWords)}
+                            onOpenCutAligner={
+                              onOpenWordClipAligner
+                                ? (w) =>
+                                    onOpenWordClipAligner({
+                                      targetWord: w.word,
+                                      recordingId: selectedRec.id,
+                                      segmentId: seg.id,
+                                      audioFilename: segAudioRef.filename,
+                                      audioUrl: segAudioRef.audioUrl,
+                                      driveFileId: segAudioRef.driveFileId,
+                                      speaker: seg.sender || selectedRec.speaker || 'Grandma',
+                                      startSec: w.start,
+                                      endSec: w.end,
+                                      contextLd: seg.ld,
+                                      contextHe: seg.he,
+                                      contextEn: seg.en,
+                                      attestation: w.lockedByCut,
+                                    })
+                                : undefined
+                            }
+                            onAiStamp={
+                              aiEnabled && segHasAudio && seg.ld?.trim()
+                                ? () => void handleAiTimestampSegment(seg)
+                                : undefined
+                            }
+                            aiBusy={aiStampBusySegId === seg.id}
+                            onAttachAudio={(file) => {
+                              if (segAudioRef.isSegmentOwn) {
+                                void handleLinkSegmentAudio(selectedRec.id, seg.id, file);
+                              } else {
+                                void handleLinkSingleAudio(selectedRec.id, file);
+                              }
+                            }}
+                            height={128}
+                          />
+                        </div>
+                      )}
+
+                      {/* Inline Word-Timestamp ("Stamps") Editor — Transcription-Synced, Edit Times Only */}
                       {stampsSegId === seg.id && (
                         <div className="mt-2 p-2.5 rounded border border-[#0F5C6E]/40 bg-[#FAF9F5] dark:bg-[#15181C] space-y-2 text-xs">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-semibold text-[11px] uppercase tracking-wider text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center gap-1">
+                            <span className="font-semibold text-[11px] uppercase tracking-wider text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center gap-1.5">
                               <Clock className="w-3.5 h-3.5" /> Word Timestamps ({stampsDraft.length})
+                              <span className="font-normal normal-case tracking-normal text-[10px] text-[#6C6960] dark:text-[#8E959E]">
+                                · Synced to transcription (edit times only)
+                              </span>
                             </span>
                             <div className="flex flex-wrap items-center gap-1">
                               {stampsDraft.length > 0 && (
@@ -3252,7 +3785,7 @@ export function TranscriptsView({
                                   <button
                                     type="button"
                                     onClick={() => handleShiftStampsDraft(-0.5)}
-                                    title="Shift all word stamps earlier by 0.5s"
+                                    title="Shift unlocked word stamps earlier by 0.5s"
                                     className="h-6 px-1.5 hover:bg-[#0F5C6E]/10 cursor-pointer"
                                   >
                                     -0.5s
@@ -3260,7 +3793,7 @@ export function TranscriptsView({
                                   <button
                                     type="button"
                                     onClick={() => handleShiftStampsDraft(-0.1)}
-                                    title="Shift all word stamps earlier by 0.1s"
+                                    title="Shift unlocked word stamps earlier by 0.1s"
                                     className="h-6 px-1.5 border-l border-[#D8D4C8] dark:border-[#2C323B] hover:bg-[#0F5C6E]/10 cursor-pointer"
                                   >
                                     -0.1s
@@ -3268,7 +3801,7 @@ export function TranscriptsView({
                                   <button
                                     type="button"
                                     onClick={() => handleShiftStampsDraft(0.1)}
-                                    title="Shift all word stamps later by 0.1s"
+                                    title="Shift unlocked word stamps later by 0.1s"
                                     className="h-6 px-1.5 border-l border-[#D8D4C8] dark:border-[#2C323B] hover:bg-[#0F5C6E]/10 cursor-pointer"
                                   >
                                     +0.1s
@@ -3276,7 +3809,7 @@ export function TranscriptsView({
                                   <button
                                     type="button"
                                     onClick={() => handleShiftStampsDraft(0.5)}
-                                    title="Shift all word stamps later by 0.5s"
+                                    title="Shift unlocked word stamps later by 0.5s"
                                     className="h-6 px-1.5 border-l border-[#D8D4C8] dark:border-[#2C323B] hover:bg-[#0F5C6E]/10 cursor-pointer"
                                   >
                                     +0.5s
@@ -3288,7 +3821,7 @@ export function TranscriptsView({
                                   type="button"
                                   disabled={aligningStampsSegId === seg.id}
                                   onClick={() => void handleAcousticAlignStamps(seg)}
-                                  title="Auto-align all word stamps to the audio waveform energy peaks (no AI call)"
+                                  title="Auto-align unlocked word stamps to the audio waveform energy peaks (no AI call)"
                                   className="h-6 px-2 rounded border border-[#0F5C6E]/50 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                                 >
                                   <AudioLines className="w-3 h-3" />
@@ -3306,20 +3839,6 @@ export function TranscriptsView({
                                   {aiStampBusySegId === seg.id ? 'Stamping…' : 'AI Re-Stamp'}
                                 </button>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const last = stampsDraft[stampsDraft.length - 1];
-                                  const s = last ? Number(last.end.toFixed(2)) : Number((seg.start || 0).toFixed(2));
-                                  setStampsDraft((prev) => [
-                                    ...prev,
-                                    { word: '', start: s, end: Number((s + 0.4).toFixed(2)) },
-                                  ]);
-                                }}
-                                className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <Plus className="w-3 h-3" /> Word
-                              </button>
                               <button
                                 type="button"
                                 onClick={() => void handleClearSegmentStamps(seg.id)}
@@ -3346,60 +3865,72 @@ export function TranscriptsView({
 
                           {stampsDraft.length === 0 ? (
                             <div className="py-3 text-center text-[11px] text-[#8A867C]">
-                              No word stamps. Click <strong>AI Re-Stamp</strong>, <strong>Tap M</strong>, or <strong>+ Word</strong>.
+                              No words in transcription yet. Edit the transcription text first, then use <strong>Wave</strong> or <strong>AI Re-Stamp</strong>.
                             </div>
                           ) : (
                             <div className="max-h-56 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-1">
                               {stampsDraft.map((w, idx) => (
                                 <div
                                   key={`${seg.id}-stamp-${idx}`}
-                                  className="px-2 py-1 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#111315] flex items-center gap-1"
+                                  className={`px-2 py-1 rounded border flex items-center gap-1.5 ${
+                                    w.lockedByCut
+                                      ? 'border-emerald-500/45 bg-emerald-500/5 dark:bg-emerald-950/20'
+                                      : 'border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#111315]'
+                                  }`}
                                 >
                                   <button
                                     type="button"
-                                    onClick={() => void jumpToWordTime(seg, w.start)}
-                                    title="Jump to word start (continues playing only if playing)"
+                                    onClick={() => void handlePlayWordSmart(seg, w.start, w.end, w.word)}
+                                    title="Play this word (or jump if already playing)"
                                     className="h-6 w-6 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center justify-center shrink-0 cursor-pointer"
                                   >
                                     <Play className="w-2.5 h-2.5 fill-current" />
                                   </button>
-                                  <input
-                                    dir="auto"
-                                    value={w.word}
-                                    onChange={(e) => {
-                                      const next = [...stampsDraft];
-                                      next[idx] = { ...w, word: e.target.value };
-                                      setStampsDraft(next);
-                                    }}
-                                    placeholder="word"
-                                    className="h-6 px-1.5 flex-1 min-w-[60px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent font-medium text-xs"
-                                  />
+                                  <div className="flex-1 min-w-[64px] flex items-center gap-1 truncate">
+                                    <span
+                                      dir="auto"
+                                      className="font-lang font-medium text-xs text-[#171614] dark:text-[#ECEEEB] truncate"
+                                      title="Word comes from transcription (edit the transcript text to change words)"
+                                    >
+                                      {w.word}
+                                    </span>
+                                    {w.lockedByCut && (
+                                      <span
+                                        className="shrink-0 inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[9.5px] font-mono"
+                                        title="Timing locked to saved cut — click scissors to refine cut"
+                                      >
+                                        <Lock className="w-2.5 h-2.5" /> Cut
+                                      </span>
+                                    )}
+                                  </div>
                                   <input
                                     type="number"
                                     step="0.05"
                                     min={0}
+                                    disabled={Boolean(w.lockedByCut)}
                                     value={w.start}
                                     onChange={(e) => {
                                       const next = [...stampsDraft];
                                       next[idx] = { ...w, start: Number(e.target.value) || 0 };
                                       setStampsDraft(next);
                                     }}
-                                    title="Start (sec)"
-                                    className="w-16 h-6 px-1 font-mono text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent"
+                                    title={w.lockedByCut ? 'Locked by saved cut' : 'Start (sec)'}
+                                    className="w-16 h-6 px-1 font-mono tabular-nums text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent disabled:opacity-65 disabled:cursor-not-allowed"
                                   />
                                   <span className="text-[#8A867C]">–</span>
                                   <input
                                     type="number"
                                     step="0.05"
                                     min={0}
+                                    disabled={Boolean(w.lockedByCut)}
                                     value={w.end}
                                     onChange={(e) => {
                                       const next = [...stampsDraft];
                                       next[idx] = { ...w, end: Number(e.target.value) || 0 };
                                       setStampsDraft(next);
                                     }}
-                                    title="End (sec)"
-                                    className="w-16 h-6 px-1 font-mono text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent"
+                                    title={w.lockedByCut ? 'Locked by saved cut' : 'End (sec)'}
+                                    className="w-16 h-6 px-1 font-mono tabular-nums text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-transparent disabled:opacity-65 disabled:cursor-not-allowed"
                                   />
                                   {onOpenWordClipAligner && (
                                     <button
@@ -3419,22 +3950,23 @@ export function TranscriptsView({
                                           contextLd: seg.ld,
                                           contextHe: seg.he,
                                           contextEn: seg.en,
+                                          attestation: w.lockedByCut,
                                         });
                                       }}
-                                      title="Refine on waveform & link to Glossary"
-                                      className="h-6 w-6 rounded hover:bg-[#0F5C6E]/10 text-[#0F5C6E] dark:text-[#38BDF8] inline-flex items-center justify-center shrink-0 cursor-pointer"
+                                      title={
+                                        w.lockedByCut
+                                          ? 'Edit saved cut on waveform'
+                                          : 'Refine on waveform & save cut to Glossary'
+                                      }
+                                      className={`h-6 w-6 rounded inline-flex items-center justify-center shrink-0 cursor-pointer ${
+                                        w.lockedByCut
+                                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
+                                          : 'hover:bg-[#0F5C6E]/10 text-[#0F5C6E] dark:text-[#38BDF8]'
+                                      }`}
                                     >
                                       <Scissors className="w-3 h-3" />
                                     </button>
                                   )}
-                                  <button
-                                    type="button"
-                                    onClick={() => setStampsDraft((prev) => prev.filter((_, i) => i !== idx))}
-                                    title="Remove word stamp"
-                                    className="h-6 w-5 text-[#8A867C] hover:text-red-600 inline-flex items-center justify-center shrink-0 cursor-pointer"
-                                  >
-                                    <X className="w-3 h-3" />
-                                  </button>
                                 </div>
                               ))}
                             </div>

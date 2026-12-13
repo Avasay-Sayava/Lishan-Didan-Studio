@@ -38,32 +38,84 @@ import {
   wavFilenameFor,
 } from './audioSlice';
 
-async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+import {
+  isAbortError,
+  startTrackedOperation,
+  throwIfAborted,
+  type TrackedOpCategory,
+} from './requestTracker';
+
+const SILENT_POLL_URLS = new Set([
+  '/api/ai/logs',
+  '/api/terminal/logs',
+  '/api/privacy/bundle-check',
+  '/api/ai/providers',
+]);
+
+function inferRequestLabel(url: string): string {
+  if (url.includes('/api/ai/gloss-token')) return 'AI Gloss Token';
+  if (url.includes('/api/ai/gloss-igt')) return 'AI Interlinear Gloss';
+  if (url.includes('/api/ai/autofill-entry')) return 'AI Autofill Entry';
+  if (url.includes('/api/ai/transcribe')) return 'AI Transcribe Audio';
+  if (url.includes('/api/ai/locate-word')) return 'AI Locate Word';
+  if (url.includes('/api/ai/timestamp-transcript')) return 'AI Timestamp Transcript';
+  if (url.includes('/api/ai/translate-segment')) return 'AI Translate Segment';
+  if (url.includes('/api/ai/enrich-candidate')) return 'AI Enrich Candidate';
+  if (url.includes('/api/ai/analyze-chat-chunk')) return 'AI Analyze Chat';
+  if (url.includes('/api/ai/models/')) return 'Fetch AI Models';
+  if (url.includes('/api/ai/settings')) return 'Save AI Settings';
+  return `Request ${url.split('?')[0]}`;
+}
+
+async function jsonFetch<T>(
+  url: string,
+  init?: RequestInit,
+  trackOpts?: { label?: string; category?: TrackedOpCategory; track?: boolean },
+): Promise<T> {
   const isFormData = init?.body instanceof FormData;
   const headers: Record<string, string> = {};
   if (!isFormData && init?.body) {
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(url, {
-    ...init,
-    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
-  });
-  const text = await res.text();
-  let data: unknown = {};
+
+  const basePath = url.split('?')[0];
+  const shouldAutoTrack =
+    !init?.signal &&
+    trackOpts?.track !== false &&
+    !SILENT_POLL_URLS.has(basePath);
+
+  const tracked = shouldAutoTrack
+    ? startTrackedOperation(
+        trackOpts?.label || inferRequestLabel(url),
+        trackOpts?.category || (basePath.startsWith('/api/ai/') ? 'ai' : 'network'),
+      )
+    : null;
+
   try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    if (res.status === 413) {
-      throw new Error('Audio upload exceeded server size limit (HTTP 413). Try slicing or a smaller clip.');
+    const res = await fetch(url, {
+      ...init,
+      signal: init?.signal || tracked?.signal,
+      headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+    });
+    const text = await res.text();
+    let data: unknown = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      if (res.status === 413) {
+        throw new Error('Audio upload exceeded server size limit (HTTP 413). Try slicing or a smaller clip.');
+      }
+      const stripped = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      throw new Error(`HTTP ${res.status}: ${stripped.slice(0, 160)}`);
     }
-    const stripped = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-    throw new Error(`HTTP ${res.status}: ${stripped.slice(0, 160)}`);
+    if (!res.ok) {
+      const errMsg = (data as { error?: string })?.error || `HTTP ${res.status}`;
+      throw new Error(errMsg);
+    }
+    return data as T;
+  } finally {
+    tracked?.finish();
   }
-  if (!res.ok) {
-    const errMsg = (data as { error?: string })?.error || `HTTP ${res.status}`;
-    throw new Error(errMsg);
-  }
-  return data as T;
 }
 
 // Build a compact Naghada few-shot grounding snippet from the user's own browser IndexedDB
@@ -89,7 +141,7 @@ function buildFewShotContext(): string {
 
 // ---- Client-side Pausable / Cancellable Batch Job Runner (stateless server, local IndexedDB persistence) ----
 const clientJobs = new Map<string, BatchJobStatus>();
-const jobControl = new Map<string, { paused: boolean; cancelled: boolean }>();
+const jobControl = new Map<string, { paused: boolean; cancelled: boolean; controller: AbortController }>();
 const jobListeners = new Set<(jobs: BatchJobStatus[]) => void>();
 
 const lastJobLogSig = new Map<string, string>();
@@ -511,99 +563,114 @@ export const api = {
     referenceText?: string;
     provider?: 'gemini' | 'groq';
     model?: string;
+    signal?: AbortSignal;
   }) => {
     let uploadBlob = payload.file;
     let uploadName = payload.filename || 'clip.mp3';
+    const op = payload.signal
+      ? null
+      : startTrackedOperation(`AI Transcribe · ${uploadName}`, 'ai');
+    const signal = payload.signal || op?.signal;
 
-    if (uploadBlob && uploadBlob.size > MAX_AI_AUDIO_BYTES) {
-      emitTerminalLog(
-        `Compressing ${(uploadBlob.size / 1024 / 1024).toFixed(1)} MB audio for AI transcription…`,
-        { category: 'audio', level: 'info', source: 'ai-transcribe' },
-      );
-      try {
-        const buf = await decodeAudioBlobCached(uploadBlob, uploadName);
-        const compact = encodeWholeBufferUnderLimit(buf, MAX_AI_AUDIO_BYTES);
-        if (compact) {
-          uploadBlob = compact.blob;
-          uploadName = wavFilenameFor(uploadName, 'speech');
-        } else {
-          // Very long recording: chunk into 3.5-minute 16kHz speech slices and merge!
-          const chunkSec = 210;
-          const totalChunks = Math.ceil(buf.duration / chunkSec);
-          const allWords: Array<{ word: string; start: number; end: number }> = [];
-          const ldParts: string[] = [];
-          const enParts: string[] = [];
-          const heParts: string[] = [];
-          let lastProvider: string = payload.provider || 'gemini';
-          let lastModel = payload.model || '';
-          for (let ci = 0; ci < totalChunks; ci++) {
-            const start = ci * chunkSec;
-            const end = Math.min(buf.duration, start + chunkSec);
-            emitTerminalLog(`Transcribing chunk ${ci + 1}/${totalChunks} (${start.toFixed(0)}s–${end.toFixed(0)}s)…`, {
-              category: 'ai',
-              level: 'info',
-              source: 'ai-transcribe',
-            });
-            const slice = encodeAudioSliceToWav(buf, start, end, 16000, 16);
-            const fd = new FormData();
-            fd.append('audio', slice.blob, wavFilenameFor(uploadName, `part${ci + 1}`));
-            if (payload.referenceText) fd.append('referenceText', payload.referenceText);
-            if (payload.provider) fd.append('provider', payload.provider);
-            if (payload.model) fd.append('model', payload.model);
-            fd.append('fewShotContext', buildFewShotContext());
-            const part = await jsonFetch<{
-              provider: string;
-              model: string;
-              ld: string;
-              en?: string;
-              he?: string;
-              words: Array<{ word: string; start: number; end: number }>;
-            }>('/api/ai/transcribe', { method: 'POST', body: fd });
-            lastProvider = part.provider;
-            lastModel = part.model;
-            if (part.ld) ldParts.push(part.ld.trim());
-            if (part.en) enParts.push(part.en.trim());
-            if (part.he) heParts.push(part.he.trim());
-            for (const w of part.words || []) {
-              allWords.push({
-                word: w.word,
-                start: Number((w.start + slice.offsetSec).toFixed(2)),
-                end: Number((w.end + slice.offsetSec).toFixed(2)),
-              });
-            }
-          }
-          return {
-            provider: lastProvider,
-            model: lastModel,
-            ld: ldParts.join(' '),
-            en: enParts.join(' ') || undefined,
-            he: heParts.join(' ') || undefined,
-            words: allWords,
-          };
-        }
-      } catch (err) {
-        throw new Error(
-          `Audio is ${(uploadBlob.size / 1024 / 1024).toFixed(1)} MB and could not be downsampled in-browser (${
-            err instanceof Error ? err.message : 'unsupported codec'
-          }). Convert to MP3/Opus or under 8 MB.`,
+    try {
+      throwIfAborted(signal);
+      if (uploadBlob && uploadBlob.size > MAX_AI_AUDIO_BYTES) {
+        emitTerminalLog(
+          `Compressing ${(uploadBlob.size / 1024 / 1024).toFixed(1)} MB audio for AI transcription…`,
+          { category: 'audio', level: 'info', source: 'ai-transcribe' },
         );
+        try {
+          const buf = await decodeAudioBlobCached(uploadBlob, uploadName);
+          throwIfAborted(signal);
+          const compact = encodeWholeBufferUnderLimit(buf, MAX_AI_AUDIO_BYTES);
+          if (compact) {
+            uploadBlob = compact.blob;
+            uploadName = wavFilenameFor(uploadName, 'speech');
+          } else {
+            // Very long recording: chunk into 3.5-minute 16kHz speech slices and merge!
+            const chunkSec = 210;
+            const totalChunks = Math.ceil(buf.duration / chunkSec);
+            const allWords: Array<{ word: string; start: number; end: number }> = [];
+            const ldParts: string[] = [];
+            const enParts: string[] = [];
+            const heParts: string[] = [];
+            let lastProvider: string = payload.provider || 'gemini';
+            let lastModel = payload.model || '';
+            for (let ci = 0; ci < totalChunks; ci++) {
+              throwIfAborted(signal);
+              const start = ci * chunkSec;
+              const end = Math.min(buf.duration, start + chunkSec);
+              op?.update(`AI Transcribe ${ci + 1}/${totalChunks} · ${uploadName}`);
+              emitTerminalLog(`Transcribing chunk ${ci + 1}/${totalChunks} (${start.toFixed(0)}s–${end.toFixed(0)}s)…`, {
+                category: 'ai',
+                level: 'info',
+                source: 'ai-transcribe',
+              });
+              const slice = encodeAudioSliceToWav(buf, start, end, 16000, 16);
+              const fd = new FormData();
+              fd.append('audio', slice.blob, wavFilenameFor(uploadName, `part${ci + 1}`));
+              if (payload.referenceText) fd.append('referenceText', payload.referenceText);
+              if (payload.provider) fd.append('provider', payload.provider);
+              if (payload.model) fd.append('model', payload.model);
+              fd.append('fewShotContext', buildFewShotContext());
+              const part = await jsonFetch<{
+                provider: string;
+                model: string;
+                ld: string;
+                en?: string;
+                he?: string;
+                words: Array<{ word: string; start: number; end: number }>;
+              }>('/api/ai/transcribe', { method: 'POST', body: fd, signal });
+              lastProvider = part.provider;
+              lastModel = part.model;
+              if (part.ld) ldParts.push(part.ld.trim());
+              if (part.en) enParts.push(part.en.trim());
+              if (part.he) heParts.push(part.he.trim());
+              for (const w of part.words || []) {
+                allWords.push({
+                  word: w.word,
+                  start: Number((w.start + slice.offsetSec).toFixed(2)),
+                  end: Number((w.end + slice.offsetSec).toFixed(2)),
+                });
+              }
+            }
+            return {
+              provider: lastProvider,
+              model: lastModel,
+              ld: ldParts.join(' '),
+              en: enParts.join(' ') || undefined,
+              he: heParts.join(' ') || undefined,
+              words: allWords,
+            };
+          }
+        } catch (err) {
+          if (isAbortError(err)) throw err;
+          throw new Error(
+            `Audio is ${(uploadBlob.size / 1024 / 1024).toFixed(1)} MB and could not be downsampled in-browser (${
+              err instanceof Error ? err.message : 'unsupported codec'
+            }). Convert to MP3/Opus or under 8 MB.`,
+          );
+        }
       }
-    }
 
-    const fd = new FormData();
-    if (uploadBlob) fd.append('audio', uploadBlob, uploadName);
-    if (payload.referenceText) fd.append('referenceText', payload.referenceText);
-    if (payload.provider) fd.append('provider', payload.provider);
-    if (payload.model) fd.append('model', payload.model);
-    fd.append('fewShotContext', buildFewShotContext());
-    return jsonFetch<{
-      provider: string;
-      model: string;
-      ld: string;
-      en?: string;
-      he?: string;
-      words: Array<{ word: string; start: number; end: number }>;
-    }>('/api/ai/transcribe', { method: 'POST', body: fd });
+      throwIfAborted(signal);
+      const fd = new FormData();
+      if (uploadBlob) fd.append('audio', uploadBlob, uploadName);
+      if (payload.referenceText) fd.append('referenceText', payload.referenceText);
+      if (payload.provider) fd.append('provider', payload.provider);
+      if (payload.model) fd.append('model', payload.model);
+      fd.append('fewShotContext', buildFewShotContext());
+      return await jsonFetch<{
+        provider: string;
+        model: string;
+        ld: string;
+        en?: string;
+        he?: string;
+        words: Array<{ word: string; start: number; end: number }>;
+      }>('/api/ai/transcribe', { method: 'POST', body: fd, signal });
+    } finally {
+      op?.finish();
+    }
   },
 
   aiLocateWord: async (payload: {
@@ -617,9 +684,16 @@ export const api = {
     windowStartSec?: number;
     windowEndSec?: number;
     provider?: 'gemini' | 'groq';
+    signal?: AbortSignal;
   }) => {
     const origName = payload.filename || 'clip.mp3';
+    const op = payload.signal
+      ? null
+      : startTrackedOperation(`AI Locate "${payload.targetWord}"`, 'ai');
+    const signal = payload.signal || op?.signal;
+
     const sendSlice = async (blob: Blob, fname: string, offsetSec: number, durSec?: number) => {
+      throwIfAborted(signal);
       const fd = new FormData();
       fd.append('audio', blob, fname);
       fd.append('targetWord', payload.targetWord);
@@ -634,7 +708,7 @@ export const api = {
         model: string;
         matches: WordBoundaryMatch[];
         transcript?: string;
-      }>('/api/ai/locate-word', { method: 'POST', body: fd });
+      }>('/api/ai/locate-word', { method: 'POST', body: fd, signal });
       if (offsetSec === 0) return res;
       return {
         ...res,
@@ -669,84 +743,92 @@ export const api = {
       });
     };
 
-    const hasFocusWindow =
-      typeof payload.windowStartSec === 'number' &&
-      typeof payload.windowEndSec === 'number' &&
-      payload.windowEndSec > payload.windowStartSec;
+    try {
+      throwIfAborted(signal);
+      const hasFocusWindow =
+        typeof payload.windowStartSec === 'number' &&
+        typeof payload.windowEndSec === 'number' &&
+        payload.windowEndSec > payload.windowStartSec;
 
-    if (payload.file.size <= MAX_AI_AUDIO_BYTES && !(hasFocusWindow && payload.file.size > 2 * 1024 * 1024)) {
-      const res = await sendSlice(payload.file, origName, 0, payload.durationSec);
-      return { ...res, matches: await refineMatches(res.matches || []) };
-    }
+      if (payload.file.size <= MAX_AI_AUDIO_BYTES && !(hasFocusWindow && payload.file.size > 2 * 1024 * 1024)) {
+        const res = await sendSlice(payload.file, origName, 0, payload.durationSec);
+        return { ...res, matches: await refineMatches(res.matches || []) };
+      }
 
-    const buf = await decodeAudioBlobCached(payload.file, origName);
+      const buf = await decodeAudioBlobCached(payload.file, origName);
+      throwIfAborted(signal);
 
-    // Focused window slice (e.g. searching inside a known segment of a long recording)
-    if (hasFocusWindow) {
-      const padStart = Math.max(0, (payload.windowStartSec as number) - 2);
-      const padEnd = Math.min(buf.duration, (payload.windowEndSec as number) + 2);
-      const focused = encodeSliceUnderLimit(buf, padStart, padEnd, MAX_AI_AUDIO_BYTES);
-      if (focused) {
-        emitTerminalLog(
-          `Sliced focused window (${focused.offsetSec.toFixed(1)}s–${(focused.offsetSec + focused.durationSec).toFixed(1)}s, ${(focused.blob.size / 1024).toFixed(0)} KB) to locate "${payload.targetWord}"`,
-          { category: 'audio', level: 'info', source: 'ai-locate' },
-        );
-        const res = await sendSlice(focused.blob, wavFilenameFor(origName, 'window'), focused.offsetSec, focused.durationSec);
+      // Focused window slice (e.g. searching inside a known segment of a long recording)
+      if (hasFocusWindow) {
+        const padStart = Math.max(0, (payload.windowStartSec as number) - 2);
+        const padEnd = Math.min(buf.duration, (payload.windowEndSec as number) + 2);
+        const focused = encodeSliceUnderLimit(buf, padStart, padEnd, MAX_AI_AUDIO_BYTES);
+        if (focused) {
+          emitTerminalLog(
+            `Sliced focused window (${focused.offsetSec.toFixed(1)}s–${(focused.offsetSec + focused.durationSec).toFixed(1)}s, ${(focused.blob.size / 1024).toFixed(0)} KB) to locate "${payload.targetWord}"`,
+            { category: 'audio', level: 'info', source: 'ai-locate' },
+          );
+          const res = await sendSlice(focused.blob, wavFilenameFor(origName, 'window'), focused.offsetSec, focused.durationSec);
+          return { ...res, matches: await refineMatches(res.matches || [], buf) };
+        }
+      }
+
+      emitTerminalLog(
+        `Large audio (${(payload.file.size / 1024 / 1024).toFixed(1)} MB) — slicing for AI word search…`,
+        { category: 'audio', level: 'info', source: 'ai-locate' },
+      );
+      const compact = encodeWholeBufferUnderLimit(buf, MAX_AI_AUDIO_BYTES);
+      if (compact) {
+        const res = await sendSlice(compact.blob, wavFilenameFor(origName, 'speech'), 0, compact.durationSec);
         return { ...res, matches: await refineMatches(res.matches || [], buf) };
       }
-    }
 
-    emitTerminalLog(
-      `Large audio (${(payload.file.size / 1024 / 1024).toFixed(1)} MB) — slicing for AI word search…`,
-      { category: 'audio', level: 'info', source: 'ai-locate' },
-    );
-    const compact = encodeWholeBufferUnderLimit(buf, MAX_AI_AUDIO_BYTES);
-    if (compact) {
-      const res = await sendSlice(compact.blob, wavFilenameFor(origName, 'speech'), 0, compact.durationSec);
-      return { ...res, matches: await refineMatches(res.matches || [], buf) };
-    }
-
-    // Very long file: scan in 3.5-min overlapping windows and merge matches
-    const chunkSec = 210;
-    const overlap = 4;
-    const allMatches: WordBoundaryMatch[] = [];
-    const transcripts: string[] = [];
-    let lastProvider: string = payload.provider || 'gemini';
-    let lastModel = '';
-    const totalChunks = Math.ceil(buf.duration / chunkSec);
-    for (let ci = 0; ci < totalChunks; ci++) {
-      const start = Math.max(0, ci * chunkSec - (ci > 0 ? overlap : 0));
-      const end = Math.min(buf.duration, (ci + 1) * chunkSec);
-      emitTerminalLog(`Scanning "${payload.targetWord}" in chunk ${ci + 1}/${totalChunks}…`, {
-        category: 'ai',
-        level: 'info',
-        source: 'ai-locate',
-      });
-      const slice = encodeAudioSliceToWav(buf, start, end, 16000, 16);
-      const part = await sendSlice(slice.blob, wavFilenameFor(origName, `part${ci + 1}`), slice.offsetSec, slice.durationSec);
-      lastProvider = part.provider;
-      lastModel = part.model;
-      if (part.transcript) transcripts.push(part.transcript);
-      for (const m of part.matches || []) {
-        allMatches.push(m);
+      // Very long file: scan in 3.5-min overlapping windows and merge matches
+      const chunkSec = 210;
+      const overlap = 4;
+      const allMatches: WordBoundaryMatch[] = [];
+      const transcripts: string[] = [];
+      let lastProvider: string = payload.provider || 'gemini';
+      let lastModel = '';
+      const totalChunks = Math.ceil(buf.duration / chunkSec);
+      for (let ci = 0; ci < totalChunks; ci++) {
+        throwIfAborted(signal);
+        const start = Math.max(0, ci * chunkSec - (ci > 0 ? overlap : 0));
+        const end = Math.min(buf.duration, (ci + 1) * chunkSec);
+        op?.update(`AI Locate "${payload.targetWord}" (${ci + 1}/${totalChunks})`);
+        emitTerminalLog(`Scanning "${payload.targetWord}" in chunk ${ci + 1}/${totalChunks}…`, {
+          category: 'ai',
+          level: 'info',
+          source: 'ai-locate',
+        });
+        const slice = encodeAudioSliceToWav(buf, start, end, 16000, 16);
+        const part = await sendSlice(slice.blob, wavFilenameFor(origName, `part${ci + 1}`), slice.offsetSec, slice.durationSec);
+        lastProvider = part.provider;
+        lastModel = part.model;
+        if (part.transcript) transcripts.push(part.transcript);
+        for (const m of part.matches || []) {
+          allMatches.push(m);
+        }
       }
-    }
-    allMatches.sort((a, b) => a.startSec - b.startSec);
-    const deduped: WordBoundaryMatch[] = [];
-    for (const m of allMatches) {
-      const prev = deduped[deduped.length - 1];
-      if (prev && Math.abs(prev.startSec - m.startSec) < 0.25) {
-        if (m.confidence > prev.confidence) deduped[deduped.length - 1] = m;
-      } else {
-        deduped.push(m);
+      allMatches.sort((a, b) => a.startSec - b.startSec);
+      const deduped: WordBoundaryMatch[] = [];
+      for (const m of allMatches) {
+        const prev = deduped[deduped.length - 1];
+        if (prev && Math.abs(prev.startSec - m.startSec) < 0.25) {
+          if (m.confidence > prev.confidence) deduped[deduped.length - 1] = m;
+        } else {
+          deduped.push(m);
+        }
       }
+      return {
+        provider: lastProvider,
+        model: lastModel,
+        matches: await refineMatches(deduped, buf),
+        transcript: transcripts.join(' ') || undefined,
+      };
+    } finally {
+      op?.finish();
     }
-    return {
-      provider: lastProvider,
-      model: lastModel,
-      matches: await refineMatches(deduped, buf),
-      transcript: transcripts.join(' ') || undefined,
-    };
   },
 
   aiTimestampTranscript: async (payload: {
@@ -761,8 +843,17 @@ export const api = {
     }>;
     durationSec?: number;
     provider?: 'gemini' | 'groq';
+    signal?: AbortSignal;
   }) => {
     const origName = payload.filename || 'clip.mp3';
+    const op = payload.signal
+      ? null
+      : startTrackedOperation(
+          `AI Stamp (${payload.segments.length} seg${payload.segments.length === 1 ? '' : 's'}) · ${origName}`,
+          'ai',
+        );
+    const signal = payload.signal || op?.signal;
+
     const anchorsBySegId = new Map<string, Array<{ word: string; start: number; end: number }>>();
     for (const s of payload.segments) {
       if (s.anchors?.length) {
@@ -783,6 +874,7 @@ export const api = {
       offsetSec: number,
       durSec?: number,
     ) => {
+      throwIfAborted(signal);
       const shifted = segs.map((s) => ({
         id: s.id,
         ld: s.ld,
@@ -823,7 +915,7 @@ export const api = {
         provider: string;
         model: string;
         segments: TimestampedSegmentResult[];
-      }>('/api/ai/timestamp-transcript', { method: 'POST', body: fd });
+      }>('/api/ai/timestamp-transcript', { method: 'POST', body: fd, signal });
 
       if (offsetSec === 0) return res;
       return {
@@ -845,6 +937,7 @@ export const api = {
       res: { provider: string; model: string; segments: TimestampedSegmentResult[] },
       knownBuf?: AudioBuffer,
     ) => {
+      throwIfAborted(signal);
       let audioBuf = knownBuf;
       if (!audioBuf) {
         try {
@@ -892,93 +985,170 @@ export const api = {
       return { ...res, segments: alignedSegs };
     };
 
-    // Fast path: small audio file (<= 8 MB) and not a focused single-segment slice inside a large clip
-    const isSingleFocusedWindow =
-      payload.segments.length === 1 &&
-      typeof payload.segments[0].start === 'number' &&
-      typeof payload.segments[0].end === 'number' &&
-      payload.segments[0].end > payload.segments[0].start;
-
-    if (payload.file.size <= MAX_AI_AUDIO_BYTES && !(isSingleFocusedWindow && payload.file.size > 2 * 1024 * 1024)) {
-      const res = await sendWindow(payload.file, origName, payload.segments, 0, payload.durationSec);
-      return postAlignSegments(res);
-    }
-
-    // Decode in browser (cached) so we can slice exact focused windows or compact 16kHz speech chunks!
-    let buf: AudioBuffer;
     try {
-      buf = await decodeAudioBlobCached(payload.file, origName);
-    } catch (err) {
-      if (payload.file.size <= MAX_AI_AUDIO_BYTES) {
-        const res = await sendWindow(payload.file, origName, payload.segments, 0, payload.durationSec);
-        return postAlignSegments(res);
-      }
-      throw new Error(
-        `Audio is ${(payload.file.size / 1024 / 1024).toFixed(1)} MB and browser could not decode it to slice (${
-          err instanceof Error ? err.message : 'unsupported codec'
-        }). Convert to MP3/Opus or under 8 MB.`,
-      );
-    }
+      throwIfAborted(signal);
+      const isSingleFocusedWindow =
+        payload.segments.length === 1 &&
+        typeof payload.segments[0].start === 'number' &&
+        typeof payload.segments[0].end === 'number' &&
+        payload.segments[0].end > payload.segments[0].start;
 
-    // Case 1: Single segment with known start/end inside a longer recording -> slice ONLY that window (+/- 2s)!
-    if (isSingleFocusedWindow) {
-      const seg = payload.segments[0];
-      const padStart = Math.max(0, (seg.start as number) - 2);
-      const padEnd = Math.min(buf.duration, (seg.end as number) + 2);
-      if (padEnd - padStart < buf.duration - 5 || payload.file.size > MAX_AI_AUDIO_BYTES) {
+      // ALWAYS decode in browser (cached) and precompile the exact target audio window to an
+      // unsaved in-memory 16kHz mono PCM WAV before AI stamping so MP3/Opus VBR codec priming
+      // delays never skew Gemini timestamps relative to the browser waveform clock!
+      let buf: AudioBuffer;
+      try {
+        buf = await decodeAudioBlobCached(payload.file, origName);
+        throwIfAborted(signal);
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        if (payload.file.size <= MAX_AI_AUDIO_BYTES) {
+          const res = await sendWindow(payload.file, origName, payload.segments, 0, payload.durationSec);
+          return await postAlignSegments(res);
+        }
+        throw new Error(
+          `Audio is ${(payload.file.size / 1024 / 1024).toFixed(1)} MB and browser could not decode it to slice (${
+            err instanceof Error ? err.message : 'unsupported codec'
+          }). Convert to MP3/Opus or under 8 MB.`,
+        );
+      }
+
+      // Case 1: Single segment with known start/end -> precompile exact focused cut window (+/- 1.5s cushion) in memory!
+      if (isSingleFocusedWindow) {
+        const seg = payload.segments[0];
+        const padStart = Math.max(0, (seg.start as number) - 1.5);
+        const padEnd = Math.min(buf.duration, (seg.end as number) + 1.5);
         const slice = encodeSliceUnderLimit(buf, padStart, padEnd, MAX_AI_AUDIO_BYTES);
         if (slice) {
           emitTerminalLog(
-            `Sliced segment ${seg.id} (${slice.offsetSec.toFixed(1)}s–${(slice.offsetSec + slice.durationSec).toFixed(1)}s, ${(slice.blob.size / 1024).toFixed(0)} KB) for AI Stamp`,
+            `Precompiled in-memory WAV for ${seg.id} (${slice.offsetSec.toFixed(2)}s–${(slice.offsetSec + slice.durationSec).toFixed(2)}s, ${(slice.blob.size / 1024).toFixed(0)} KB)`,
             { category: 'audio', level: 'info', source: 'ai-stamp' },
           );
-          const res = await sendWindow(slice.blob, wavFilenameFor(origName, seg.id), payload.segments, slice.offsetSec, slice.durationSec);
-          return postAlignSegments(res, buf);
+          const res = await sendWindow(
+            slice.blob,
+            wavFilenameFor(origName, seg.id),
+            payload.segments,
+            slice.offsetSec,
+            slice.durationSec,
+          );
+          return await postAlignSegments(res, buf);
         }
       }
-    }
 
-    // Case 2: Multiple segments that have existing rough start/end windows -> group into <= 3.5-min chunks (< 8 MB each)!
-    const allHaveBounds = payload.segments.every(
-      (s) => typeof s.start === 'number' && typeof s.end === 'number' && s.end > s.start,
-    );
-    if (allHaveBounds && payload.segments.length > 1) {
-      const maxWindowSec = 200; // ~6.4 MB at 16kHz 16-bit mono WAV
-      const groups: Array<typeof payload.segments> = [];
-      let cur: typeof payload.segments = [];
-      let curStart = 0;
+      // Case 2: Multiple segments that have existing rough start/end windows -> group into <= 3.5-min precompiled WAV chunks!
+      const allHaveBounds = payload.segments.every(
+        (s) => typeof s.start === 'number' && typeof s.end === 'number' && s.end > s.start,
+      );
+      if (allHaveBounds && payload.segments.length > 1) {
+        const maxWindowSec = 200; // ~6.4 MB at 16kHz 16-bit mono WAV
+        const groups: Array<typeof payload.segments> = [];
+        let cur: typeof payload.segments = [];
+        let curStart = 0;
 
-      for (const s of payload.segments) {
-        if (cur.length === 0) {
-          cur = [s];
-          curStart = s.start as number;
-        } else if ((s.end as number) - curStart <= maxWindowSec && cur.length < 30) {
-          cur.push(s);
-        } else {
-          groups.push(cur);
-          cur = [s];
-          curStart = s.start as number;
+        for (const s of payload.segments) {
+          if (cur.length === 0) {
+            cur = [s];
+            curStart = s.start as number;
+          } else if ((s.end as number) - curStart <= maxWindowSec && cur.length < 30) {
+            cur.push(s);
+          } else {
+            groups.push(cur);
+            cur = [s];
+            curStart = s.start as number;
+          }
+        }
+        if (cur.length) groups.push(cur);
+
+        const merged: TimestampedSegmentResult[] = [];
+        let lastProvider: string = payload.provider || 'gemini';
+        let lastModel = '';
+        for (let gi = 0; gi < groups.length; gi++) {
+          throwIfAborted(signal);
+          const g = groups[gi];
+          const gStart = Math.max(0, Math.min(...g.map((x) => x.start as number)) - 1.5);
+          const gEnd = Math.min(buf.duration, Math.max(...g.map((x) => x.end as number)) + 1.5);
+          const slice = encodeSliceUnderLimit(buf, gStart, gEnd, MAX_AI_AUDIO_BYTES);
+          if (!slice) continue;
+          op?.update(`AI Stamp chunk ${gi + 1}/${groups.length} · ${origName}`);
+          emitTerminalLog(
+            `Precompiled AI Stamp WAV chunk ${gi + 1}/${groups.length} (${g.length} segs, ${slice.offsetSec.toFixed(1)}s–${(slice.offsetSec + slice.durationSec).toFixed(1)}s, ${(slice.blob.size / 1024 / 1024).toFixed(1)} MB)`,
+            { category: 'ai', level: 'info', source: 'ai-stamp' },
+          );
+          const res = await sendWindow(
+            slice.blob,
+            wavFilenameFor(origName, `chunk${gi + 1}`),
+            g,
+            slice.offsetSec,
+            slice.durationSec,
+          );
+          lastProvider = res.provider;
+          lastModel = res.model;
+          merged.push(...res.segments);
+        }
+        if (merged.length > 0) {
+          return await postAlignSegments({ provider: lastProvider, model: lastModel, segments: merged }, buf);
         }
       }
-      if (cur.length) groups.push(cur);
 
+      // Case 3: Short clip (WhatsApp voice note or recording without segment bounds) -> precompile full clip to in-memory 16kHz WAV!
+      const fullSlice = encodeSliceUnderLimit(buf, 0, buf.duration, MAX_AI_AUDIO_BYTES);
+      if (fullSlice) {
+        emitTerminalLog(
+          `Precompiled in-memory WAV (${fullSlice.durationSec.toFixed(2)}s, ${(fullSlice.blob.size / 1024).toFixed(0)} KB) for zero-lag AI Stamp`,
+          { category: 'audio', level: 'info', source: 'ai-stamp' },
+        );
+        const res = await sendWindow(
+          fullSlice.blob,
+          wavFilenameFor(origName, 'precompiled'),
+          payload.segments,
+          0,
+          fullSlice.durationSec,
+        );
+        return await postAlignSegments(res, buf);
+      }
+
+      // Case 4: Untimed full recording > 8 MB -> compress whole audio under 8 MB (supports up to ~16 min in 1 shot)
+      const compact = encodeWholeBufferUnderLimit(buf, MAX_AI_AUDIO_BYTES);
+      if (compact) {
+        emitTerminalLog(
+          `Compressed ${(payload.file.size / 1024 / 1024).toFixed(1)} MB → ${(compact.blob.size / 1024 / 1024).toFixed(1)} MB WAV for AI Timestamp`,
+          { category: 'audio', level: 'info', source: 'ai-stamp' },
+        );
+        const res = await sendWindow(compact.blob, wavFilenameFor(origName, 'speech'), payload.segments, 0, compact.durationSec);
+        return await postAlignSegments(res, buf);
+      }
+
+      // Case 5: Very long untimed recording (> 16 min) without segment hints -> partition proportionally by text length
+      const totalChars = Math.max(1, payload.segments.reduce((acc, s) => acc + s.ld.length, 0));
+      const maxWindowSec = 200;
+      const chunkCount = Math.max(2, Math.ceil(buf.duration / maxWindowSec));
       const merged: TimestampedSegmentResult[] = [];
       let lastProvider: string = payload.provider || 'gemini';
       let lastModel = '';
-      for (let gi = 0; gi < groups.length; gi++) {
-        const g = groups[gi];
-        const gStart = Math.max(0, Math.min(...g.map((x) => x.start as number)) - 1.5);
-        const gEnd = Math.min(buf.duration, Math.max(...g.map((x) => x.end as number)) + 1.5);
-        const slice = encodeSliceUnderLimit(buf, gStart, gEnd, MAX_AI_AUDIO_BYTES);
-        if (!slice) continue;
+      let segIdx = 0;
+
+      for (let ci = 0; ci < chunkCount && segIdx < payload.segments.length; ci++) {
+        throwIfAborted(signal);
+        const targetChars = (totalChars / chunkCount) * (ci + 1);
+        const group: typeof payload.segments = [];
+        let accChars = payload.segments.slice(0, segIdx).reduce((a, s) => a + s.ld.length, 0);
+        while (segIdx < payload.segments.length && (ci === chunkCount - 1 || accChars < targetChars || group.length === 0)) {
+          group.push(payload.segments[segIdx]);
+          accChars += payload.segments[segIdx].ld.length;
+          segIdx++;
+        }
+        const wStart = Math.max(0, (buf.duration / chunkCount) * ci - (ci > 0 ? 4 : 0));
+        const wEnd = Math.min(buf.duration, (buf.duration / chunkCount) * (ci + 1) + 4);
+        const slice = encodeAudioSliceToWav(buf, wStart, wEnd, 16000, 16);
+        op?.update(`AI Stamp window ${ci + 1}/${chunkCount} · ${origName}`);
         emitTerminalLog(
-          `AI Stamp chunk ${gi + 1}/${groups.length} (${g.length} segs, ${slice.offsetSec.toFixed(1)}s–${(slice.offsetSec + slice.durationSec).toFixed(1)}s, ${(slice.blob.size / 1024 / 1024).toFixed(1)} MB)`,
+          `AI Stamp window ${ci + 1}/${chunkCount} (${group.length} segs, ${slice.offsetSec.toFixed(0)}s–${(slice.offsetSec + slice.durationSec).toFixed(0)}s)`,
           { category: 'ai', level: 'info', source: 'ai-stamp' },
         );
         const res = await sendWindow(
           slice.blob,
-          wavFilenameFor(origName, `chunk${gi + 1}`),
-          g,
+          wavFilenameFor(origName, `win${ci + 1}`),
+          group,
           slice.offsetSec,
           slice.durationSec,
         );
@@ -986,59 +1156,10 @@ export const api = {
         lastModel = res.model;
         merged.push(...res.segments);
       }
-      if (merged.length > 0) {
-        return postAlignSegments({ provider: lastProvider, model: lastModel, segments: merged }, buf);
-      }
+      return await postAlignSegments({ provider: lastProvider, model: lastModel, segments: merged }, buf);
+    } finally {
+      op?.finish();
     }
-
-    // Case 3: Untimed full recording > 8 MB -> compress whole audio under 8 MB (supports up to ~16 min in 1 shot)
-    const compact = encodeWholeBufferUnderLimit(buf, MAX_AI_AUDIO_BYTES);
-    if (compact) {
-      emitTerminalLog(
-        `Compressed ${(payload.file.size / 1024 / 1024).toFixed(1)} MB → ${(compact.blob.size / 1024 / 1024).toFixed(1)} MB WAV for AI Timestamp`,
-        { category: 'audio', level: 'info', source: 'ai-stamp' },
-      );
-      const res = await sendWindow(compact.blob, wavFilenameFor(origName, 'speech'), payload.segments, 0, compact.durationSec);
-      return postAlignSegments(res, buf);
-    }
-
-    // Case 4: Very long untimed recording (> 16 min) without segment hints -> partition proportionally by text length
-    const totalChars = Math.max(1, payload.segments.reduce((acc, s) => acc + s.ld.length, 0));
-    const maxWindowSec = 200;
-    const chunkCount = Math.max(2, Math.ceil(buf.duration / maxWindowSec));
-    const merged: TimestampedSegmentResult[] = [];
-    let lastProvider: string = payload.provider || 'gemini';
-    let lastModel = '';
-    let segIdx = 0;
-
-    for (let ci = 0; ci < chunkCount && segIdx < payload.segments.length; ci++) {
-      const targetChars = (totalChars / chunkCount) * (ci + 1);
-      const group: typeof payload.segments = [];
-      let accChars = payload.segments.slice(0, segIdx).reduce((a, s) => a + s.ld.length, 0);
-      while (segIdx < payload.segments.length && (ci === chunkCount - 1 || accChars < targetChars || group.length === 0)) {
-        group.push(payload.segments[segIdx]);
-        accChars += payload.segments[segIdx].ld.length;
-        segIdx++;
-      }
-      const wStart = Math.max(0, (buf.duration / chunkCount) * ci - (ci > 0 ? 4 : 0));
-      const wEnd = Math.min(buf.duration, (buf.duration / chunkCount) * (ci + 1) + 4);
-      const slice = encodeAudioSliceToWav(buf, wStart, wEnd, 16000, 16);
-      emitTerminalLog(
-        `AI Stamp window ${ci + 1}/${chunkCount} (${group.length} segs, ${slice.offsetSec.toFixed(0)}s–${(slice.offsetSec + slice.durationSec).toFixed(0)}s)`,
-        { category: 'ai', level: 'info', source: 'ai-stamp' },
-      );
-      const res = await sendWindow(
-        slice.blob,
-        wavFilenameFor(origName, `win${ci + 1}`),
-        group,
-        slice.offsetSec,
-        slice.durationSec,
-      );
-      lastProvider = res.provider;
-      lastModel = res.model;
-      merged.push(...res.segments);
-    }
-    return postAlignSegments({ provider: lastProvider, model: lastModel, segments: merged }, buf);
   },
 
   aiTranslateSegment: async (payload: {
@@ -1083,8 +1204,9 @@ export const api = {
       startedAt: now,
       updatedAt: now,
     };
+    const controller = new AbortController();
     clientJobs.set(job.id, job);
-    jobControl.set(job.id, { paused: false, cancelled: false });
+    jobControl.set(job.id, { paused: false, cancelled: false, controller });
     emitJobs();
 
     if (targets.length > 0) {
@@ -1103,6 +1225,7 @@ export const api = {
               '/api/ai/translate-segment',
               {
                 method: 'POST',
+                signal: controller.signal,
                 body: JSON.stringify({
                   ld: seg.ld,
                   en: seg.en,
@@ -1126,6 +1249,11 @@ export const api = {
             }
             job.completed++;
           } catch (err) {
+            if (isAbortError(err) || jobControl.get(job.id)?.cancelled) {
+              job.status = 'cancelled';
+              emitJobs();
+              return;
+            }
             job.failed++;
             job.error = `${seg.id}: ${err instanceof Error ? err.message : String(err)}`;
           }
@@ -1158,8 +1286,9 @@ export const api = {
       startedAt: now,
       updatedAt: now,
     };
+    const controller = new AbortController();
     clientJobs.set(job.id, job);
-    jobControl.set(job.id, { paused: false, cancelled: false });
+    jobControl.set(job.id, { paused: false, cancelled: false, controller });
     emitJobs();
 
     if (targets.length > 0) {
@@ -1180,6 +1309,7 @@ export const api = {
               model: string;
             }>('/api/ai/enrich-candidate', {
               method: 'POST',
+              signal: controller.signal,
               body: JSON.stringify({
                 word: item.word,
                 meaning_en: item.meaning_en,
@@ -1199,6 +1329,11 @@ export const api = {
             });
             job.completed++;
           } catch (err) {
+            if (isAbortError(err) || jobControl.get(job.id)?.cancelled) {
+              job.status = 'cancelled';
+              emitJobs();
+              return;
+            }
             job.failed++;
             job.error = `${item.word}: ${err instanceof Error ? err.message : String(err)}`;
           }
@@ -1276,8 +1411,9 @@ export const api = {
       startedAt: now,
       updatedAt: now,
     };
+    const controller = new AbortController();
     clientJobs.set(job.id, job);
-    jobControl.set(job.id, { paused: false, cancelled: false });
+    jobControl.set(job.id, { paused: false, cancelled: false, controller });
     emitJobs();
 
     if (batchTargets.length > 0) {
@@ -1303,6 +1439,7 @@ export const api = {
               filename: audio.filename,
               referenceText: item.notes,
               provider,
+              signal: controller.signal,
             });
             const endSec = res.words?.length ? res.words[res.words.length - 1].end : 8;
             const latest = localStore.getState().transcripts.find((t) => t.id === item.recordingId);
@@ -1362,6 +1499,12 @@ export const api = {
             }
             job.completed++;
           } catch (err) {
+            if (isAbortError(err) || jobControl.get(job.id)?.cancelled) {
+              job.status = 'cancelled';
+              job.updatedAt = new Date().toISOString();
+              emitJobs();
+              return;
+            }
             job.failed++;
             job.error = `${item.label}: ${err instanceof Error ? err.message : String(err)}`;
           }
@@ -1462,8 +1605,9 @@ export const api = {
       startedAt: now,
       updatedAt: now,
     };
+    const controller = new AbortController();
     clientJobs.set(job.id, job);
-    jobControl.set(job.id, { paused: false, cancelled: false });
+    jobControl.set(job.id, { paused: false, cancelled: false, controller });
     emitJobs();
 
     if (chunks.length > 0) {
@@ -1551,6 +1695,7 @@ export const api = {
               model: string;
             }>('/api/ai/analyze-chat-chunk', {
               method: 'POST',
+              signal: controller.signal,
               body: JSON.stringify({
                 messages: payloadMsgs,
                 existingHeadwords: existingHeadwordsSample,
@@ -1597,6 +1742,12 @@ export const api = {
             job.completed++;
             job.currentLabel = `Chunk ${ci + 1}/${chunks.length} done · +${totalAdded} staged`;
           } catch (err) {
+            if (isAbortError(err) || jobControl.get(job.id)?.cancelled) {
+              job.status = 'cancelled';
+              job.updatedAt = new Date().toISOString();
+              emitJobs();
+              return;
+            }
             job.failed++;
             job.error = `Chunk ${ci + 1}: ${err instanceof Error ? err.message : String(err)}`;
           }
@@ -1628,6 +1779,11 @@ export const api = {
       ctrl.cancelled = true;
       ctrl.paused = false;
       job.status = 'cancelled';
+      try {
+        ctrl.controller.abort(new DOMException('Cancelled by user', 'AbortError'));
+      } catch {
+        // ignore
+      }
     }
     emitJobs();
     return job;

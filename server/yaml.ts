@@ -86,8 +86,23 @@ const SORT_REGEX = new RegExp(
 const VOWEL_FOLD: Record<string, string> = {
   ā: 'a', ē: 'e', ī: 'i', ō: 'o', ū: 'u',
   á: 'a', é: 'e', í: 'i', ó: 'o', ú: 'u',
+  à: 'a', è: 'e', ì: 'i', ò: 'o', ù: 'u',
   ă: 'a', ĕ: 'e', ĭ: 'i', ŏ: 'o', ŭ: 'u',
+  ḕ: 'e', ḗ: 'e', ṑ: 'o', ṓ: 'o',
 };
+
+/**
+ * Strips prosodic nuclear-stress marks (grave accent U+0300 / double-grave U+030F)
+ * while preserving vowel length macrons (ā ē ī ō ū), consonant diacritics (š č ž ṣ ġ),
+ * and non-default lexical acute stress (á é). Example: "yālè" -> "yāle".
+ */
+export function stripNuclearStress(input: string): string {
+  if (!input) return '';
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300\u030F]/g, '')
+    .normalize('NFC');
+}
 
 const ORTHO_MAP: Record<string, string> = {
   ş: 'š',
@@ -176,9 +191,11 @@ export function normalizeDeepText<T>(value: T, keyName?: string): T {
 
 export function foldForSearch(input: string): string {
   return normalizeOrthography(input)
+    .normalize('NFD')
     .toLowerCase()
-    .replace(/[\u0301\u0306]/g, '')
-    .replace(/[āēīōūáéíóúăĕĭŏŭ]/g, (c) => VOWEL_FOLD[c] ?? c)
+    .replace(/[\u0300\u0301\u0304\u0306\u030F\u02C8\u02CC]/g, '')
+    .normalize('NFC')
+    .replace(/[āēīōūáéíóúàèìòùăĕĭŏŭḕḗṑṓ]/g, (c) => VOWEL_FOLD[c] ?? c)
     .replace(/[+∅ʾʿ'’`\-/]/g, '')
     .replace(/γ/g, 'ġ')
     .replace(/ɾ/g, 'r')
@@ -187,10 +204,11 @@ export function foldForSearch(input: string): string {
 
 export function sortKeyTuple(text: string): number[] {
   const clean = String(text || '')
-    .normalize('NFC')
+    .normalize('NFD')
     .toLowerCase()
-    .replace(/[\u0301\u0306]/g, '')
-    .replace(/[āēīōūáéíóúăĕĭŏŭ]/g, (c) => VOWEL_FOLD[c] ?? c);
+    .replace(/[\u0300\u0301\u0304\u0306\u030F\u02C8\u02CC]/g, '')
+    .normalize('NFC')
+    .replace(/[āēīōūáéíóúàèìòùăĕĭŏŭḕḗṑṓ]/g, (c) => VOWEL_FOLD[c] ?? c);
   const res: number[] = [];
   for (const m of clean.matchAll(SORT_REGEX)) {
     const tok = m[1];
@@ -402,9 +420,11 @@ export function dumpCanonicalYaml(data: RootEntry[] | WordEntry[], isRoots: bool
 
 export function extractConsonantSkeleton(word: string): string {
   const clean = normalizeOrthography(word)
+    .normalize('NFD')
     .toLowerCase()
-    .replace(/[\u0301\u0306+]/g, '')
-    .replace(/[āēīōūáéíóúăĕĭŏŭaeiouə]/g, '')
+    .replace(/[\u0300\u0301\u0304\u0306\u030F\u02C8\u02CC+]/g, '')
+    .normalize('NFC')
+    .replace(/[āēīōūáéíóúàèìòùăĕĭŏŭḕḗṑṓaeiouə]/g, '')
     .replace(/[^a-zčšṣžġγḥʿʾ∅]/g, '');
   return clean;
 }

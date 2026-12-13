@@ -47,13 +47,15 @@ import {
   generatePreservationBundle,
 } from '../../server/exportArchive';
 import * as yaml from 'js-yaml';
-import { downloadDriveAudioBlob, type DrivePullResult, type DriveSyncSnapshot } from './googleDrive';
+import { downloadDriveAudioBlob, hashDriveContent, type DrivePullResult, type DriveSyncSnapshot } from './googleDrive';
+import { resolveSegmentWordStamps } from './wordStampSync';
 
-const AUDIO_EXT_RE = /\.(opus|ogg|mp3|m4a|wav|webm|aac|flac|wma)$/i;
-const WA_MEDIA_ID_RE = /((?:PTT|AUD)-\d{8}-WA\d+)/i;
+const AUDIO_EXT_RE = /\.(opus|ogg|oga|mp3|m4a|mp4a|wav|webm|aac|flac|wma|amr|3gp|3gpp|caf|aiff|aif)$/i;
+const WA_MEDIA_ID_RE =
+  /((?:PTT|AUD)-\d{8}-WA\d+|AUDIO-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}|WhatsApp Audio \d{4}-\d{2}-\d{2} at \d{1,2}[.:]\d{2}[.:]\d{2})/i;
 
 export function isAudioFilename(name: string): boolean {
-  return AUDIO_EXT_RE.test(name || '');
+  return AUDIO_EXT_RE.test((name || '').trim());
 }
 
 /**
@@ -101,13 +103,17 @@ export function isStagingContent(rawText: string, filename?: string): boolean {
 
 export function inferAudioMimeType(filename: string, rawType?: string): string {
   const lower = (filename || '').toLowerCase();
-  if (lower.endsWith('.opus') || lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.opus') || lower.endsWith('.ogg') || lower.endsWith('.oga')) return 'audio/ogg';
   if (lower.endsWith('.mp3')) return 'audio/mpeg';
-  if (lower.endsWith('.m4a') || lower.endsWith('.aac')) return 'audio/mp4';
+  if (lower.endsWith('.m4a') || lower.endsWith('.mp4a') || lower.endsWith('.aac')) return 'audio/mp4';
   if (lower.endsWith('.wav')) return 'audio/wav';
   if (lower.endsWith('.webm')) return 'audio/webm';
   if (lower.endsWith('.flac')) return 'audio/flac';
   if (lower.endsWith('.wma')) return 'audio/x-ms-wma';
+  if (lower.endsWith('.amr')) return 'audio/amr';
+  if (lower.endsWith('.3gp') || lower.endsWith('.3gpp')) return 'audio/3gpp';
+  if (lower.endsWith('.caf')) return 'audio/x-caf';
+  if (lower.endsWith('.aiff') || lower.endsWith('.aif')) return 'audio/aiff';
   return rawType || 'audio/mpeg';
 }
 
@@ -122,16 +128,29 @@ function stemOf(name: string): string {
   return base.replace(/\.[^.]+$/, '');
 }
 
+function stripUploadTimestampPrefix(s: string): string {
+  return s.replace(/^\d{13}_/, '');
+}
+
 function normalizeAudioKey(name: string): string {
-  return stemOf(name)
+  return stripUploadTimestampPrefix(stemOf(name))
+    .normalize('NFKC')
     .toLowerCase()
-    .replace(/[\s_.-]+/g, '')
+    .replace(/[\s_.\-()[\]{}'"`~@#$%^&+=,;!]+/g, '')
     .trim();
+}
+
+function tokenizeAudioName(name: string): string[] {
+  return stripUploadTimestampPrefix(stemOf(name))
+    .normalize('NFKC')
+    .toLowerCase()
+    .split(/[^a-z0-9\u0590-\u05ff\u0600-\u06ff]+/i)
+    .filter((tok) => tok.length >= 2 && !/^(rec|audio|clip|file|mp3|wav|m4a|opus|ogg)$/.test(tok));
 }
 
 function extractWaMediaToken(text: string): string {
   const m = WA_MEDIA_ID_RE.exec(text || '');
-  return m ? m[1].toUpperCase() : '';
+  return m ? m[1].toUpperCase().replace(/\s+/g, '_') : '';
 }
 
 export type ChatDateOrder = 'mdy' | 'dmy';
@@ -142,6 +161,8 @@ export interface ParsedWhatsAppMeta {
   isMediaOmitted: boolean;
   omittedKind?: 'audio' | 'image' | 'video' | 'sticker' | 'gif' | 'document' | 'media';
   isDeleted: boolean;
+  isNonAudioAttachment?: boolean;
+  nonAudioKind?: 'sticker' | 'image' | 'video' | 'document' | 'file';
   systemNotice?: string;
 }
 
@@ -149,19 +170,38 @@ const BIDI_MARKS_RE = /[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 const WA_MSG_LINE_RE =
   /^\[?(\d{1,4}[./-]\d{1,2}[./-]\d{2,4}),?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]?\s*(?:[-–—]\s*)?([^:]{1,80}):\s*(.*)$/i;
 const WA_ATTACH_AUDIO_RE =
-  /([A-Za-z0-9_\u0590-\u05ff .()-]+\.(?:opus|ogg|mp3|m4a|wav|webm|aac|flac|wma))/gi;
+  /(?:<\s*attached:\s*([^<>\r\n]+\.(?:opus|ogg|oga|mp3|m4a|mp4a|wav|webm|aac|flac|wma|amr|3gp|3gpp|caf|aiff|aif))\s*>|([^\r\n<>:*?"|]+\.(?:opus|ogg|oga|mp3|m4a|mp4a|wav|webm|aac|flac|wma|amr|3gp|3gpp|caf|aiff|aif))(?:\s*(?:\(file attached\)|\(קובץ מצורף\)))?)/gi;
+
+const WA_NON_AUDIO_ATTACH_LINE_RE =
+  /^\s*(?:<\s*attached:\s*([^<>\r\n]+\.(?:webp|jpg|jpeg|png|gif|heic|heif|bmp|svg|mp4|mov|mkv|avi|3g2|pdf|docx?|xlsx?|pptx?|vcf|zip|rar|7z|csv|txt))\s*>|([^\r\n<>:*?"|]+\.(?:webp|jpg|jpeg|png|gif|heic|heif|bmp|svg|mp4|mov|mkv|avi|3g2|pdf|docx?|xlsx?|pptx?|vcf|zip|rar|7z|csv|txt))\s*(?:\(file attached\)|\(קובץ מצורף\))|STK-\d{8}-WA\d+\.[a-z0-9]+(?:\s*(?:\(file attached\)|\(קובץ מצורף\)))?|IMG-\d{8}-WA\d+\.[a-z0-9]+(?:\s*(?:\(file attached\)|\(קובץ מצורף\)))?|VID-\d{8}-WA\d+\.[a-z0-9]+(?:\s*(?:\(file attached\)|\(קובץ מצורף\)))?)\s*$/i;
+
+const WA_NON_AUDIO_ATTACH_INLINE_RE =
+  /(?:<\s*attached:\s*[^<>\r\n]+\.(?:webp|jpg|jpeg|png|gif|heic|heif|bmp|svg|mp4|mov|mkv|avi|3g2|pdf|docx?|xlsx?|pptx?|vcf|zip|rar|7z|csv|txt)\s*>|(?:STK|IMG|VID|DOC)-\d{8}-WA\d+\.[a-z0-9]+\s*(?:\(file attached\)|\(קובץ מצורף\))?|\S+\.(?:webp|jpg|jpeg|png|gif|heic|heif|mp4|mov|mkv|avi|pdf|docx?|xlsx?|vcf)\s*(?:\(file attached\)|\(קובץ מצורף\)))/gi;
 
 const WA_EDITED_RE = /\s*(?:<\s*(?:This message was edited|ההודעה הזו נערכה|הודעה זו נערכה)\s*>|\bThis message was edited\b)\s*/gi;
+const WA_GENERIC_SYSTEM_TAG_RE =
+  /\s*<\s*(?:This message was edited|ההודעה הזו נערכה|הודעה זו נערכה|Media omitted|המדיה לא נכללה|מדיה הושמטה|This message was deleted|You deleted this message|הודעה זו נמחקה|מחקת הודעה זו|attached:[^<>]+)\s*>\s*/gi;
 const WA_MEDIA_OMITTED_RE =
   /^\s*(?:<\s*(?:Media omitted|המדיה לא נכללה|מדיה הושמטה)\s*>|(?:image|video|audio|sticker|GIF|document|Contact card)\s+omitted|(?:האודיו|התמונה|הסרטון|מדבקה|מסמך|איש קשר)\s+(?:הושמט|הושמטה|לא נכלל|לא נכללה))\s*$/i;
 const WA_MEDIA_OMITTED_INLINE_RE =
   /\s*(?:<\s*(?:Media omitted|המדיה לא נכללה|מדיה הושמטה)\s*>|\b(?:image|video|audio|sticker|GIF|document|Contact card)\s+omitted\b|(?:האודיו|התמונה|הסרטון|מדבקה|מסמך)\s+(?:הושמט|הושמטה))\s*/gi;
 const WA_DELETED_RE =
   /^\s*(?:<\s*)?(?:This message was deleted|You deleted this message|הודעה זו נמחקה|מחקת הודעה זו)(?:\s*>)?\.?\s*$/i;
+const WA_DELETED_INLINE_RE =
+  /(?:<\s*)?(?:This message was deleted|You deleted this message|הודעה זו נמחקה|מחקת הודעה זו)(?:\s*>)?\.?/gi;
 const WA_SYSTEM_NOTICE_RE =
   /^\s*(?:Waiting for this message(?:\. This may take a while\.?)?|ממתין להודעה זו\.?|Missed (?:voice|video|group voice|group video) call|שיחה קולית שלא נענתה|שיחת וידאו שלא נענתה|Messages and calls are end-to-end encrypted.*|הודעות ושיחות מוצפנות מקצה לקצה.*|null)\s*$/i;
 const WA_ATTACHED_NOISE_RE =
-  /(?:<\s*attached:\s*[^>]+>|\S+\.(?:opus|ogg|mp3|m4a|wav|webm|aac|flac|wma)\s*(?:\(file attached\)|\(קובץ מצורף\))?|\(file attached\)|\(קובץ מצורף\))/gi;
+  /(?:<\s*attached:\s*[^>]+>|[^\r\n<>:*?"|]+\.(?:opus|ogg|oga|mp3|m4a|mp4a|wav|webm|aac|flac|wma|amr|3gp|3gpp|caf|aiff|aif)\s*(?:\(file attached\)|\(קובץ מצורף\))?|\(file attached\)|\(קובץ מצורף\))/gi;
+
+function detectNonAudioKind(snippet: string): NonNullable<ParsedWhatsAppMeta['nonAudioKind']> {
+  const low = snippet.toLowerCase();
+  if (low.includes('stk-') || low.includes('.webp')) return 'sticker';
+  if (low.includes('img-') || /\.(jpg|jpeg|png|gif|heic|heif|bmp|svg)\b/.test(low)) return 'image';
+  if (low.includes('vid-') || /\.(mp4|mov|mkv|avi|3g2)\b/.test(low)) return 'video';
+  if (low.includes('doc-') || /\.(pdf|docx?|xlsx?|pptx?|vcf|zip|rar|7z|csv|txt)\b/.test(low)) return 'document';
+  return 'file';
+}
 
 export function parseWhatsAppMessageMeta(rawText?: string, hasAudioCard = false): ParsedWhatsAppMeta {
   const cleaned = (rawText || '').replace(BIDI_MARKS_RE, '').trim();
@@ -179,6 +219,33 @@ export function parseWhatsAppMessageMeta(rawText?: string, hasAudioCard = false)
     return { displayText: '', edited, isMediaOmitted: false, isDeleted: true };
   }
 
+  let isNonAudioAttachment = false;
+  let nonAudioKind: ParsedWhatsAppMeta['nonAudioKind'];
+
+  // Strip sticker & non-audio (file attached) / <attached: ...> lines cleanly
+  if (WA_NON_AUDIO_ATTACH_LINE_RE.test(text)) {
+    isNonAudioAttachment = true;
+    nonAudioKind = detectNonAudioKind(text);
+    text = '';
+  } else {
+    const rawLines = text.split('\n');
+    const keptLines: string[] = [];
+    for (const ln of rawLines) {
+      const trimmedLn = ln.trim();
+      if (!trimmedLn) continue;
+      if (WA_NON_AUDIO_ATTACH_LINE_RE.test(trimmedLn)) {
+        isNonAudioAttachment = true;
+        if (!nonAudioKind) nonAudioKind = detectNonAudioKind(trimmedLn);
+        continue;
+      }
+      if (WA_DELETED_RE.test(trimmedLn)) {
+        continue;
+      }
+      keptLines.push(ln);
+    }
+    text = keptLines.join('\n').trim();
+  }
+
   let isMediaOmitted = false;
   let omittedKind: ParsedWhatsAppMeta['omittedKind'];
 
@@ -193,11 +260,11 @@ export function parseWhatsAppMessageMeta(rawText?: string, hasAudioCard = false)
     return 'media';
   };
 
-  if (WA_MEDIA_OMITTED_RE.test(text)) {
+  if (text && WA_MEDIA_OMITTED_RE.test(text)) {
     isMediaOmitted = true;
     omittedKind = detectKind(text);
     text = '';
-  } else if (WA_MEDIA_OMITTED_INLINE_RE.test(text)) {
+  } else if (text && WA_MEDIA_OMITTED_INLINE_RE.test(text)) {
     WA_MEDIA_OMITTED_INLINE_RE.lastIndex = 0;
     isMediaOmitted = true;
     text = text
@@ -216,6 +283,8 @@ export function parseWhatsAppMessageMeta(rawText?: string, hasAudioCard = false)
       isMediaOmitted: isMediaOmitted || text.toLowerCase() === 'null',
       omittedKind: omittedKind || (text.toLowerCase() === 'null' ? 'media' : undefined),
       isDeleted: false,
+      isNonAudioAttachment,
+      nonAudioKind,
       systemNotice: notice,
     };
   }
@@ -224,13 +293,78 @@ export function parseWhatsAppMessageMeta(rawText?: string, hasAudioCard = false)
     text = text.replace(WA_ATTACHED_NOISE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
   }
 
+  // Strip any remaining WhatsApp angle-bracket system markers like <This message was edited>
+  if (text) {
+    text = text.replace(WA_GENERIC_SYSTEM_TAG_RE, ' ').replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
   return {
     displayText: text,
     edited,
     isMediaOmitted,
     omittedKind,
     isDeleted: false,
+    isNonAudioAttachment: isNonAudioAttachment || undefined,
+    nonAudioKind,
   };
+}
+
+/**
+ * Clean segment context / notes strings (both on import and on display):
+ * removes `<This message was edited>`, `<Media omitted>`, generic `<...>` WhatsApp system tags,
+ * `Speaker: You deleted this message` stubs, and sticker/non-audio `(file attached)` lines.
+ * Returns empty string if no meaningful context remains.
+ */
+export function sanitizeSegmentContextNotes(raw?: string): string {
+  if (!raw || !raw.trim()) return '';
+  const noBidi = raw.replace(BIDI_MARKS_RE, '');
+  const lines = noBidi.split(/\r?\n/);
+  const cleanedLines: string[] = [];
+
+  for (const rawLine of lines) {
+    let line = rawLine
+      .replace(WA_GENERIC_SYSTEM_TAG_RE, ' ')
+      .replace(/<\s*[^<>]{2,64}\s*>/g, (match) => {
+        // Strip WhatsApp angle-bracket system notices (e.g. <This message was edited>, <Media omitted>, <attached:...>)
+        const inner = match.slice(1, -1).trim();
+        if (
+          /^(?:this message|you deleted|media|image|video|audio|sticker|attached:|edited|deleted|הודעה|ההודעה|מדיה|המדיה|קובץ)/i.test(
+            inner,
+          )
+        ) {
+          return ' ';
+        }
+        return match;
+      })
+      .replace(WA_NON_AUDIO_ATTACH_INLINE_RE, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (!line) continue;
+
+    // Split inline concatenated "Sender: message" segments if deleted stubs were joined onto one line
+    // Check if the entire line is a deleted stub or "Speaker: You deleted this message"
+    const speakerMatch = /^([^:]{1,80}):\s*(.*)$/.exec(line);
+    if (speakerMatch) {
+      const body = speakerMatch[2].trim();
+      if (!body || WA_DELETED_RE.test(body) || WA_MEDIA_OMITTED_RE.test(body) || WA_SYSTEM_NOTICE_RE.test(body)) {
+        continue;
+      }
+      // Also strip inline deleted-message phrases if another speaker clause follows
+      const strippedBody = body.replace(WA_DELETED_INLINE_RE, '').replace(/\s+/g, ' ').trim();
+      if (!strippedBody) continue;
+      line = `${speakerMatch[1].trim()}: ${strippedBody}`;
+    } else if (WA_DELETED_RE.test(line) || WA_MEDIA_OMITTED_RE.test(line) || WA_SYSTEM_NOTICE_RE.test(line)) {
+      continue;
+    } else {
+      line = line.replace(WA_DELETED_INLINE_RE, '').replace(/\s+/g, ' ').trim();
+      if (!line) continue;
+    }
+
+    cleanedLines.push(line);
+  }
+
+  return cleanedLines.join('\n').trim();
 }
 
 export function extractAudioIsoDate(filename?: string): { isoDate: string; seq: number } | null {
@@ -238,6 +372,16 @@ export function extractAudioIsoDate(filename?: string): { isoDate: string; seq: 
   const wa = /(?:PTT|AUD)-(\d{4})(\d{2})(\d{2})-WA(\d+)/i.exec(filename);
   if (wa) {
     return { isoDate: `${wa[1]}-${wa[2]}-${wa[3]}`, seq: parseInt(wa[4], 10) || 0 };
+  }
+  const iosWa = /AUDIO-(\d{4})-(\d{2})-(\d{2})-(\d{2})-(\d{2})-(\d{2})/i.exec(filename);
+  if (iosWa) {
+    const seq = parseInt(`${iosWa[4]}${iosWa[5]}${iosWa[6]}`, 10) || 0;
+    return { isoDate: `${iosWa[1]}-${iosWa[2]}-${iosWa[3]}`, seq };
+  }
+  const waAt = /WhatsApp Audio (\d{4})-(\d{2})-(\d{2}) at (\d{1,2})[.:](\d{2})[.:](\d{2})/i.exec(filename);
+  if (waAt) {
+    const seq = parseInt(`${waAt[4].padStart(2, '0')}${waAt[5]}${waAt[6]}`, 10) || 0;
+    return { isoDate: `${waAt[1]}-${waAt[2]}-${waAt[3]}`, seq };
   }
   const iso = /(\d{4})[-_.](\d{2})[-_.](\d{2})/.exec(filename);
   if (iso) {
@@ -357,9 +501,9 @@ function normalizeTimeHHMM(timeStr?: string): string {
 }
 
 export function extractMonthKey(filename: string, dateStr?: string, order: ChatDateOrder = 'dmy'): string {
-  // 1. WhatsApp PTT/AUD filename: PTT-YYYYMMDD-WA####
-  const waDate = /(?:PTT|AUD)-(\d{4})(\d{2})\d{2}-WA/i.exec(filename || '');
-  if (waDate) return `${waDate[1]}-${waDate[2]}`;
+  // 1. WhatsApp PTT/AUD or iOS AUDIO filename
+  const audioIso = extractAudioIsoDate(filename);
+  if (audioIso) return audioIso.isoDate.slice(0, 7);
 
   // 2. Full parsed date (respecting detected MDY/DMY order)
   const parsed = parseChatIsoDate(dateStr || '', order);
@@ -419,7 +563,8 @@ export function parseWhatsAppChatMessages(rawText: string): WhatsAppMessage[] {
   for (const e of rawEntries) {
     WA_ATTACH_AUDIO_RE.lastIndex = 0;
     const match = WA_ATTACH_AUDIO_RE.exec(e.body);
-    if (match) audioHints.push(basenameOf(match[1]));
+    const matchedName = match ? (match[1] || match[2] || '').trim() : '';
+    if (matchedName) audioHints.push(basenameOf(matchedName));
   }
   const dateOrder = detectChatDateOrder(
     rawEntries.map((e) => e.dateStr),
@@ -450,14 +595,15 @@ export function parseWhatsAppChatMessages(rawText: string): WhatsAppMessage[] {
   for (const msg of parsed) {
     WA_ATTACH_AUDIO_RE.lastIndex = 0;
     const match = WA_ATTACH_AUDIO_RE.exec(msg.text);
-    if (match) {
-      msg.audioFilename = basenameOf(match[1]);
+    const matchedName = match ? (match[1] || match[2] || '').trim() : '';
+    if (matchedName) {
+      msg.audioFilename = basenameOf(matchedName);
       if (msg.month === 'undated') {
         msg.month = extractMonthKey(msg.audioFilename, msg.date, dateOrder);
       }
       if (!msg.year) {
-        const ym = /(?:PTT|AUD)-(\d{4})\d{4}-WA/i.exec(msg.audioFilename);
-        if (ym) msg.year = parseInt(ym[1], 10);
+        const audioIso = extractAudioIsoDate(msg.audioFilename);
+        if (audioIso) msg.year = parseInt(audioIso.isoDate.slice(0, 4), 10);
       }
     }
   }
@@ -1311,6 +1457,47 @@ class LocalStudioStore {
       createdAt: new Date().toISOString(),
     });
     this.state.attestations = [record, ...this.state.attestations.filter((a) => a.id !== record.id)];
+
+    // Single Source of Truth: immediately sync saved cut bounds into its parent transcript segment's word stamps
+    if (record.recordingId) {
+      const recIdx = this.state.transcripts.findIndex((t) => t.id === record.recordingId);
+      if (recIdx >= 0) {
+        const rec = this.state.transcripts[recIdx];
+        const targetSegIdx = record.segmentId
+          ? rec.segments.findIndex((s) => s.id === record.segmentId)
+          : rec.segments.length === 1
+            ? 0
+            : rec.segments.findIndex(
+                (s) =>
+                  typeof s.start === 'number' &&
+                  typeof s.end === 'number' &&
+                  record.startSec >= s.start - 0.5 &&
+                  record.endSec <= s.end + 0.5,
+              );
+        if (targetSegIdx >= 0) {
+          const seg = rec.segments[targetSegIdx];
+          if (seg.ld && seg.ld.trim()) {
+            const segCuts = this.state.attestations.filter(
+              (a) =>
+                a.recordingId === rec.id &&
+                (!a.segmentId || a.segmentId === seg.id),
+            );
+            const resolved = resolveSegmentWordStamps(seg, segCuts);
+            if (resolved.length > 0) {
+              const nextSeg: TranscriptSegment = {
+                ...seg,
+                words: resolved.map(({ word, start, end }) => ({ word, start, end })),
+              };
+              const nextSegs = rec.segments.map((s, i) => (i === targetSegIdx ? nextSeg : s));
+              this.state.transcripts = this.state.transcripts.map((t, i) =>
+                i === recIdx ? { ...t, segments: nextSegs } : t,
+              );
+            }
+          }
+        }
+      }
+    }
+
     this.syncSpeakersFromCorpus();
     this.state.dirtyCount++;
     await this.persist();
@@ -1459,7 +1646,11 @@ class LocalStudioStore {
     return out;
   }
 
-  hasSegmentAudioInSet(seg: TranscriptSegment, audioSet: Set<string>): boolean {
+  hasSegmentAudioInSet(
+    seg: TranscriptSegment,
+    audioSet: Set<string>,
+    parentRec?: TranscriptRecording,
+  ): boolean {
     if (seg.driveFileId) return true;
     if (seg.audio_url && (seg.audio_url.startsWith('blob:') || seg.audio_url.startsWith('http'))) return true;
     const candidates = getSegmentAudioCandidates(seg);
@@ -1473,6 +1664,29 @@ class LocalStudioStore {
       const wa = extractWaMediaToken(c);
       if (wa && audioSet.has(`wa:${wa}`)) return true;
     }
+    // For time-range segments inside a long recording, inherit the parent recording's audio readiness
+    if (parentRec && !isMultiClipRecording(parentRec)) {
+      if (parentRec.driveFileId) return true;
+      if (parentRec.audio_url && (parentRec.audio_url.startsWith('blob:') || parentRec.audio_url.startsWith('http'))) {
+        return true;
+      }
+      const recCands = [
+        parentRec.local_filename,
+        parentRec.audio_url ? basenameOf(parentRec.audio_url) : '',
+        parentRec.id,
+        parentRec.title,
+      ].filter(Boolean) as string[];
+      for (const c of recCands) {
+        const base = basenameOf(c);
+        if (audioSet.has(c) || audioSet.has(c.toLowerCase()) || audioSet.has(base) || audioSet.has(base.toLowerCase())) {
+          return true;
+        }
+        const norm = normalizeAudioKey(c);
+        if (norm && audioSet.has(`stem:${norm}`)) return true;
+        const wa = extractWaMediaToken(c);
+        if (wa && audioSet.has(`wa:${wa}`)) return true;
+      }
+    }
     return false;
   }
 
@@ -1484,7 +1698,7 @@ class LocalStudioStore {
       const hasOwn = getSegmentAudioCandidates(s).length > 0 || Boolean(s.driveFileId);
       if (!hasOwn) continue;
       total++;
-      if (this.hasSegmentAudioInSet(s, audioSet)) ready++;
+      if (this.hasSegmentAudioInSet(s, audioSet, rec)) ready++;
     }
     return { ready, total };
   }
@@ -1493,7 +1707,10 @@ class LocalStudioStore {
     if (rec.driveFileId) return true;
     const candidates = [rec.local_filename, rec.audio_url ? basenameOf(rec.audio_url) : '', rec.id, rec.title].filter(Boolean) as string[];
     for (const c of candidates) {
-      if (audioSet.has(c) || audioSet.has(c.toLowerCase())) return true;
+      const base = basenameOf(c);
+      if (audioSet.has(c) || audioSet.has(c.toLowerCase()) || audioSet.has(base) || audioSet.has(base.toLowerCase())) {
+        return true;
+      }
       const norm = normalizeAudioKey(c);
       if (norm && audioSet.has(`stem:${norm}`)) return true;
       const wa = extractWaMediaToken(c);
@@ -1519,7 +1736,7 @@ class LocalStudioStore {
     });
     if (exactIdx >= 0) return exactIdx;
 
-    // 2. WhatsApp PTT/AUD token match
+    // 2. WhatsApp PTT/AUD/iOS AUDIO token match
     if (waToken) {
       const waIdx = this.state.transcripts.findIndex((t) => {
         return (
@@ -1535,10 +1752,39 @@ class LocalStudioStore {
     // 3. Normalized stem match against local_filename, audio_url, id, or title
     if (norm && norm.length >= 2) {
       const stemIdx = this.state.transcripts.findIndex((t) => {
+        if (isMultiClipRecording(t)) return false;
         const candidates = [t.local_filename, t.audio_url, t.id, t.title].filter(Boolean) as string[];
-        return candidates.some((c) => normalizeAudioKey(c) === norm);
+        return candidates.some((c) => {
+          const cn = normalizeAudioKey(c);
+          return Boolean(cn && (cn === norm || (cn.length >= 6 && norm.length >= 6 && (cn.includes(norm) || norm.includes(cn)))));
+        });
       });
       if (stemIdx >= 0) return stemIdx;
+    }
+
+    // 4. Token-overlap match for uploaded long recordings (e.g. "202405_Grandma_Interview.mp3" <-> "Grandma Interview 2024-05")
+    const fileTokens = tokenizeAudioName(base);
+    if (fileTokens.length >= 2 && !waToken) {
+      const fileTokSet = new Set(fileTokens);
+      let bestIdx = -1;
+      let bestScore = 0;
+      for (let i = 0; i < this.state.transcripts.length; i++) {
+        const t = this.state.transcripts[i];
+        if (isMultiClipRecording(t)) continue;
+        const recTokens = tokenizeAudioName(`${t.local_filename || ''} ${t.title || ''} ${t.id || ''}`);
+        if (recTokens.length < 2) continue;
+        const uniqRec = new Set(recTokens);
+        let hits = 0;
+        for (const tok of fileTokSet) {
+          if (uniqRec.has(tok)) hits++;
+        }
+        const ratio = hits / Math.min(fileTokSet.size, uniqRec.size);
+        if (hits >= 2 && ratio >= 0.7 && hits > bestScore) {
+          bestScore = hits;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx >= 0) return bestIdx;
     }
 
     return -1;
@@ -1801,14 +2047,34 @@ class LocalStudioStore {
     }
     this.audioUrlCache.set(filename, URL.createObjectURL(blob));
 
+    const prevRec = this.state.transcripts[idx];
+    const isLongRec = !isMultiClipRecording(prevRec);
+    // For long recordings whose segments represent time ranges inside one audio file,
+    // clear stale/identical per-segment filename pointers so every segment resolves directly to the linked file.
+    const nextSegments = isLongRec
+      ? (prevRec.segments || []).map((seg) => {
+          const ownFile = seg.local_filename || seg.audio_file;
+          if (ownFile && (ownFile === prevRec.local_filename || normalizeAudioKey(ownFile) === normalizeAudioKey(filename))) {
+            return {
+              ...seg,
+              local_filename: undefined,
+              audio_file: undefined,
+              audio_url: undefined,
+            };
+          }
+          return seg;
+        })
+      : prevRec.segments;
+
     const updated: TranscriptRecording = {
-      ...this.state.transcripts[idx],
+      ...prevRec,
       local_filename: filename,
       audio_url: `local_audio:${filename}`,
+      segments: nextSegments,
     };
     this.state.transcripts[idx] = updated;
     for (const att of this.state.attestations) {
-      if (att.recordingId === recordingId) {
+      if (att.recordingId === recordingId && (isLongRec || !att.audioFilename)) {
         att.audioFilename = filename;
         att.audioUrl = `local_audio:${filename}`;
       }
@@ -1956,6 +2222,47 @@ class LocalStudioStore {
     return { count: all.length, bytes, pendingCount };
   }
 
+  private findDriveAudioEntry(ref: { audioUrl?: string; filename?: string; driveFileId?: string }): {
+    fileId: string;
+    name: string;
+  } | null {
+    if (ref.driveFileId) {
+      const fname = ref.filename || basenameOf(ref.audioUrl || '') || `drive_${ref.driveFileId}.webm`;
+      return { fileId: ref.driveFileId, name: fname };
+    }
+    const index = this.state.driveAudioIndex || {};
+    const keys = Object.keys(index);
+    if (!keys.length) return null;
+
+    const rawCandidates = [
+      ref.filename,
+      ref.audioUrl?.startsWith('local_audio:') ? ref.audioUrl.slice(12) : basenameOf(ref.audioUrl || ''),
+    ].filter(Boolean) as string[];
+
+    for (const cand of rawCandidates) {
+      const exact = index[cand] || index[basenameOf(cand)];
+      if (exact?.fileId) return { fileId: exact.fileId, name: exact.name || cand };
+    }
+
+    for (const cand of rawCandidates) {
+      const lower = basenameOf(cand).toLowerCase();
+      const norm = normalizeAudioKey(cand);
+      const wa = extractWaMediaToken(cand);
+      const matchedKey = keys.find((k) => {
+        const kb = basenameOf(k).toLowerCase();
+        if (kb === lower) return true;
+        if (wa && extractWaMediaToken(k) === wa) return true;
+        if (norm && norm.length >= 2 && normalizeAudioKey(k) === norm) return true;
+        return false;
+      });
+      if (matchedKey && index[matchedKey]?.fileId) {
+        return { fileId: index[matchedKey].fileId, name: index[matchedKey].name || matchedKey };
+      }
+    }
+
+    return null;
+  }
+
   private async lookupAudioRecord(ref: { audioUrl?: string; filename?: string; driveFileId?: string }): Promise<LocalAudioRecord | null> {
     const rawCandidates = [
       ref.filename,
@@ -1965,18 +2272,23 @@ class LocalStudioStore {
     for (const cand of rawCandidates) {
       const exact = await idbGet<LocalAudioRecord>(STORE_AUDIO, cand);
       if (exact?.blob) return exact;
+      const base = basenameOf(cand);
+      if (base && base !== cand) {
+        const byBase = await idbGet<LocalAudioRecord>(STORE_AUDIO, base);
+        if (byBase?.blob) return byBase;
+      }
     }
 
-    // Fallback: match case-insensitively, by stem, or by WhatsApp PTT/AUD token across stored keys
+    // Fallback: match case-insensitively, by stem, or by WhatsApp PTT/AUD/iOS AUDIO token across stored keys
     if (rawCandidates.length > 0) {
       const allKeys = await idbGetAllKeys(STORE_AUDIO);
       for (const cand of rawCandidates) {
-        const lower = cand.toLowerCase();
+        const lower = basenameOf(cand).toLowerCase();
         const norm = normalizeAudioKey(cand);
         const wa = extractWaMediaToken(cand);
         const matchedKey = allKeys.find(
           (k) =>
-            k.toLowerCase() === lower ||
+            basenameOf(k).toLowerCase() === lower ||
             (wa && extractWaMediaToken(k) === wa) ||
             (norm && norm.length >= 2 && normalizeAudioKey(k) === norm),
         );
@@ -1995,18 +2307,17 @@ class LocalStudioStore {
     if (local?.blob) {
       return { blob: local.blob, filename: local.filename };
     }
-    const fname = ref.filename || basenameOf(ref.audioUrl || '');
-    const driveId = ref.driveFileId || (fname ? this.state.driveAudioIndex[fname]?.fileId : undefined);
-    if (driveId) {
-      const blob = await downloadDriveAudioBlob(driveId);
-      const cacheKey = fname || `drive_${driveId}.webm`;
+    const driveHit = this.findDriveAudioEntry(ref);
+    if (driveHit?.fileId) {
+      const blob = await downloadDriveAudioBlob(driveHit.fileId);
+      const cacheKey = driveHit.name || `drive_${driveHit.fileId}.webm`;
       const { blob: normBlob, mimeType } = normalizeBlobForPlayback(blob, cacheKey);
       await idbPut(STORE_AUDIO, {
         filename: cacheKey,
         blob: normBlob,
         mimeType,
         bytes: normBlob.size,
-        driveFileId: driveId,
+        driveFileId: driveHit.fileId,
         dirty: false,
         updatedAt: new Date().toISOString(),
       } satisfies LocalAudioRecord);
@@ -2032,22 +2343,23 @@ class LocalStudioStore {
     }
 
     // Fall back to private Google Drive on-demand download (cached in IndexedDB for offline replay!)
-    const driveId = ref.driveFileId || (fname ? this.state.driveAudioIndex[fname]?.fileId : undefined);
-    if (driveId) {
-      const blob = await downloadDriveAudioBlob(driveId);
-      const cacheKey = fname || `drive_${driveId}.webm`;
+    const driveHit = this.findDriveAudioEntry(ref);
+    if (driveHit?.fileId) {
+      const blob = await downloadDriveAudioBlob(driveHit.fileId);
+      const cacheKey = driveHit.name || `drive_${driveHit.fileId}.webm`;
       const { blob: normBlob, mimeType } = normalizeBlobForPlayback(blob, cacheKey);
       await idbPut(STORE_AUDIO, {
         filename: cacheKey,
         blob: normBlob,
         mimeType,
         bytes: normBlob.size,
-        driveFileId: driveId,
+        driveFileId: driveHit.fileId,
         dirty: false,
         updatedAt: new Date().toISOString(),
       } satisfies LocalAudioRecord);
       const url = URL.createObjectURL(normBlob);
       this.audioUrlCache.set(cacheKey, url);
+      if (fname) this.audioUrlCache.set(fname, url);
       return url;
     }
 
@@ -2080,6 +2392,7 @@ class LocalStudioStore {
         mimeType: a.mimeType,
         bytes: a.bytes,
       }));
+    const lastSyncedTexts = (await idbGet<Record<string, string>>(STORE_WORKSPACE, 'drive_sync_baseline').catch(() => undefined)) || {};
     return {
       words: this.state.words,
       roots: this.state.roots,
@@ -2093,7 +2406,13 @@ class LocalStudioStore {
       whatsappMessages: this.state.whatsappMessages,
       pendingAudio,
       lastSyncedHashes: this.state.driveFileHashes || {},
+      lastSyncedTexts,
     };
+  }
+
+  async saveDriveBaselineTexts(texts: Record<string, string>) {
+    const existing = (await idbGet<Record<string, string>>(STORE_WORKSPACE, 'drive_sync_baseline').catch(() => undefined)) || {};
+    await idbPut(STORE_WORKSPACE, { ...existing, ...texts }, 'drive_sync_baseline').catch(() => {});
   }
 
   async markDriveSynced(result: {
@@ -2102,6 +2421,7 @@ class LocalStudioStore {
     syncedAt: string;
     uploadedAudio: Record<string, { fileId: string; name: string; mimeType: string; size: number }>;
     syncedFileHashes?: Record<string, string>;
+    syncedFileTexts?: Record<string, string>;
   }) {
     await this.ensureLoaded();
     this.state.driveFolderId = result.folderId;
@@ -2113,6 +2433,9 @@ class LocalStudioStore {
         ...(this.state.driveFileHashes || {}),
         ...result.syncedFileHashes,
       };
+    }
+    if (result.syncedFileTexts && Object.keys(result.syncedFileTexts).length > 0) {
+      await this.saveDriveBaselineTexts(result.syncedFileTexts);
     }
     this.state.dirtyCount = 0;
 
@@ -2177,7 +2500,14 @@ class LocalStudioStore {
     this.state.driveFolderId = res.folderId;
     this.state.driveFolderUrl = res.folderUrl;
     this.state.driveAudioIndex = res.audioIndex || {};
-    this.state.driveFileHashes = {};
+    const pulledHashes: Record<string, string> = {};
+    if (res.rawTexts) {
+      for (const [k, txt] of Object.entries(res.rawTexts)) {
+        pulledHashes[k] = hashDriveContent(txt);
+      }
+      await idbPut(STORE_WORKSPACE, res.rawTexts, 'drive_sync_baseline').catch(() => {});
+    }
+    this.state.driveFileHashes = pulledHashes;
     this.state.lastDriveSyncAt = new Date().toISOString();
     this.state.dirtyCount = 0;
     this.relinkWhatsAppMessagesToTranscripts(await idbGetAllKeys(STORE_AUDIO).catch(() => [] as string[]));
@@ -2194,6 +2524,7 @@ class LocalStudioStore {
     const branch = this.state.githubBranch;
     this.state = { ...emptyWorkspace(), githubRepo: repo, githubBranch: branch };
     await idbClear(STORE_AUDIO);
+    await idbPut(STORE_WORKSPACE, {}, 'drive_sync_baseline').catch(() => {});
     await this.persist();
     return { ok: true, clearedAudioFiles: stats.count, meta: this.getMeta() };
   }
@@ -4171,9 +4502,12 @@ class LocalStudioStore {
         const ctxLines: string[] = [];
         for (let k = Math.max(0, i - 2); k <= Math.min(parsedMsgs.length - 1, i + 2); k++) {
           if (k === i) continue;
-          const t = parsedMsgs[k].text.replace(/\s+/g, ' ').trim();
-          if (!t || /\.(opus|ogg|jpg|webp|mp4)\b/i.test(t) || t.includes('<Media omitted>')) continue;
-          ctxLines.push(`${parsedMsgs[k].sender}: ${t.slice(0, 160)}`);
+          const neighbor = parsedMsgs[k];
+          const meta = parseWhatsAppMessageMeta(neighbor.text, Boolean(neighbor.audioFilename));
+          if (meta.isDeleted || meta.isNonAudioAttachment || meta.systemNotice) continue;
+          const t = meta.displayText.replace(/\s+/g, ' ').trim();
+          if (!t || isAudioFilename(t)) continue;
+          ctxLines.push(`${neighbor.sender}: ${t.slice(0, 160)}`);
         }
         const metaObj = {
           sender: msg.sender,

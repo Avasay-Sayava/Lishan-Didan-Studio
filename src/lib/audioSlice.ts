@@ -77,13 +77,72 @@ export async function decodeAudioBlobCached(blob: Blob, filename: string): Promi
 
 export const DEFAULT_CUT_PAD_BEFORE_SEC = 0.045; // 45ms natural breath lead-in before word onset a
 export const DEFAULT_CUT_PAD_AFTER_SEC = 0.065; // 65ms natural release decay after word offset b
+export const EXACT_CUT_STORAGE_KEY = 'naghada_exact_cut_playback';
+
+export function getExactCutPlaybackPref(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(EXACT_CUT_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setExactCutPlaybackPref(exact: boolean): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(EXACT_CUT_STORAGE_KEY, exact ? '1' : '0');
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Extract normalized [0..1] amplitude peaks for a time slice [startSec..endSec] of a decoded AudioBuffer.
+ * Fast enough to re-run interactively on zoom/pan at 60fps.
+ */
+export function extractWaveformPeaks(
+  sourceBuffer: AudioBuffer,
+  startSec: number,
+  endSec: number,
+  barCount = 240,
+): Float32Array {
+  const count = Math.max(8, Math.min(2048, Math.floor(barCount)));
+  const out = new Float32Array(count);
+  const ch = sourceBuffer.getChannelData(0);
+  if (!ch || ch.length === 0) return out;
+  const sr = sourceBuffer.sampleRate;
+  const s0 = Math.max(0, Math.min(ch.length - 1, Math.floor(Math.max(0, startSec) * sr)));
+  const s1 = Math.max(s0 + 1, Math.min(ch.length, Math.ceil(Math.min(sourceBuffer.duration, endSec) * sr)));
+  const span = Math.max(1, s1 - s0);
+  const samplesPerBar = span / count;
+
+  let maxPeak = 0.001;
+  for (let i = 0; i < count; i++) {
+    const a = s0 + Math.floor(i * samplesPerBar);
+    const b = Math.min(s1, Math.max(a + 1, s0 + Math.floor((i + 1) * samplesPerBar)));
+    const stride = Math.max(1, Math.floor((b - a) / 64));
+    let peak = 0;
+    for (let j = a; j < b; j += stride) {
+      const v = Math.abs(ch[j]);
+      if (v > peak) peak = v;
+    }
+    out[i] = peak;
+    if (peak > maxPeak) maxPeak = peak;
+  }
+  const inv = 1 / maxPeak;
+  for (let i = 0; i < count; i++) {
+    out[i] = Math.max(0.03, out[i] * inv);
+  }
+  return out;
+}
 
 /**
  * Precompute and cache a sample-accurate buffered AudioBuffer for an exact word cut [startSec..endSec].
- * Buffers slightly before startSec (default 45ms) and slightly after endSec (default 65ms)
- * and shapes smooth cosine fade-in / fade-out ramps across those outer cushion margins so
- * [startSec..endSec] itself plays at 100% natural fullness without sounding abruptly cut off
- * and without bleeding into neighboring words.
+ * - In Padded mode (default): buffers 45ms before startSec and 65ms after endSec with smooth outside-word
+ *   cosine fades so isolated words sound completely natural.
+ * - In Exact mode (exact: true or padBeforeSec=0 & padAfterSec=0): 0ms widening outside [startSec..endSec],
+ *   with only a 2ms anti-click micro-taper strictly inside the cut bounds for precise manual boundary auditing.
  */
 export function precomputeCutAudioBuffer(
   sourceBuffer: AudioBuffer,
@@ -93,6 +152,7 @@ export function precomputeCutAudioBuffer(
   opts?: {
     padBeforeSec?: number;
     padAfterSec?: number;
+    exact?: boolean;
   },
 ): {
   buffer: AudioBuffer;
@@ -108,8 +168,9 @@ export function precomputeCutAudioBuffer(
     wordStart + 0.04,
     Math.min(sourceBuffer.duration, Number.isFinite(endSec) ? endSec : wordStart + 0.8),
   );
-  const padBefore = Math.max(0, opts?.padBeforeSec ?? DEFAULT_CUT_PAD_BEFORE_SEC);
-  const padAfter = Math.max(0, opts?.padAfterSec ?? DEFAULT_CUT_PAD_AFTER_SEC);
+  const useExact = opts?.exact ?? getExactCutPlaybackPref();
+  const padBefore = Math.max(0, opts?.padBeforeSec ?? (useExact ? 0 : DEFAULT_CUT_PAD_BEFORE_SEC));
+  const padAfter = Math.max(0, opts?.padAfterSec ?? (useExact ? 0 : DEFAULT_CUT_PAD_AFTER_SEC));
 
   const bufStart = Math.max(0, wordStart - padBefore);
   const bufEnd = Math.min(sourceBuffer.duration, wordEnd + padAfter);
@@ -139,18 +200,19 @@ export function precomputeCutAudioBuffer(
   const ctx = getSharedAudioContext();
   const trimmed = ctx.createBuffer(sourceBuffer.numberOfChannels, frameCount, sr);
 
-  // Shape smooth fade-in across the pre-word cushion (reaching full 1.0 right before wordStart)
-  // and smooth fade-out across the post-word cushion (holding 10ms after wordEnd, then decaying naturally)
   const prePadSamples = Math.max(0, Math.round((wordStart - bufStart) * sr));
   const postPadSamples = Math.max(0, Math.round((bufEnd - wordEnd) * sr));
+  const isZeroPad = padBefore <= 0.0005 && padAfter <= 0.0005;
 
-  const fadeInSamples =
-    prePadSamples >= Math.floor(sr * 0.008)
+  const fadeInSamples = isZeroPad
+    ? Math.min(Math.floor(sr * 0.002), Math.floor(frameCount / 8))
+    : prePadSamples >= Math.floor(sr * 0.008)
       ? Math.min(Math.max(Math.floor(sr * 0.008), prePadSamples - Math.floor(sr * 0.006)), Math.floor(frameCount / 3))
       : Math.min(Math.floor(sr * 0.004), Math.floor(frameCount / 4));
 
-  const fadeOutSamples =
-    postPadSamples >= Math.floor(sr * 0.012)
+  const fadeOutSamples = isZeroPad
+    ? Math.min(Math.floor(sr * 0.002), Math.floor(frameCount / 8))
+    : postPadSamples >= Math.floor(sr * 0.012)
       ? Math.min(Math.max(Math.floor(sr * 0.012), postPadSamples - Math.floor(sr * 0.01)), Math.floor(frameCount / 2))
       : Math.min(Math.floor(sr * 0.006), Math.floor(frameCount / 3));
 
@@ -192,11 +254,12 @@ export async function prewarmCutAudio(
   filename: string,
   startSec: number,
   endSec: number,
+  exact?: boolean,
 ): Promise<void> {
   try {
     const full = await decodeAudioBlobCached(blob, filename);
     const key = `${filename}|${blob.size}|${blob.type}`;
-    precomputeCutAudioBuffer(full, key, startSec, endSec);
+    precomputeCutAudioBuffer(full, key, startSec, endSec, { exact });
   } catch {
     // Non-fatal; fallback playback handles unsupported codecs
   }
@@ -208,9 +271,8 @@ export interface ActiveCutPlaybackHandle {
 }
 
 /**
- * Play a precomputed cushioned audio cut via Web Audio AudioBufferSourceNode.
- * Buffers slightly before startSec and slightly after endSec with smooth outside-word fades
- * so exact word cuts sound completely natural while guaranteeing zero bleed into adjacent words.
+ * Play a precomputed audio cut via Web Audio AudioBufferSourceNode.
+ * Respects Exact (0ms widening) vs Padded (45ms/65ms cushion) mode globally or per call.
  */
 export async function playPrecomputedCut(opts: {
   blob: Blob;
@@ -219,6 +281,7 @@ export async function playPrecomputedCut(opts: {
   endSec: number;
   padBeforeSec?: number;
   padAfterSec?: number;
+  exact?: boolean;
   playbackRate?: number;
   loop?: boolean;
   onStart?: (info: { startSec: number; endSec: number; durationSec: number }) => void;
@@ -230,6 +293,7 @@ export async function playPrecomputedCut(opts: {
   const cut = precomputeCutAudioBuffer(full, sourceKey, opts.startSec, opts.endSec, {
     padBeforeSec: opts.padBeforeSec,
     padAfterSec: opts.padAfterSec,
+    exact: opts.exact,
   });
 
   const ctx = getSharedAudioContext();

@@ -23,6 +23,8 @@ export interface PlaySliceRequest {
 export interface AudioCutContextValue {
   attestations: Attestation[];
   activePlayback: ActiveAttestationPlayback | null;
+  exactCutPlayback: boolean;
+  setExactCutPlayback: (exact: boolean) => void;
   playAttestation: (att: Attestation) => void;
   playSlice: (req: PlaySliceRequest) => void;
   stopPlayback: () => void;
@@ -45,6 +47,8 @@ export interface AudioCutContextValue {
 const noopContext: AudioCutContextValue = {
   attestations: [],
   activePlayback: null,
+  exactCutPlayback: false,
+  setExactCutPlayback: () => {},
   playAttestation: () => {},
   playSlice: () => {},
   stopPlayback: () => {},
@@ -78,6 +82,8 @@ export function AudioCutProvider({
   words,
   roots,
   activePlayback,
+  exactCutPlayback,
+  setExactCutPlayback,
   playAttestation,
   playSlice,
   stopPlayback,
@@ -89,6 +95,8 @@ export function AudioCutProvider({
   words: WordEntry[];
   roots: RootEntry[];
   activePlayback: ActiveAttestationPlayback | null;
+  exactCutPlayback: boolean;
+  setExactCutPlayback: (exact: boolean) => void;
   playAttestation: (att: Attestation) => void;
   playSlice: (req: PlaySliceRequest) => void;
   stopPlayback: () => void;
@@ -241,6 +249,8 @@ export function AudioCutProvider({
     return {
       attestations,
       activePlayback,
+      exactCutPlayback,
+      setExactCutPlayback,
       playAttestation,
       playSlice,
       stopPlayback,
@@ -252,7 +262,7 @@ export function AudioCutProvider({
       getCutsForSegment,
       findExistingCutForSlot,
     };
-  }, [attestations, words, roots, activePlayback, playAttestation, playSlice, stopPlayback, openWordClipAligner, deleteAttestation]);
+  }, [attestations, words, roots, activePlayback, exactCutPlayback, setExactCutPlayback, playAttestation, playSlice, stopPlayback, openWordClipAligner, deleteAttestation]);
 
   return <AudioCutContext.Provider value={value}>{children}</AudioCutContext.Provider>;
 }

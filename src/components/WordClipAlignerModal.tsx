@@ -3,9 +3,6 @@ import {
   Check,
   Link2,
   Loader2,
-  Pause,
-  Play,
-  Repeat,
   Scissors,
   Search,
   Sparkles,
@@ -22,7 +19,7 @@ import type {
   WordBoundaryMatch,
   WordEntry,
 } from '../../shared/types';
-import { foldForSearch } from '../../server/yaml';
+import { foldForSearch, stripNuclearStress } from '../../server/yaml';
 import { api, resolvePlayableAudio } from '../lib/api';
 import {
   decodeAudioBlobCached,
@@ -30,6 +27,10 @@ import {
   refineWordCutToAudioBuffer,
   type ActiveCutPlaybackHandle,
 } from '../lib/audioSlice';
+import { useAudioCuts } from '../lib/audioCutContext';
+import { resolveSegmentWordStamps } from '../lib/wordStampSync';
+import { InteractiveWaveformTimeline } from './InteractiveWaveformTimeline';
+import { isAbortError } from '../lib/requestTracker';
 
 export interface WordClipAlignerInitial {
   attestation?: Attestation;
@@ -92,47 +93,6 @@ function fmtSec(v: number): string {
   return `${v.toFixed(2)}s`;
 }
 
-function generateFallbackPeaks(seedText: string, count = 160): number[] {
-  let hash = 2166136261;
-  for (let i = 0; i < seedText.length; i++) {
-    hash ^= seedText.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const peaks: number[] = [];
-  for (let i = 0; i < count; i++) {
-    hash = Math.imul(hash ^ (i * 2654435761), 1597334677);
-    const n = ((hash >>> 0) % 1000) / 1000;
-    const envelope = Math.sin((i / count) * Math.PI);
-    peaks.push(Math.max(0.12, Math.min(0.95, 0.18 + n * 0.72 * (0.45 + 0.55 * envelope))));
-  }
-  return peaks;
-}
-
-async function decodePeaksFromBlob(blob: Blob, filename: string, barCount = 160): Promise<number[] | null> {
-  try {
-    const audioBuf = await decodeAudioBlobCached(blob, filename);
-    const ch = audioBuf.getChannelData(0);
-    if (!ch || ch.length === 0) return null;
-    const step = Math.max(1, Math.floor(ch.length / barCount));
-    const peaks: number[] = [];
-    let maxPeak = 0.001;
-    for (let i = 0; i < barCount; i++) {
-      const start = i * step;
-      const end = Math.min(ch.length, start + step);
-      let peak = 0;
-      for (let j = start; j < end; j += Math.max(1, Math.floor((end - start) / 64))) {
-        const abs = Math.abs(ch[j]);
-        if (abs > peak) peak = abs;
-      }
-      peaks.push(peak);
-      if (peak > maxPeak) maxPeak = peak;
-    }
-    return peaks.map((p) => Math.max(0.06, p / maxPeak));
-  } catch {
-    return null;
-  }
-}
-
 export function WordClipAlignerModal({
   open,
   onClose,
@@ -145,13 +105,13 @@ export function WordClipAlignerModal({
   onSaved,
   onNotify,
 }: WordClipAlignerModalProps) {
+  const { exactCutPlayback } = useAudioCuts();
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const cutHandleRef = useRef<ActiveCutPlaybackHandle | null>(null);
   const audioBlobRef = useRef<{ blob: Blob; filename: string } | null>(null);
-  const dragModeRef = useRef<'start' | 'end' | 'move' | 'scrub' | null>(null);
-  const dragOffsetRef = useRef<number>(0);
+  const autoZoomNonceRef = useRef<number>(1);
+  const aiAbortRef = useRef<AbortController | null>(null);
 
   // Active existing attestation ID if editing an existing cut
   const [editingAttestationId, setEditingAttestationId] = useState<string | undefined>(undefined);
@@ -171,12 +131,12 @@ export function WordClipAlignerModal({
   // Decoded audio & playback state
   const [playableUrl, setPlayableUrl] = useState<string | null>(null);
   const [audioMissing, setAudioMissing] = useState(false);
-  const [peaks, setPeaks] = useState<number[]>([]);
-  const [peaksDecoded, setPeaksDecoded] = useState(false);
+  const [decodedBuffer, setDecodedBuffer] = useState<AudioBuffer | null>(null);
   const [duration, setDuration] = useState(0);
   const [currentSec, setCurrentSec] = useState(0);
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(1);
+  const [autoZoomTarget, setAutoZoomTarget] = useState<{ start: number; end: number; nonce: number } | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playingCutOnly, setPlayingCutOnly] = useState(false);
   const [loopCut, setLoopCut] = useState(false);
@@ -257,7 +217,11 @@ export function WordClipAlignerModal({
 
   // Initialize state whenever modal opens
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
+      return;
+    }
     const att = initial?.attestation;
     setEditingAttestationId(att?.id);
     const initRecId = att?.recordingId || initial?.recordingId || '';
@@ -265,7 +229,8 @@ export function WordClipAlignerModal({
     const initFname = att?.audioFilename || initial?.audioFilename;
     const initUrl = att?.audioUrl || initial?.audioUrl;
     const initDrive = att?.driveFileId || initial?.driveFileId;
-    const initWord = att?.target.surface || initial?.targetWord || '';
+    const rawInitWord = att?.target.surface || initial?.targetWord || '';
+    const initWord = stripNuclearStress(rawInitWord);
 
     setRecordingId(initRecId);
     setSegmentId(initSegId);
@@ -277,6 +242,9 @@ export function WordClipAlignerModal({
     setContextHe(att?.contextHe || initial?.contextHe || '');
     setContextEn(att?.contextEn || initial?.contextEn || '');
 
+    const hasExplicitBounds = Boolean(
+      att || Number.isFinite(initial?.startSec) || Number.isFinite(initial?.endSec),
+    );
     const s0 = Number.isFinite(att?.startSec)
       ? Number(att!.startSec)
       : Number.isFinite(initial?.startSec)
@@ -288,9 +256,11 @@ export function WordClipAlignerModal({
         ? Number(initial!.endSec)
         : Math.max(s0 + 0.8, 1);
 
-    setStartSec(Math.max(0, s0));
-    setEndSec(Math.max(s0 + 0.1, e0));
-    setCurrentSec(Math.max(0, s0));
+    const safeS0 = Math.max(0, s0);
+    const safeE0 = Math.max(safeS0 + 0.1, e0);
+    setStartSec(safeS0);
+    setEndSec(safeE0);
+    setCurrentSec(safeS0);
     setTargetWord(initWord);
     setCustomSurface(initWord);
     setAiMatches([]);
@@ -298,6 +268,13 @@ export function WordClipAlignerModal({
     setActiveMatchIdx(null);
     setIsPlaying(false);
     setPlayingCutOnly(false);
+
+    // Trigger padded auto-zoom around the word cut on modal open
+    if (hasExplicitBounds) {
+      setAutoZoomTarget({ start: safeS0, end: safeE0, nonce: ++autoZoomNonceRef.current });
+    } else {
+      setAutoZoomTarget(null);
+    }
 
     // Pre-select Glossary entry
     const preEntryId = att?.target.entryId || initial?.entryId || '';
@@ -331,21 +308,16 @@ export function WordClipAlignerModal({
     }
   }, [open, initial, words, roots]);
 
-  // Resolve playable URL + decode waveform peaks whenever audio source changes
+  // Resolve playable URL + decode AudioBuffer whenever audio source changes
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
     setAudioMissing(false);
     setPlayableUrl(null);
-    setPeaksDecoded(false);
+    setDecodedBuffer(null);
 
     const hasRef = Boolean(audioUrlRef || audioFilename || driveFileId);
-    if (!hasRef) {
-      setPeaks([]);
-      return;
-    }
-
-    setPeaks(generateFallbackPeaks(audioFilename || audioUrlRef || recordingId || 'clip'));
+    if (!hasRef) return;
 
     void (async () => {
       const url = await resolvePlayableAudio({
@@ -369,11 +341,17 @@ export function WordClipAlignerModal({
         audioBlobRef.current = null;
         return;
       }
-      audioBlobRef.current = { blob: blobObj.blob, filename: blobObj.filename || audioFilename || recordingId || 'clip' };
-      const decoded = await decodePeaksFromBlob(blobObj.blob, audioBlobRef.current.filename, 160);
-      if (!cancelled && decoded) {
-        setPeaks(decoded);
-        setPeaksDecoded(true);
+      const fname = blobObj.filename || audioFilename || recordingId || 'clip';
+      audioBlobRef.current = { blob: blobObj.blob, filename: fname };
+      try {
+        const audioBuf = await decodeAudioBlobCached(blobObj.blob, fname);
+        if (cancelled) return;
+        setDecodedBuffer(audioBuf);
+        if (Number.isFinite(audioBuf.duration) && audioBuf.duration > 0) {
+          setDuration(audioBuf.duration);
+        }
+      } catch {
+        // Waveform component will handle fallback gracefully
       }
     })();
 
@@ -448,187 +426,25 @@ export function WordClipAlignerModal({
     return Math.max(0, Math.min(1, (currentSec - startSec) / cutDuration));
   }, [isPlaying, currentSec, startSec, endSec, cutDuration]);
 
-  // Render interactive waveform on <canvas>
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !open) return;
-    const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.scale(dpr, dpr);
+  // Neighboring context word stamps for the active segment (shown softly behind IN/OUT on the shared waveform!)
+  const contextWords = useMemo(() => {
+    const rec = transcripts.find((t) => t.id === recordingId);
+    if (!rec) return [];
+    const seg = segmentId
+      ? rec.segments?.find((s) => s.id === segmentId)
+      : rec.segments?.find((s) => s.local_filename === audioFilename || s.audio_file === audioFilename) ||
+        rec.segments?.[0];
+    if (!seg) return [];
+    const segCuts = attestations.filter(
+      (a) =>
+        a.recordingId === recordingId &&
+        (!a.segmentId || a.segmentId === seg.id),
+    );
+    return resolveSegmentWordStamps(seg, segCuts, duration > 0 ? duration : undefined);
+  }, [transcripts, recordingId, segmentId, audioFilename, attestations, duration]);
 
-    const W = rect.width;
-    const H = rect.height;
-    const isDark = document.documentElement.classList.contains('dark');
-    const dur = Math.max(duration, endSec, 0.5);
-
-    ctx.clearRect(0, 0, W, H);
-
-    // Background
-    ctx.fillStyle = isDark ? '#111418' : '#F8F7F2';
-    ctx.fillRect(0, 0, W, H);
-
-    // Subtle center axis
-    ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, H / 2);
-    ctx.lineTo(W, H / 2);
-    ctx.stroke();
-
-    // AI candidate occurrence highlights (behind main selection)
-    for (let i = 0; i < aiMatches.length; i++) {
-      const m = aiMatches[i];
-      const mx1 = (m.startSec / dur) * W;
-      const mx2 = (m.endSec / dur) * W;
-      ctx.fillStyle =
-        activeMatchIdx === i
-          ? isDark
-            ? 'rgba(56, 189, 248, 0.16)'
-            : 'rgba(15, 92, 110, 0.14)'
-          : isDark
-            ? 'rgba(251, 191, 36, 0.14)'
-            : 'rgba(217, 119, 6, 0.12)';
-      ctx.fillRect(mx1, 0, Math.max(3, mx2 - mx1), H);
-    }
-
-    // Active word selection shaded region
-    const x1 = (startSec / dur) * W;
-    const x2 = (endSec / dur) * W;
-    ctx.fillStyle = isDark ? 'rgba(56, 189, 248, 0.22)' : 'rgba(15, 92, 110, 0.18)';
-    ctx.fillRect(x1, 0, Math.max(2, x2 - x1), H);
-
-    // Animated swept progress fill inside selection during playback
-    if (isPlaying && currentSec >= startSec && currentSec <= endSec) {
-      const px = (currentSec / dur) * W;
-      ctx.fillStyle = isDark ? 'rgba(56, 189, 248, 0.28)' : 'rgba(15, 92, 110, 0.24)';
-      ctx.fillRect(x1, 0, Math.max(0, px - x1), H);
-    }
-
-    // Waveform amplitude bars
-    const bars = peaks.length ? peaks : generateFallbackPeaks('empty', 160);
-    const barW = W / bars.length;
-    for (let i = 0; i < bars.length; i++) {
-      const bx = i * barW;
-      const barTime = ((i + 0.5) / bars.length) * dur;
-      const inSelection = barTime >= startSec && barTime <= endSec;
-      const passedPlayhead = isPlaying && inSelection && barTime <= currentSec;
-      const amp = bars[i];
-      const bh = Math.max(4, amp * (H - 18));
-      const by = (H - bh) / 2;
-
-      if (passedPlayhead) {
-        ctx.fillStyle = isDark ? '#7DD3FC' : '#0A4756';
-      } else if (inSelection) {
-        ctx.fillStyle = isDark ? '#38BDF8' : '#0F5C6E';
-      } else {
-        ctx.fillStyle = isDark ? 'rgba(148, 163, 184, 0.34)' : 'rgba(108, 105, 96, 0.34)';
-      }
-      ctx.fillRect(bx + 0.5, by, Math.max(1.5, barW - 1.2), bh);
-    }
-
-    // Start & End handles
-    const drawHandle = (x: number, label: string, color: string) => {
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, H);
-      ctx.stroke();
-
-      // Handle pill cap at top
-      const pillW = 24;
-      const pillH = 15;
-      const px = Math.max(1, Math.min(W - pillW - 1, x - pillW / 2));
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.roundRect(px, 2, pillW, pillH, 3);
-      ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = '600 9px ui-monospace, monospace';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, px + pillW / 2, 2 + pillH / 2 + 0.5);
-    };
-
-    drawHandle(x1, 'IN', isDark ? '#38BDF8' : '#0F5C6E');
-    drawHandle(x2, 'OUT', isDark ? '#F59E0B' : '#B45309');
-
-    // Playhead needle
-    const playX = (currentSec / dur) * W;
-    ctx.strokeStyle = isDark ? '#F43F5E' : '#DC2626';
-    ctx.lineWidth = 1.75;
-    ctx.beginPath();
-    ctx.moveTo(playX, 0);
-    ctx.lineTo(playX, H);
-    ctx.stroke();
-  }, [open, peaks, duration, startSec, endSec, currentSec, isPlaying, aiMatches, activeMatchIdx]);
-
-  // Pointer interaction on waveform canvas (drag IN/OUT handles, drag selection, or scrub)
-  const timeFromClientX = (clientX: number): number => {
-    const canvas = canvasRef.current;
-    if (!canvas) return 0;
-    const rect = canvas.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    const dur = Math.max(duration, endSec, 0.5);
-    return Number((ratio * dur).toFixed(2));
-  };
-
-  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    canvas.setPointerCapture(e.pointerId);
-    const rect = canvas.getBoundingClientRect();
-    const dur = Math.max(duration, endSec, 0.5);
-    const px = e.clientX - rect.left;
-    const x1 = (startSec / dur) * rect.width;
-    const x2 = (endSec / dur) * rect.width;
-    const t = timeFromClientX(e.clientX);
-
-    if (Math.abs(px - x1) <= 14) {
-      dragModeRef.current = 'start';
-    } else if (Math.abs(px - x2) <= 14) {
-      dragModeRef.current = 'end';
-    } else if (px > x1 && px < x2 && e.shiftKey) {
-      dragModeRef.current = 'move';
-      dragOffsetRef.current = t - startSec;
-    } else {
-      dragModeRef.current = 'scrub';
-      setCurrentSec(t);
-      if (audioRef.current) audioRef.current.currentTime = t;
-    }
-  };
-
-  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!dragModeRef.current) return;
-    const dur = Math.max(duration, endSec, 0.5);
-    const t = timeFromClientX(e.clientX);
-    if (dragModeRef.current === 'start') {
-      const next = Math.max(0, Math.min(t, endSec - 0.05));
-      setStartSec(Number(next.toFixed(2)));
-    } else if (dragModeRef.current === 'end') {
-      const next = Math.min(dur, Math.max(t, startSec + 0.05));
-      setEndSec(Number(next.toFixed(2)));
-    } else if (dragModeRef.current === 'move') {
-      const span = endSec - startSec;
-      const nextStart = Math.max(0, Math.min(dur - span, t - dragOffsetRef.current));
-      setStartSec(Number(nextStart.toFixed(2)));
-      setEndSec(Number((nextStart + span).toFixed(2)));
-    } else if (dragModeRef.current === 'scrub') {
-      setCurrentSec(t);
-      if (audioRef.current) audioRef.current.currentTime = t;
-    }
-  };
-
-  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (canvasRef.current?.hasPointerCapture(e.pointerId)) {
-      canvasRef.current.releasePointerCapture(e.pointerId);
-    }
-    dragModeRef.current = null;
+  const fitToWordCut = (s = startSec, e = endSec) => {
+    setAutoZoomTarget({ start: s, end: e, nonce: ++autoZoomNonceRef.current });
   };
 
   const stopPlayback = () => {
@@ -664,6 +480,7 @@ export function WordClipAlignerModal({
         filename,
         startSec: s,
         endSec: e,
+        exact: exactCutPlayback,
         playbackRate,
         loop: loopCut,
         onStart: ({ startSec: started }) => {
@@ -703,12 +520,20 @@ export function WordClipAlignerModal({
     void el.play().then(() => setIsPlaying(true));
   };
 
+  const handleCancelAiLocate = () => {
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+  };
+
   const handleAiLocate = async () => {
     const wordToFind = targetWord.trim() || customSurface.trim();
     if (!wordToFind) {
       onNotify('Type the Naghada word to locate first.', 'error');
       return;
     }
+    aiAbortRef.current?.abort();
+    const ac = new AbortController();
+    aiAbortRef.current = ac;
     setAiBusy(true);
     try {
       const blobObj = await api.getAudioBlobByRef({
@@ -716,6 +541,7 @@ export function WordClipAlignerModal({
         filename: audioFilename,
         driveFileId,
       });
+      if (ac.signal.aborted) return;
       if (!blobObj) {
         onNotify('Audio file not found locally — upload or attach your audio folder first.', 'error');
         return;
@@ -742,6 +568,7 @@ export function WordClipAlignerModal({
         windowStartSec: hasSegBounds ? seg!.start : undefined,
         windowEndSec: hasSegBounds ? seg!.end : undefined,
         provider: aiProvider,
+        signal: ac.signal,
       });
       setAiMatches(res.matches || []);
       if (res.transcript) setAiTranscript(res.transcript);
@@ -755,7 +582,8 @@ export function WordClipAlignerModal({
         setActiveMatchIdx(bestIdx);
         setStartSec(best.startSec);
         setEndSec(best.endSec);
-        if (best.spokenForm && !customSurface) setCustomSurface(best.spokenForm);
+        fitToWordCut(best.startSec, best.endSec);
+        if (best.spokenForm && !customSurface) setCustomSurface(stripNuclearStress(best.spokenForm));
         onNotify(
           `AI found ${res.matches.length} occurrence(s) via ${res.provider} (${fmtSec(best.startSec)}–${fmtSec(best.endSec)})`,
         );
@@ -765,8 +593,13 @@ export function WordClipAlignerModal({
         onNotify('AI did not detect that exact word in this clip — drag IN/OUT handles manually.', 'error');
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'AI word locator failed', 'error');
+      if (isAbortError(err)) {
+        onNotify('AI word locate cancelled');
+      } else {
+        onNotify(err instanceof Error ? err.message : 'AI word locator failed', 'error');
+      }
     } finally {
+      if (aiAbortRef.current === ac) aiAbortRef.current = null;
       setAiBusy(false);
     }
   };
@@ -783,6 +616,7 @@ export function WordClipAlignerModal({
       setStartSec(refined.startSec);
       setEndSec(refined.endSec);
       setCurrentSec(refined.startSec);
+      fitToWordCut(refined.startSec, refined.endSec);
       onNotify(
         refined.adjusted
           ? `Snapped cut to word waveform (${fmtSec(refined.startSec)}–${fmtSec(refined.endSec)})`
@@ -1186,8 +1020,9 @@ export function WordClipAlignerModal({
                           setStartSec(c.startSec);
                           setEndSec(c.endSec);
                           setCurrentSec(c.startSec);
-                          setTargetWord(c.target.surface);
-                          setCustomSurface(c.target.surface);
+                          setTargetWord(stripNuclearStress(c.target.surface));
+                          setCustomSurface(stripNuclearStress(c.target.surface));
+                          fitToWordCut(c.startSec, c.endSec);
                         }}
                         className={`px-2 py-0.5 rounded border text-[11px] font-mono inline-flex items-center gap-1 cursor-pointer transition-colors ${
                           isLoaded
@@ -1319,15 +1154,26 @@ export function WordClipAlignerModal({
                       <option value="gemini">Gemini AI</option>
                       <option value="groq">Groq Whisper</option>
                     </select>
-                    <button
-                      type="button"
-                      disabled={aiBusy || !playableUrl}
-                      onClick={() => void handleAiLocate()}
-                      className="h-7 px-2.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] disabled:opacity-45 text-white font-medium inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      {aiBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                      {aiBusy ? 'Locating…' : 'AI Locate Word'}
-                    </button>
+                    {aiBusy ? (
+                      <button
+                        type="button"
+                        onClick={handleCancelAiLocate}
+                        className="h-7 px-2.5 rounded border border-red-400/70 dark:border-red-500/50 bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-300 font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Cancel
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!playableUrl}
+                        onClick={() => void handleAiLocate()}
+                        className="h-7 px-2.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] disabled:opacity-45 text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        AI Locate Word
+                      </button>
+                    )}
                   </>
                 )}
               </div>
@@ -1348,6 +1194,7 @@ export function WordClipAlignerModal({
                         setActiveMatchIdx(i);
                         setStartSec(m.startSec);
                         setEndSec(m.endSec);
+                        fitToWordCut(m.startSec, m.endSec);
                         playRange(true, m.startSec, m.endSec);
                       }}
                       className={`px-2 py-0.5 rounded border text-[11px] font-mono inline-flex items-center gap-1 cursor-pointer ${
@@ -1377,19 +1224,17 @@ export function WordClipAlignerModal({
 
             {/* Live Animated Spoken Word Preview Banner */}
             <div
-              className={`relative overflow-hidden rounded-md border px-3 py-2.5 flex items-center justify-between gap-3 transition-all ${
+              className={`relative overflow-hidden rounded-md border px-3 py-2 flex items-center justify-between gap-3 transition-all ${
                 isPlaying && currentSec >= startSec && currentSec <= endSec
                   ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/10'
                   : 'border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315]'
               }`}
             >
-              {/* Sweeping karaoke highlight backdrop */}
               <div
                 className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/15 dark:bg-[#38BDF8]/18 transition-[width] duration-75"
                 style={{ width: `${Math.round(cutProgress * 100)}%` }}
               />
               <div className="relative flex items-center gap-2.5 min-w-0">
-                {/* 4-bar animated acoustic equalizer */}
                 <div className="flex items-end gap-[2.5px] h-5 w-5 shrink-0">
                   <span
                     className={`w-[3px] rounded-full bg-[#0F5C6E] dark:bg-[#38BDF8] transition-all ${
@@ -1421,88 +1266,48 @@ export function WordClipAlignerModal({
                   </div>
                 </div>
               </div>
-
-              <div className="relative flex items-center gap-1.5 shrink-0">
-                {isPlaying ? (
-                  <button
-                    type="button"
-                    onClick={stopPlayback}
-                    className="h-8 px-3 rounded bg-red-600 text-white font-medium inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Pause className="w-3.5 h-3.5 fill-current" /> Stop
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!playableUrl}
-                    onClick={() => playRange(true)}
-                    className="h-8 px-3 rounded bg-[#0F5C6E] disabled:opacity-40 text-white font-medium inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-current" /> Play Word Cut
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={!playableUrl}
-                  onClick={() => setLoopCut((v) => !v)}
-                  title="Loop word cut"
-                  className={`h-8 px-2 rounded border inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 ${
-                    loopCut
-                      ? 'border-[#0F5C6E] bg-[#0F5C6E]/15 text-[#0F5C6E] dark:text-[#38BDF8]'
-                      : 'border-[#D8D4C8] dark:border-[#2C323B]'
-                  }`}
-                >
-                  <Repeat className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  disabled={!playableUrl}
-                  onClick={() => playRange(false)}
-                  className="h-8 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] disabled:opacity-40 cursor-pointer"
-                  title="Play full recording from playhead"
-                >
-                  Full
-                </button>
-                <button
-                  type="button"
-                  disabled={!playableUrl}
-                  onClick={() => void handleSnapToWord()}
-                  className="h-8 px-2 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 disabled:opacity-40 font-mono text-[11px] cursor-pointer"
-                  title="Tightly snap IN/OUT boundaries to the spoken word's exact acoustic onset and offset"
-                >
-                  Snap
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPlaybackRate((r) => (r === 1 ? 0.75 : 1))}
-                  className="h-8 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] font-mono text-[11px] cursor-pointer"
-                  title="Toggle 0.75x slow speed for fine boundary check"
-                >
-                  {playbackRate}x
-                </button>
-              </div>
             </div>
 
-            {/* Interactive Waveform Canvas */}
-            <div className="space-y-1">
-              <div className="relative rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden select-none">
-                <canvas
-                  ref={canvasRef}
-                  onPointerDown={handleCanvasPointerDown}
-                  onPointerMove={handleCanvasPointerMove}
-                  onPointerUp={handleCanvasPointerUp}
-                  className="w-full h-24 block cursor-crosshair touch-none"
-                />
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
-                <span>
-                  Drag <strong className="text-[#0F5C6E] dark:text-[#38BDF8]">IN</strong> /{' '}
-                  <strong className="text-amber-700 dark:text-amber-400">OUT</strong> handles on the waveform · Click to
-                  scrub · Shift+Drag to slide cut
-                </span>
-                <span className="font-mono">{peaksDecoded ? 'decoded waveform' : 'timeline preview'}</span>
-              </div>
-            </div>
+            {/* Unified Interactive Waveform Timeline (identical engine & controls to Audio tab, adapted for Cut Studio) */}
+            <InteractiveWaveformTimeline
+              mode="cut"
+              audioRef={{
+                audioUrl: audioUrlRef,
+                filename: audioFilename,
+                driveFileId,
+              }}
+              audioBufferOverride={decodedBuffer}
+              onAudioBufferDecoded={(buf) => {
+                setDecodedBuffer(buf);
+                if (Number.isFinite(buf.duration) && buf.duration > 0) setDuration(buf.duration);
+              }}
+              words={contextWords}
+              cutRange={{ start: startSec, end: endSec, label: displayWord }}
+              onCutRangeChange={(ns, ne) => {
+                setStartSec(ns);
+                setEndSec(ne);
+              }}
+              aiMatches={aiMatches}
+              activeAiMatchIdx={activeMatchIdx}
+              autoZoomTarget={autoZoomTarget}
+              currentSec={currentSec}
+              isPlaying={isPlaying}
+              playLabel="Play Cut"
+              onTogglePlay={() => (isPlaying ? stopPlayback() : playRange(true))}
+              onPlayFull={() => playRange(false)}
+              loop={loopCut}
+              onToggleLoop={() => setLoopCut((v) => !v)}
+              playbackRate={playbackRate}
+              onTogglePlaybackRate={() => setPlaybackRate((r) => (r === 1 ? 0.75 : 1))}
+              onSnapCut={() => void handleSnapToWord()}
+              onSeek={(sec) => {
+                setCurrentSec(sec);
+                if (audioRef.current) audioRef.current.currentTime = sec;
+              }}
+              onAttachAudio={(f) => void handleUploadLocalClip(f)}
+              height={136}
+              footerHint="Drag IN / OUT handles or drag inside selection to slide · Scroll wheel to zoom · Shift+Scroll to pan · Click outside to scrub"
+            />
 
             {/* Precision Numeric & Nudge Controls */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

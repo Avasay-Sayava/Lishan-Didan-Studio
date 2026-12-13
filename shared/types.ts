@@ -204,6 +204,7 @@ export interface TranscriptSegment {
   local_filename?: string;
   driveFileId?: string;
   language?: string;
+  kind?: 'speech' | 'chatter' | 'aside' | 'note';
   ld: string;
   en?: string;
   he?: string;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Archive,
@@ -9,6 +9,7 @@ import {
   CloudDownload,
   CloudUpload,
   Cpu,
+  Diff,
   Download,
   ExternalLink,
   FileCode2,
@@ -39,9 +40,15 @@ import type {
   TranscriptRecording,
 } from '../../shared/types';
 import { api } from '../lib/api';
-import { DRIVE_VAULT_FOLDER_NAME, inspectDriveVault } from '../lib/googleDrive';
+import {
+  DRIVE_VAULT_FOLDER_NAME,
+  inspectDriveVault,
+  type DriveSyncSnapshot,
+} from '../lib/googleDrive';
 import { isAudioFilename, isStagingContent, isWhatsAppChatText, localStore } from '../lib/localStore';
+import { isAbortError, startTrackedOperation, throwIfAborted } from '../lib/requestTracker';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { SyncDiffPanel } from './SyncDiffPanel';
 
 interface SyncExportViewProps {
   meta: StudioMeta | null;
@@ -55,6 +62,8 @@ interface SyncExportViewProps {
   syncProgress?: string;
   syncFiles?: DriveSyncFileItem[];
   onClearSyncFiles?: () => void;
+  onCancelDriveSync?: () => void;
+  onCancelDrivePull?: () => void;
   aiEnabled?: boolean;
   jobs?: BatchJobStatus[];
   onOpenAiDrawer?: () => void;
@@ -86,6 +95,8 @@ export function SyncExportView({
   syncProgress = '',
   syncFiles = [],
   onClearSyncFiles,
+  onCancelDriveSync,
+  onCancelDrivePull,
   aiEnabled = false,
   jobs = [],
   onOpenAiDrawer,
@@ -104,6 +115,11 @@ export function SyncExportView({
 
   const [vaultInfo, setVaultInfo] = useState<DriveVaultInfo | null>(null);
   const [vaultChecking, setVaultChecking] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffSnapshot, setDiffSnapshot] = useState<DriveSyncSnapshot | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const importCancelRef = useRef<(() => void) | null>(null);
+  const vaultCancelRef = useRef<(() => void) | null>(null);
 
   const [excludePrivate, setExcludePrivate] = useState(true);
   const [elanRecId, setElanRecId] = useState(transcripts[0]?.id || '');
@@ -205,15 +221,36 @@ export function SyncExportView({
       setVaultInfo(null);
       return;
     }
+    vaultCancelRef.current?.();
+    const op = startTrackedOperation('Check Google Drive vault', 'sync');
+    vaultCancelRef.current = op.cancel;
     setVaultChecking(true);
     try {
-      setVaultInfo(await inspectDriveVault());
+      setVaultInfo(await inspectDriveVault(op.signal));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not inspect Google Drive', 'error');
+      if (!isAbortError(err)) {
+        onNotify(err instanceof Error ? err.message : 'Could not inspect Google Drive', 'error');
+      }
     } finally {
+      vaultCancelRef.current = null;
+      op.finish();
       setVaultChecking(false);
     }
   };
+
+  const refreshDiffSnapshot = async () => {
+    setDiffLoading(true);
+    try {
+      setDiffSnapshot(await localStore.buildDriveSnapshot());
+    } finally {
+      setDiffLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!diffOpen) return;
+    void refreshDiffSnapshot();
+  }, [diffOpen, meta?.github.dirtyCount, meta?.wordCount, meta?.rootCount, meta?.transcriptCount, meta?.attestationCount, includeWorkbenchSync]);
 
   useEffect(() => {
     void refreshPrivacy();
@@ -244,6 +281,8 @@ export function SyncExportView({
   };
 
   const handleMigrateFiles = async (fileList: FileList) => {
+    const op = startTrackedOperation(`Import ${fileList.length} file${fileList.length === 1 ? '' : 's'}`, 'import');
+    importCancelRef.current = op.cancel;
     setPackBusy(true);
     setPackProgress('Scanning files…');
     setPackSummary('');
@@ -255,6 +294,7 @@ export function SyncExportView({
       const whatsappTextParts: string[] = [];
 
       for (const f of Array.from(fileList)) {
+        throwIfAborted(op.signal);
         const lower = f.name.toLowerCase();
         if (isAudioFilename(f.name)) {
           audioFiles.push(f);
@@ -323,9 +363,13 @@ export function SyncExportView({
       if (whatsappTextParts.length > 0) {
         payload.whatsappText = whatsappTextParts.join('\n');
       }
+      throwIfAborted(op.signal);
       if (audioFiles.length > 0) {
         payload.audioFiles = audioFiles;
-        payload.onProgress = (done, total) => setPackProgress(`Saving audio ${done}/${total}…`);
+        payload.onProgress = (done, total) => {
+          setPackProgress(`Saving audio ${done}/${total}…`);
+          op.update(`Importing audio ${done}/${total}`);
+        };
       }
 
       const hasAny =
@@ -365,8 +409,14 @@ export function SyncExportView({
       setPackSummary(summary);
       onNotify(summary);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Migration import failed', 'error');
+      if (isAbortError(err)) {
+        onNotify('Import cancelled');
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Migration import failed', 'error');
+      }
     } finally {
+      importCancelRef.current = null;
+      op.finish();
       setPackBusy(false);
       setPackProgress('');
     }
@@ -528,17 +578,38 @@ export function SyncExportView({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
+                    onClick={() => setDiffOpen((v) => !v)}
+                    className={`h-7 px-2.5 rounded border font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                      diffOpen
+                        ? 'border-[#0F5C6E] bg-[#0F5C6E]/10 text-[#0F5C6E] dark:text-[#38BDF8]'
+                        : 'border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E]'
+                    }`}
+                  >
+                    <Diff className="w-3.5 h-3.5" />
+                    {diffOpen ? 'Hide Diff' : 'Show Diff'}
+                  </button>
+                  <button
+                    type="button"
                     disabled={drivePullBusy}
                     onClick={() => onPullFromDrive(includeWorkbenchSync)}
-                    className="h-7 px-2.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    className="h-7 px-2.5 rounded border border-[#0F5C6E]/45 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
                   >
                     <CloudDownload className="w-3.5 h-3.5" />
                     {drivePullBusy ? 'Pulling…' : 'Pull'}
                   </button>
+                  {drivePullBusy && onCancelDrivePull && (
+                    <button
+                      type="button"
+                      onClick={onCancelDrivePull}
+                      className="h-7 px-2 rounded border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <X className="w-3 h-3" /> Cancel Pull
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onRequestDriveSync}
-                    className="h-7 px-2.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white font-medium inline-flex items-center gap-1 cursor-pointer"
+                    className="h-7 px-2.5 rounded bg-[#0F5C6E] hover:bg-[#0C4A59] text-white font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                   >
                     {syncBusy ? (
                       <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -547,21 +618,29 @@ export function SyncExportView({
                     )}
                     {syncBusy ? 'Syncing…' : `Sync${meta?.github.dirtyCount ? ` (${meta.github.dirtyCount})` : ''}`}
                   </button>
+                  {syncBusy && onCancelDriveSync && (
+                    <button
+                      type="button"
+                      onClick={onCancelDriveSync}
+                      className="h-7 px-2 rounded border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <X className="w-3 h-3" /> Cancel Sync
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={vaultChecking}
-                    onClick={() => void refreshDriveVault()}
-                    title="Refresh Drive status"
-                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer"
+                    onClick={() => (vaultChecking ? vaultCancelRef.current?.() : void refreshDriveVault())}
+                    title={vaultChecking ? 'Cancel Drive check' : 'Refresh Drive status'}
+                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${vaultChecking ? 'animate-spin' : ''}`} />
-                    Refresh
+                    {vaultChecking ? 'Cancel' : 'Refresh'}
                   </button>
                   <button
                     type="button"
                     onClick={onDisconnectDrive}
                     title="Sign out"
-                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-red-500 hover:text-red-600 inline-flex items-center gap-1 cursor-pointer"
+                    className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-red-500 hover:text-red-600 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                   >
                     <LogOut className="w-3.5 h-3.5" />
                     Sign out
@@ -569,10 +648,38 @@ export function SyncExportView({
                 </div>
               </div>
 
+              {diffOpen && (
+                <div className="p-2.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315]">
+                  {diffLoading && !diffSnapshot ? (
+                    <div className="text-[11px] font-mono text-[#6C6960]">Building diff…</div>
+                  ) : (
+                    <SyncDiffPanel
+                      snapshot={diffSnapshot}
+                      isNewVault={!vaultInfo?.exists}
+                      includeWorkbench={includeWorkbenchSync}
+                      driveConnected={driveConnected}
+                      maxListHeightClass="max-h-80"
+                      onNotify={onNotify}
+                    />
+                  )}
+                </div>
+              )}
+
               {syncBusy && syncFiles.length === 0 && (
-                <div className="px-2.5 py-1.5 rounded bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[11px] flex items-center gap-2">
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  <span className="truncate">Background sync: {syncProgress || 'Uploading to Google Drive…'}</span>
+                <div className="px-2.5 py-1.5 rounded bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[11px] flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span className="truncate">Background sync: {syncProgress || 'Uploading to Google Drive…'}</span>
+                  </div>
+                  {onCancelDriveSync && (
+                    <button
+                      type="button"
+                      onClick={onCancelDriveSync}
+                      className="h-5 px-2 rounded border border-red-400/70 text-red-700 dark:text-red-300 font-sans text-[10.5px] font-medium inline-flex items-center gap-0.5 shrink-0 cursor-pointer"
+                    >
+                      <X className="w-2.5 h-2.5" /> Cancel
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -636,6 +743,15 @@ export function SyncExportView({
                                   </button>
                                 ))}
                               </div>
+                            )}
+                            {syncBusy && onCancelDriveSync && (
+                              <button
+                                type="button"
+                                onClick={onCancelDriveSync}
+                                className="h-5 px-1.5 rounded border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 font-sans text-[10px] font-medium inline-flex items-center gap-0.5 cursor-pointer"
+                              >
+                                <X className="w-2.5 h-2.5" /> Cancel
+                              </button>
                             )}
                             {!syncBusy && onClearSyncFiles && (
                               <button
@@ -760,6 +876,16 @@ export function SyncExportView({
                   }}
                 />
               </label>
+
+              {packBusy && (
+                <button
+                  type="button"
+                  onClick={() => importCancelRef.current?.()}
+                  className="h-7 px-2 rounded border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40 font-medium inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  <X className="w-3 h-3" /> Cancel Import
+                </button>
+              )}
 
               {packSummary && (
                 <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400">{packSummary}</span>

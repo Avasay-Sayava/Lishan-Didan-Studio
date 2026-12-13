@@ -29,6 +29,7 @@ import type {
   TranscriptRecording,
   TranscriptSegment,
   WhatsAppMessage,
+  WordTiming,
 } from '../../shared/types';
 import type { WordClipAlignerInitial } from './WordClipAlignerModal';
 import { api, resolvePlayableAudio } from '../lib/api';
@@ -48,10 +49,15 @@ import {
 import {
   buildBidiDisplayRuns,
   computeWordKaraokeState,
+  getLangSpanTheme,
+  getTranscriptLanguageMeta,
   isHebrewDominant,
   type DisplayTokenGroup,
 } from '../lib/transcriptTokens';
+import { isAbortError } from '../lib/requestTracker';
+import { reconcileWordStampsWithText, resolveSegmentWordStamps } from '../lib/wordStampSync';
 import { AutoResizeTextarea } from './AutoResizeTextarea';
+import { InteractiveWaveformTimeline } from './InteractiveWaveformTimeline';
 
 interface ChatViewProps {
   messages: WhatsAppMessage[];
@@ -92,6 +98,8 @@ export function ChatView({
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'audio' | 'untranscribed' | 'unanalyzed'>('all');
   const [senderFilter, setSenderFilter] = useState<string>('all');
+  const [showHiddenAttachments, setShowHiddenAttachments] = useState(false);
+  const [expandedWaveKey, setExpandedWaveKey] = useState<string | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(150);
 
   // Import state
@@ -134,6 +142,7 @@ export function ChatView({
   const {
     activePlayback,
     playAttestation,
+    playSlice,
     stopPlayback,
     getCutsForSegment,
     deleteAttestation,
@@ -385,13 +394,19 @@ export function ChatView({
     return [...set].sort((a, b) => a.localeCompare(b));
   }, [messages]);
 
-  const filteredMessages = useMemo(() => {
+  const { filteredMessages, hiddenAttachmentCount } = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return messages.filter((m) => {
+    let hiddenCount = 0;
+    const list = messages.filter((m) => {
       if (selectedMonth !== 'all' && (m.month || 'undated') !== selectedMonth) return false;
       if (senderFilter !== 'all' && m.sender !== senderFilter) return false;
       const linked = resolveLinkedAudio(m);
       const meta = parseWhatsAppMessageMeta(m.text, Boolean(m.audioFilename || linked));
+      // Hide sticker & non-audio attachment-only messages by default
+      if (meta.isNonAudioAttachment && !meta.displayText && !m.audioFilename && !linked) {
+        hiddenCount += 1;
+        if (!showHiddenAttachments) return false;
+      }
       if (filterMode === 'audio' && !m.audioFilename && !linked && !meta.isMediaOmitted) return false;
       if (filterMode === 'untranscribed') {
         if (!m.audioFilename && !linked) return false;
@@ -414,7 +429,8 @@ export function ChatView({
       }
       return true;
     });
-  }, [messages, selectedMonth, senderFilter, filterMode, search, segmentIndex]);
+    return { filteredMessages: list, hiddenAttachmentCount: hiddenCount };
+  }, [messages, selectedMonth, senderFilter, filterMode, search, segmentIndex, showHiddenAttachments]);
 
   // Unlinked/orphan voice notes for the selected month (e.g. voice notes imported without .txt or not referenced in .txt)
   const unlinkedVoiceNotes = useMemo(() => {
@@ -620,6 +636,78 @@ export function ChatView({
     if (!wasPlaying) setPlayingKey(null);
   };
 
+  // Context-aware word playback inside Chat voice notes:
+  // - If this voice note is ALREADY playing -> jump to word start and KEEP playing.
+  // - If paused/stopped -> play ONLY that word (respecting global Exact vs Padded) and STOP at word end.
+  const handleChatPlayWordSmart = async (
+    key: string,
+    rec: TranscriptRecording,
+    seg: TranscriptSegment,
+    ref: { audioUrl?: string; filename?: string; driveFileId?: string },
+    startSec: number,
+    endSec: number,
+    wordLabel: string,
+  ) => {
+    const el = audioRef.current;
+    const safeStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+    const safeEnd = Number.isFinite(endSec) ? endSec : safeStart;
+    const isPlayingThisClip = Boolean(playingKey === key && el && !el.paused && !el.ended);
+
+    if (isPlayingThisClip && el) {
+      el.currentTime = safeStart;
+      setChatCurTime(safeStart);
+      void el.play().catch(() => {});
+      return;
+    }
+
+    if (safeEnd > safeStart + 0.02) {
+      void handleChatWordJump(key, ref, safeStart);
+      playSlice({
+        label: wordLabel || seg.id,
+        recordingId: rec.id,
+        segmentId: seg.id,
+        audioFilename: ref.filename,
+        audioUrl: ref.audioUrl,
+        driveFileId: ref.driveFileId,
+        speaker: seg.sender || rec.speaker || 'Grandma',
+        startSec: safeStart,
+        endSec: safeEnd,
+        contextLd: seg.ld,
+        contextHe: seg.he,
+        contextEn: seg.en,
+      });
+      return;
+    }
+
+    await handleChatWordJump(key, ref, safeStart);
+  };
+
+  const handleSaveChatWaveformWords = async (
+    rec: TranscriptRecording,
+    seg: TranscriptSegment,
+    nextWords: WordTiming[],
+  ) => {
+    try {
+      const ref = getSegmentAudioRef(seg, rec);
+      const segCuts = getCutsForSegment(rec.id, seg.id, ref.filename);
+      const resolved = resolveSegmentWordStamps({ ...seg, words: nextWords }, segCuts);
+      const cleanWords: WordTiming[] = resolved.map((w) => ({
+        word: w.word,
+        start: w.start,
+        end: w.end,
+      }));
+      await api.saveTranscript({
+        ...rec,
+        segments: rec.segments.map((s) =>
+          s.id === seg.id ? { ...s, words: cleanWords.length ? cleanWords : undefined } : s,
+        ),
+      });
+      onRefreshBootstrap();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not save waveform stamps', 'error');
+    }
+  };
+
   const handleTranscribeOne = async (recId: string, segId: string) => {
     const key = `${recId}::${segId}`;
     setTranscribingKey(key);
@@ -628,7 +716,11 @@ export function ChatView({
       onRefreshBootstrap();
       onNotify(`Transcribed (${res.result.provider}): ${res.result.ld.slice(0, 50) || 'done'}`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Transcription failed', 'error');
+      if (isAbortError(err)) {
+        onNotify('Transcription cancelled');
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Transcription failed', 'error');
+      }
     } finally {
       setTranscribingKey(null);
     }
@@ -645,7 +737,8 @@ export function ChatView({
       const ref = getSegmentAudioRef(seg, rec);
       const stored = await api.getAudioBlobByRef(ref);
       if (!stored) throw new Error(`Audio missing for ${ref.filename || seg.id}`);
-      const anchors = getCutsForSegment(rec.id, seg.id, ref.filename || stored.filename)
+      const segCuts = getCutsForSegment(rec.id, seg.id, ref.filename || stored.filename);
+      const anchors = segCuts
         .filter((c) => c.target?.surface?.trim() && c.endSec > c.startSec + 0.02)
         .map((c) => ({
           word: c.target.surface.trim(),
@@ -660,20 +753,33 @@ export function ChatView({
       });
       const aligned = res.segments[0];
       if (!aligned) throw new Error('AI returned no timestamps');
+      const resolved = resolveSegmentWordStamps(
+        { ...seg, start: aligned.start, end: aligned.end, words: aligned.words },
+        segCuts,
+      );
+      const finalWords: WordTiming[] = resolved.map((w) => ({
+        word: w.word,
+        start: w.start,
+        end: w.end,
+      }));
       await api.saveTranscript({
         ...rec,
         segments: rec.segments.map((s) =>
-          s.id === seg.id ? { ...s, start: aligned.start, end: aligned.end, words: aligned.words } : s,
+          s.id === seg.id ? { ...s, start: aligned.start, end: aligned.end, words: finalWords } : s,
         ),
       });
       onRefreshBootstrap();
       onNotify(
-        `Stamped ${aligned.words.length} word(s) on ${stored.filename}${
+        `Stamped ${finalWords.length} word(s) on ${stored.filename}${
           anchors.length > 0 ? ` using ${anchors.length} cut anchor${anchors.length === 1 ? '' : 's'}` : ''
         }`,
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'AI timestamping failed', 'error');
+      if (isAbortError(err)) {
+        onNotify('AI timestamping cancelled');
+      } else {
+        onNotify(err instanceof Error ? err.message : 'AI timestamping failed', 'error');
+      }
     } finally {
       setStampingKey(null);
     }
@@ -681,11 +787,28 @@ export function ChatView({
 
   const handleSaveSegTranscriptEdit = async (rec: TranscriptRecording, seg: TranscriptSegment) => {
     try {
+      const nextLd = editSegDraft.ld.trim();
+      const ref = getSegmentAudioRef(seg, rec);
+      const segCuts = getCutsForSegment(rec.id, seg.id, ref.filename);
+      const hadStampsOrCuts = Boolean((seg.words && seg.words.length > 0) || segCuts.length > 0);
+      let nextWords: WordTiming[] | undefined = seg.words;
+      if (!nextLd) {
+        nextWords = undefined;
+      } else if (hadStampsOrCuts) {
+        const resolved = reconcileWordStampsWithText(nextLd, seg.words, {
+          segStart: seg.start,
+          segEnd: seg.end,
+          savedCuts: segCuts,
+        });
+        nextWords = resolved.length
+          ? resolved.map((w) => ({ word: w.word, start: w.start, end: w.end }))
+          : undefined;
+      }
       await api.saveTranscript({
         ...rec,
         segments: rec.segments.map((s) =>
           s.id === seg.id
-            ? { ...s, ld: editSegDraft.ld.trim(), en: editSegDraft.en.trim(), he: editSegDraft.he.trim() }
+            ? { ...s, ld: nextLd, en: editSegDraft.en.trim(), he: editSegDraft.he.trim(), words: nextWords }
             : s,
         ),
       });
@@ -714,7 +837,11 @@ export function ChatView({
       onRefreshBootstrap();
       onNotify(`Generated translation via ${res.provider}/${res.model}`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Translation failed', 'error');
+      if (isAbortError(err)) {
+        onNotify('Translation cancelled');
+      } else {
+        onNotify(err instanceof Error ? err.message : 'Translation failed', 'error');
+      }
     } finally {
       setTranslatingKey(null);
     }
@@ -1258,6 +1385,22 @@ export function ChatView({
                   </option>
                 ))}
               </select>
+            )}
+            {hiddenAttachmentCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowHiddenAttachments((v) => !v)}
+                title="Toggle visibility of WhatsApp stickers and non-audio attached files"
+                className={`h-7 px-2 rounded border text-[11px] font-mono cursor-pointer transition-colors ${
+                  showHiddenAttachments
+                    ? 'border-[#0F5C6E] bg-[#0F5C6E]/12 text-[#0F5C6E] dark:text-[#38BDF8]'
+                    : 'border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] text-[#6C6960] dark:text-[#8E959E] hover:border-[#0F5C6E]'
+                }`}
+              >
+                {showHiddenAttachments
+                  ? `Hide stickers/files (${hiddenAttachmentCount})`
+                  : `+ ${hiddenAttachmentCount} stickers/files`}
+              </button>
             )}
           </div>
 
@@ -1893,6 +2036,22 @@ export function ChatView({
                                   {translatingKey === playKey ? 'Translating…' : 'Translate'}
                                 </button>
                               )}
+                              {linked && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedWaveKey((cur) => (cur === playKey ? null : playKey))
+                                  }
+                                  title="Expand audio waveform & drag-to-stamp words"
+                                  className={`h-6 px-2 rounded border text-[11px] inline-flex items-center gap-1 cursor-pointer ${
+                                    expandedWaveKey === playKey
+                                      ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white'
+                                      : 'border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E]'
+                                  }`}
+                                >
+                                  <AudioLines className="w-3 h-3" /> Wave
+                                </button>
+                              )}
                               {linked && onOpenWordClipAligner && (
                                 <button
                                   type="button"
@@ -2079,10 +2238,15 @@ export function ChatView({
                               </div>
                             </div>
                           ) : linked?.seg.ld?.trim() ? (() => {
+                            const resolvedChatWords = resolveSegmentWordStamps(linked.seg, segCuts);
+                            const chatWordsForDisplay =
+                              (linked.seg.words && linked.seg.words.length > 0) || segCuts.length > 0
+                                ? resolvedChatWords
+                                : undefined;
                             const { baseDir: lineBaseDir, runs: bidiRuns } = buildBidiDisplayRuns(
                               playKey,
                               linked.seg.ld,
-                              linked.seg.words,
+                              chatWordsForDisplay,
                             );
                             const isHebLine = lineBaseDir === 'rtl';
                             const selectedCutsForSeg =
@@ -2092,15 +2256,36 @@ export function ChatView({
                                   )
                                 : [];
                             const activeChains = new Map<string, { maxActiveIdx: number; intensity: number }>();
+                            const chainPlayRanges = new Map<string, WordTiming>();
                             for (const run of bidiRuns) {
                               for (const grp of run.groups) {
                                 for (const sub of grp.subs) {
                                   if (!sub.chainId || typeof sub.chainIndex !== 'number') continue;
                                   const subFold = sub.clean ? foldClientSearch(sub.clean) : '';
+                                  const chainFold = sub.chainRaw ? foldClientSearch(sub.chainRaw) : '';
                                   const matchedCut = subFold
                                     ? segCuts.find((c) => foldClientSearch(c.target.surface) === subFold)
                                     : undefined;
+                                  const chainCut = chainFold
+                                    ? segCuts.find((c) => foldClientSearch(c.target.surface) === chainFold)
+                                    : undefined;
                                   const w = sub.timed;
+                                  const candidateSpan: WordTiming | undefined = chainCut
+                                    ? { word: sub.chainRaw || sub.display, start: chainCut.startSec, end: chainCut.endSec }
+                                    : sub.chainTimed ||
+                                      w ||
+                                      (matchedCut
+                                        ? { word: sub.display, start: matchedCut.startSec, end: matchedCut.endSec }
+                                        : undefined);
+                                  if (candidateSpan) {
+                                    const prevSpan = chainPlayRanges.get(sub.chainId);
+                                    if (!prevSpan) {
+                                      chainPlayRanges.set(sub.chainId, { ...candidateSpan });
+                                    } else {
+                                      prevSpan.start = Math.min(prevSpan.start, candidateSpan.start);
+                                      prevSpan.end = Math.max(prevSpan.end, candidateSpan.end);
+                                    }
+                                  }
                                   const karaoke = computeWordKaraokeState(
                                     chatCurTime,
                                     w?.start,
@@ -2108,9 +2293,9 @@ export function ChatView({
                                     Boolean(w) && loadedKey === playKey,
                                   );
                                   const cutPlaying = Boolean(
-                                    matchedCut &&
-                                      activePlayback?.attestation.id === matchedCut.id &&
-                                      activePlayback.playing,
+                                    ((matchedCut && activePlayback?.attestation.id === matchedCut.id) ||
+                                      (chainCut && activePlayback?.attestation.id === chainCut.id)) &&
+                                      activePlayback?.playing,
                                   );
                                   const inst = cutPlaying ? 1 : karaoke.active ? karaoke.intensity : 0;
                                   if (inst > 0) {
@@ -2128,6 +2313,20 @@ export function ChatView({
                               }
                             }
                             const renderChatTokenGroup = (group: DisplayTokenGroup) => {
+                              if (group.isAnnotation) {
+                                const isQ = group.rawText === '[?]';
+                                return (
+                                  <span
+                                    className={`inline-block align-baseline px-1 py-0 rounded font-sans italic text-[11.5px] select-none ${
+                                      isQ
+                                        ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
+                                        : 'bg-[#EFECE3]/80 dark:bg-[#232830] text-[#6C6960] dark:text-[#9CA3AF]'
+                                    }`}
+                                  >
+                                    {group.rawText}
+                                  </span>
+                                );
+                              }
                               if (group.isStandalonePunct) {
                                 return (
                                   <span className="text-[#8A867C] select-none px-0.5">
@@ -2135,6 +2334,8 @@ export function ChatView({
                                   </span>
                                 );
                               }
+                              const langMeta = group.langCode ? getTranscriptLanguageMeta(group.langCode) : undefined;
+                              const langFontCls = langMeta?.fontClass || '';
                               const groupDir = group.dir === 'neutral' ? lineBaseDir : group.dir;
                               const isSinglePlain =
                                 group.subs.length === 1 &&
@@ -2143,10 +2344,18 @@ export function ChatView({
 
                               const subStates = group.subs.map((sub) => {
                                 const subFold = sub.clean ? foldClientSearch(sub.clean) : '';
+                                const chainFold = sub.chainRaw ? foldClientSearch(sub.chainRaw) : '';
                                 const matchedCut = subFold
                                   ? segCuts.find((c) => foldClientSearch(c.target.surface) === subFold)
                                   : undefined;
+                                const chainCut = chainFold
+                                  ? segCuts.find((c) => foldClientSearch(c.target.surface) === chainFold)
+                                  : undefined;
                                 const w = sub.timed;
+                                const playTimed =
+                                  (sub.chainId ? chainPlayRanges.get(sub.chainId) : undefined) ||
+                                  sub.chainTimed ||
+                                  w;
                                 const karaoke = computeWordKaraokeState(
                                   chatCurTime,
                                   w?.start,
@@ -2154,20 +2363,20 @@ export function ChatView({
                                   Boolean(w) && loadedKey === playKey,
                                 );
                                 const cutPlaying = Boolean(
-                                  matchedCut &&
-                                    activePlayback?.attestation.id === matchedCut.id &&
-                                    activePlayback.playing,
+                                  ((matchedCut && activePlayback?.attestation.id === matchedCut.id) ||
+                                    (chainCut && activePlayback?.attestation.id === chainCut.id)) &&
+                                    activePlayback?.playing,
                                 );
                                 const isSelectedWord =
                                   selectedChatWordCut?.segKey === playKey &&
-                                  selectedChatWordCut?.wordFold === subFold &&
-                                  Boolean(subFold);
-                                return { sub, subFold, matchedCut, w, karaoke, cutPlaying, isSelectedWord };
+                                  ((Boolean(subFold) && selectedChatWordCut?.wordFold === subFold) ||
+                                    (Boolean(chainFold) && selectedChatWordCut?.wordFold === chainFold));
+                                return { sub, subFold, chainFold, matchedCut, chainCut, w, playTimed, karaoke, cutPlaying, isSelectedWord };
                               });
 
                               const renderSub = (st: (typeof subStates)[number], sIdx: number) => {
-                                const { sub, subFold, matchedCut, w, karaoke, cutPlaying, isSelectedWord } = st;
-                                const clickable = Boolean(w || matchedCut);
+                                const { sub, subFold, chainFold, matchedCut, chainCut, w, playTimed, karaoke, cutPlaying, isSelectedWord } = st;
+                                const clickable = Boolean(playTimed || w || matchedCut || chainCut);
                                 const chainInfo = sub.chainId ? activeChains.get(sub.chainId) : undefined;
                                 const cIdx = typeof sub.chainIndex === 'number' ? sub.chainIndex : sIdx;
                                 const isPriorInChain = Boolean(chainInfo && chainInfo.maxActiveIdx > cIdx);
@@ -2213,28 +2422,69 @@ export function ChatView({
                                     type="button"
                                     dir={sub.dir}
                                     onClick={() => {
-                                      if (matchedCut && subFold) {
+                                      const activeCut = sub.chainId ? chainCut || matchedCut : matchedCut;
+                                      const activeFold = sub.chainId ? (chainCut ? chainFold : subFold) : subFold;
+                                      if (activeCut && activeFold) {
                                         setSelectedChatWordCut({
                                           segKey: playKey,
-                                          wordFold: subFold,
+                                          wordFold: activeFold,
                                           wordLabel: sub.clean || sub.display,
                                         });
-                                        if (cutPlaying) {
+                                      } else {
+                                        setSelectedChatWordCut(null);
+                                      }
+                                      // If part of a hyphenated chain, ALWAYS play the full chain span
+                                      if (sub.chainId && playTimed) {
+                                        if (chainCut && !(playingKey === playKey && audioRef.current && !audioRef.current.paused)) {
+                                          if (cutPlaying) stopPlayback();
+                                          else playAttestation(chainCut);
+                                        } else {
+                                          void handleChatPlayWordSmart(
+                                            playKey,
+                                            linked.rec,
+                                            linked.seg,
+                                            audioRefObj,
+                                            playTimed.start,
+                                            playTimed.end,
+                                            sub.chainRaw || sub.clean || sub.display,
+                                          );
+                                        }
+                                      } else if (matchedCut && subFold) {
+                                        if (playingKey === playKey && audioRef.current && !audioRef.current.paused) {
+                                          void handleChatPlayWordSmart(
+                                            playKey,
+                                            linked.rec,
+                                            linked.seg,
+                                            audioRefObj,
+                                            matchedCut.startSec,
+                                            matchedCut.endSec,
+                                            sub.clean || sub.display,
+                                          );
+                                        } else if (cutPlaying) {
                                           stopPlayback();
                                         } else {
                                           playAttestation(matchedCut);
                                         }
                                       } else if (w) {
-                                        setSelectedChatWordCut(null);
-                                        void handleChatWordJump(playKey, audioRefObj, w.start);
+                                        void handleChatPlayWordSmart(
+                                          playKey,
+                                          linked.rec,
+                                          linked.seg,
+                                          audioRefObj,
+                                          w.start,
+                                          w.end,
+                                          sub.clean || sub.display,
+                                        );
                                       }
                                     }}
                                     title={
-                                      matchedCut
-                                        ? `Saved cut (${matchedCut.startSec.toFixed(2)}s–${matchedCut.endSec.toFixed(2)}s) · Click to play & view cuts`
-                                        : w
-                                          ? `${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`
-                                          : undefined
+                                      sub.chainRaw && playTimed
+                                        ? `Play chain "${sub.chainRaw}" (${playTimed.start.toFixed(2)}s–${playTimed.end.toFixed(2)}s)`
+                                        : matchedCut
+                                          ? `Saved cut (${matchedCut.startSec.toFixed(2)}s–${matchedCut.endSec.toFixed(2)}s) · Click to play & view cuts`
+                                          : w
+                                            ? `${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`
+                                            : undefined
                                     }
                                     className={`inline-block relative align-baseline ${
                                       group.subs.length > 1 ? 'px-0.5' : 'px-1'
@@ -2243,7 +2493,7 @@ export function ChatView({
                                         ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
                                         : isSelectedWord
                                           ? 'bg-[#0F5C6E]/15 dark:bg-[#38BDF8]/20 text-[#0A4A5A] dark:text-[#BAE6FD]'
-                                          : matchedCut
+                                          : matchedCut || chainCut
                                             ? 'underline decoration-dotted decoration-[#0F5C6E]/80 dark:decoration-[#38BDF8]/80 underline-offset-2 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
                                             : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
                                     }`}
@@ -2268,10 +2518,14 @@ export function ChatView({
                                 );
                               };
                               if (isSinglePlain) {
-                                return renderSub(subStates[0], 0);
+                                return (
+                                  <span className={langFontCls}>
+                                    {renderSub(subStates[0], 0)}
+                                  </span>
+                                );
                               }
                               return (
-                                <span dir={groupDir} className="inline-flex items-baseline whitespace-nowrap">
+                                <span dir={groupDir} className={`inline-flex items-baseline whitespace-nowrap ${langFontCls}`}>
                                   {subStates.map((st, sIdx) => {
                                     const chainInfo = st.sub.chainId ? activeChains.get(st.sub.chainId) : undefined;
                                     const cIdx = typeof st.sub.chainIndex === 'number' ? st.sub.chainIndex : sIdx;
@@ -2326,51 +2580,75 @@ export function ChatView({
                             };
                             return (
                               <div className="pt-1 border-t border-[#E4E1D8] dark:border-[#252A30] space-y-1 text-xs">
-                                {linked.seg.words?.length || segCuts.length > 0 ? (
-                                  <div
-                                    dir={lineBaseDir}
-                                    className={`font-lang-scaled text-[13px] text-[#171614] dark:text-white leading-[1.75] break-words ${
-                                      isHebLine ? 'text-right' : 'text-left'
-                                    }`}
-                                  >
-                                    {bidiRuns.map((run) => {
-                                      if (run.isLineBreak) {
-                                        return <br key={run.key} />;
-                                      }
-                                      const runContent = run.groups.map((group, gIdx) => (
-                                        <Fragment key={group.key}>
-                                          {gIdx > 0 && !group.noSpaceBefore ? ' ' : null}
-                                          {renderChatTokenGroup(group)}
-                                        </Fragment>
-                                      ));
-                                      if (run.dir !== lineBaseDir) {
-                                        return (
-                                          <Fragment key={run.key}>
-                                            {run.spaceBefore ? ' ' : null}
-                                            {run.leadingPunctBeforeRun || null}
-                                            <bdi dir={run.dir} className="font-lang">
-                                              {runContent}
-                                            </bdi>
-                                            {run.trailingPunctAfterRun || null}
-                                          </Fragment>
-                                        );
-                                      }
+                                <div
+                                  dir={lineBaseDir}
+                                  className={`font-lang-scaled text-[13px] text-[#171614] dark:text-white leading-[1.75] break-words ${
+                                    isHebLine ? 'text-right' : 'text-left'
+                                  }`}
+                                >
+                                  {bidiRuns.map((run) => {
+                                    if (run.isLineBreak) {
+                                      return <br key={run.key} />;
+                                    }
+                                    const runContent = run.groups.map((group, gIdx) => (
+                                      <Fragment key={group.key}>
+                                        {gIdx > 0 && !group.noSpaceBefore ? ' ' : null}
+                                        {renderChatTokenGroup(group)}
+                                      </Fragment>
+                                    ));
+                                    if (run.langCode) {
+                                      const runLangMeta = getTranscriptLanguageMeta(run.langCode);
+                                      const shortLabel = runLangMeta?.shortLabel || run.langCode.toUpperCase();
+                                      const theme = getLangSpanTheme(run.langCode);
                                       return (
                                         <Fragment key={run.key}>
                                           {run.spaceBefore ? ' ' : null}
-                                          {runContent}
+                                          <bdi
+                                            dir={run.dir}
+                                            title={
+                                              runLangMeta
+                                                ? `Code-switch: ${runLangMeta.label}`
+                                                : `Language span: ${run.langCode}`
+                                            }
+                                            className={`inline border rounded-[4px] py-[1px] px-0.5 [box-decoration-break:clone] ${theme.frameClass} ${runLangMeta?.fontClass || ''}`}
+                                          >
+                                            <span
+                                              aria-hidden="true"
+                                              className={`inline-block align-baseline px-1 py-0 me-1 border-e font-mono text-[9px] font-bold uppercase tracking-wider leading-[1.45] rounded-s-[3px] select-none ${theme.startTagClass}`}
+                                            >
+                                              {shortLabel}
+                                            </span>
+                                            {runContent}
+                                            <span
+                                              aria-hidden="true"
+                                              className={`inline-block align-baseline px-1 ms-1 border-s font-mono text-[8.5px] font-semibold uppercase tracking-wider leading-[1.45] select-none ${theme.endCapClass}`}
+                                            >
+                                              /{shortLabel}
+                                            </span>
+                                          </bdi>
                                         </Fragment>
                                       );
-                                    })}
-                                  </div>
-                                ) : (
-                                  <div
-                                    dir={isHebLine ? 'rtl' : 'ltr'}
-                                    className={`font-lang-scaled text-[13px] text-[#171614] dark:text-white whitespace-pre-wrap ${isHebLine ? 'text-right' : ''}`}
-                                  >
-                                    {linked.seg.ld}
-                                  </div>
-                                )}
+                                    }
+                                    if (run.dir !== lineBaseDir) {
+                                      return (
+                                        <Fragment key={run.key}>
+                                          {run.spaceBefore ? ' ' : null}
+                                          {run.leadingPunctBeforeRun || null}
+                                          <bdi dir={run.dir} className="font-lang">
+                                            {runContent}
+                                          </bdi>
+                                          {run.trailingPunctAfterRun || null}
+                                        </Fragment>
+                                      );
+                                    }
+                                    return (
+                                      <Fragment key={run.key}>
+                                        {run.spaceBefore ? ' ' : null}
+                                        {runContent}
+                                      </Fragment>
+                                    );
+                                  })}
+                                </div>
                                 {selectedCutsForSeg.length > 0 && (
                                   <div className="pt-1 flex flex-wrap items-center gap-1">
                                     <span className="text-[10px] font-mono text-[#0F5C6E] dark:text-[#38BDF8]">
@@ -2457,6 +2735,63 @@ export function ChatView({
                               </div>
                             );
                           })() : null}
+
+                          {/* Expandable Inline Audio Waveform on Chat Voice Note */}
+                          {linked && expandedWaveKey === playKey && (
+                            <div className="pt-1.5 border-t border-[#E4E1D8] dark:border-[#252A30]">
+                              <InteractiveWaveformTimeline
+                                mode="segment"
+                                audioRef={audioRefObj}
+                                words={resolveSegmentWordStamps(linked.seg, segCuts)}
+                                currentSec={loadedKey === playKey ? chatCurTime : 0}
+                                isPlaying={playingKey === playKey}
+                                onTogglePlay={() => void handleTogglePlay(playKey, audioRefObj)}
+                                onSeek={(sec) => void handleChatWordJump(playKey, audioRefObj, sec)}
+                                onPlayWord={(w) =>
+                                  void handleChatPlayWordSmart(
+                                    playKey,
+                                    linked.rec,
+                                    linked.seg,
+                                    audioRefObj,
+                                    w.start,
+                                    w.end,
+                                    w.word,
+                                  )
+                                }
+                                onWordsChange={(nextWords) =>
+                                  void handleSaveChatWaveformWords(linked.rec, linked.seg, nextWords)
+                                }
+                                onOpenCutAligner={
+                                  onOpenWordClipAligner
+                                    ? (w) =>
+                                        onOpenWordClipAligner({
+                                          targetWord: w.word,
+                                          recordingId: linked.rec.id,
+                                          segmentId: linked.seg.id,
+                                          audioFilename: audioRefObj.filename,
+                                          audioUrl: audioRefObj.audioUrl,
+                                          driveFileId: audioRefObj.driveFileId,
+                                          speaker: linked.seg.sender || msg.sender || 'Grandma',
+                                          startSec: w.start,
+                                          endSec: w.end,
+                                          contextLd: linked.seg.ld || msgMeta.displayText,
+                                          contextHe: linked.seg.he,
+                                          contextEn: linked.seg.en,
+                                          attestation: w.lockedByCut,
+                                        })
+                                    : undefined
+                                }
+                                onAiStamp={
+                                  aiEnabled && hasAudioReady && linked.seg.ld?.trim()
+                                    ? () => void handleAiStampVoiceNote(linked.rec, linked.seg)
+                                    : undefined
+                                }
+                                aiBusy={stampingKey === playKey}
+                                onAttachAudio={(file) => void handleAttachAudioToMsg(msg, file)}
+                                height={120}
+                              />
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -2744,10 +3079,15 @@ export function ChatView({
                               </div>
                             </div>
                           ) : seg.ld?.trim() ? (() => {
+                            const resolvedUWords = resolveSegmentWordStamps(seg, uSegCuts);
+                            const uWordsForDisplay =
+                              (seg.words && seg.words.length > 0) || uSegCuts.length > 0
+                                ? resolvedUWords
+                                : undefined;
                             const { baseDir: uBaseDir, runs: bidiRunsU } = buildBidiDisplayRuns(
                               key,
                               seg.ld,
-                              seg.words,
+                              uWordsForDisplay,
                             );
                             const isHebU = uBaseDir === 'rtl';
                             const selectedCutsForU =
@@ -2757,15 +3097,36 @@ export function ChatView({
                                   )
                                 : [];
                             const activeChainsU = new Map<string, { maxActiveIdx: number; intensity: number }>();
+                            const chainPlayRangesU = new Map<string, WordTiming>();
                             for (const run of bidiRunsU) {
                               for (const grp of run.groups) {
                                 for (const sub of grp.subs) {
                                   if (!sub.chainId || typeof sub.chainIndex !== 'number') continue;
                                   const subFold = sub.clean ? foldClientSearch(sub.clean) : '';
+                                  const chainFold = sub.chainRaw ? foldClientSearch(sub.chainRaw) : '';
                                   const matchedCut = subFold
                                     ? uSegCuts.find((c) => foldClientSearch(c.target.surface) === subFold)
                                     : undefined;
+                                  const chainCut = chainFold
+                                    ? uSegCuts.find((c) => foldClientSearch(c.target.surface) === chainFold)
+                                    : undefined;
                                   const w = sub.timed;
+                                  const candidateSpan: WordTiming | undefined = chainCut
+                                    ? { word: sub.chainRaw || sub.display, start: chainCut.startSec, end: chainCut.endSec }
+                                    : sub.chainTimed ||
+                                      w ||
+                                      (matchedCut
+                                        ? { word: sub.display, start: matchedCut.startSec, end: matchedCut.endSec }
+                                        : undefined);
+                                  if (candidateSpan) {
+                                    const prevSpan = chainPlayRangesU.get(sub.chainId);
+                                    if (!prevSpan) {
+                                      chainPlayRangesU.set(sub.chainId, { ...candidateSpan });
+                                    } else {
+                                      prevSpan.start = Math.min(prevSpan.start, candidateSpan.start);
+                                      prevSpan.end = Math.max(prevSpan.end, candidateSpan.end);
+                                    }
+                                  }
                                   const karaoke = computeWordKaraokeState(
                                     chatCurTime,
                                     w?.start,
@@ -2773,9 +3134,9 @@ export function ChatView({
                                     Boolean(w) && loadedKey === key,
                                   );
                                   const cutPlaying = Boolean(
-                                    matchedCut &&
-                                      activePlayback?.attestation.id === matchedCut.id &&
-                                      activePlayback.playing,
+                                    ((matchedCut && activePlayback?.attestation.id === matchedCut.id) ||
+                                      (chainCut && activePlayback?.attestation.id === chainCut.id)) &&
+                                      activePlayback?.playing,
                                   );
                                   const inst = cutPlaying ? 1 : karaoke.active ? karaoke.intensity : 0;
                                   if (inst > 0) {
@@ -2793,6 +3154,20 @@ export function ChatView({
                               }
                             }
                             const renderUnlinkedTokenGroup = (group: DisplayTokenGroup) => {
+                              if (group.isAnnotation) {
+                                const isQ = group.rawText === '[?]';
+                                return (
+                                  <span
+                                    className={`inline-block align-baseline px-1 py-0 rounded font-sans italic text-[11.5px] select-none ${
+                                      isQ
+                                        ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
+                                        : 'bg-[#EFECE3]/80 dark:bg-[#232830] text-[#6C6960] dark:text-[#9CA3AF]'
+                                    }`}
+                                  >
+                                    {group.rawText}
+                                  </span>
+                                );
+                              }
                               if (group.isStandalonePunct) {
                                 return (
                                   <span className="text-[#8A867C] select-none px-0.5">
@@ -2800,6 +3175,8 @@ export function ChatView({
                                   </span>
                                 );
                               }
+                              const langMeta = group.langCode ? getTranscriptLanguageMeta(group.langCode) : undefined;
+                              const langFontCls = langMeta?.fontClass || '';
                               const groupDir = group.dir === 'neutral' ? uBaseDir : group.dir;
                               const isSinglePlain =
                                 group.subs.length === 1 &&
@@ -2808,10 +3185,18 @@ export function ChatView({
 
                               const subStates = group.subs.map((sub) => {
                                 const subFold = sub.clean ? foldClientSearch(sub.clean) : '';
+                                const chainFold = sub.chainRaw ? foldClientSearch(sub.chainRaw) : '';
                                 const matchedCut = subFold
                                   ? uSegCuts.find((c) => foldClientSearch(c.target.surface) === subFold)
                                   : undefined;
+                                const chainCut = chainFold
+                                  ? uSegCuts.find((c) => foldClientSearch(c.target.surface) === chainFold)
+                                  : undefined;
                                 const w = sub.timed;
+                                const playTimed =
+                                  (sub.chainId ? chainPlayRangesU.get(sub.chainId) : undefined) ||
+                                  sub.chainTimed ||
+                                  w;
                                 const karaoke = computeWordKaraokeState(
                                   chatCurTime,
                                   w?.start,
@@ -2819,20 +3204,20 @@ export function ChatView({
                                   Boolean(w) && loadedKey === key,
                                 );
                                 const cutPlaying = Boolean(
-                                  matchedCut &&
-                                    activePlayback?.attestation.id === matchedCut.id &&
-                                    activePlayback.playing,
+                                  ((matchedCut && activePlayback?.attestation.id === matchedCut.id) ||
+                                    (chainCut && activePlayback?.attestation.id === chainCut.id)) &&
+                                    activePlayback?.playing,
                                 );
                                 const isSelectedWord =
                                   selectedChatWordCut?.segKey === key &&
-                                  selectedChatWordCut?.wordFold === subFold &&
-                                  Boolean(subFold);
-                                return { sub, subFold, matchedCut, w, karaoke, cutPlaying, isSelectedWord };
+                                  ((Boolean(subFold) && selectedChatWordCut?.wordFold === subFold) ||
+                                    (Boolean(chainFold) && selectedChatWordCut?.wordFold === chainFold));
+                                return { sub, subFold, chainFold, matchedCut, chainCut, w, playTimed, karaoke, cutPlaying, isSelectedWord };
                               });
 
                               const renderSub = (st: (typeof subStates)[number], sIdx: number) => {
-                                const { sub, subFold, matchedCut, w, karaoke, cutPlaying, isSelectedWord } = st;
-                                const clickable = Boolean(w || matchedCut);
+                                const { sub, subFold, chainFold, matchedCut, chainCut, w, playTimed, karaoke, cutPlaying, isSelectedWord } = st;
+                                const clickable = Boolean(playTimed || w || matchedCut || chainCut);
                                 const chainInfo = sub.chainId ? activeChainsU.get(sub.chainId) : undefined;
                                 const cIdx = typeof sub.chainIndex === 'number' ? sub.chainIndex : sIdx;
                                 const isPriorInChain = Boolean(chainInfo && chainInfo.maxActiveIdx > cIdx);
@@ -2878,28 +3263,68 @@ export function ChatView({
                                     type="button"
                                     dir={sub.dir}
                                     onClick={() => {
-                                      if (matchedCut && subFold) {
+                                      const activeCut = sub.chainId ? chainCut || matchedCut : matchedCut;
+                                      const activeFold = sub.chainId ? (chainCut ? chainFold : subFold) : subFold;
+                                      if (activeCut && activeFold) {
                                         setSelectedChatWordCut({
                                           segKey: key,
-                                          wordFold: subFold,
+                                          wordFold: activeFold,
                                           wordLabel: sub.clean || sub.display,
                                         });
-                                        if (cutPlaying) {
+                                      } else {
+                                        setSelectedChatWordCut(null);
+                                      }
+                                      if (sub.chainId && playTimed) {
+                                        if (chainCut && !(playingKey === key && audioRef.current && !audioRef.current.paused)) {
+                                          if (cutPlaying) stopPlayback();
+                                          else playAttestation(chainCut);
+                                        } else {
+                                          void handleChatPlayWordSmart(
+                                            key,
+                                            rec,
+                                            seg,
+                                            audioObj,
+                                            playTimed.start,
+                                            playTimed.end,
+                                            sub.chainRaw || sub.clean || sub.display,
+                                          );
+                                        }
+                                      } else if (matchedCut && subFold) {
+                                        if (playingKey === key && audioRef.current && !audioRef.current.paused) {
+                                          void handleChatPlayWordSmart(
+                                            key,
+                                            rec,
+                                            seg,
+                                            audioObj,
+                                            matchedCut.startSec,
+                                            matchedCut.endSec,
+                                            sub.clean || sub.display,
+                                          );
+                                        } else if (cutPlaying) {
                                           stopPlayback();
                                         } else {
                                           playAttestation(matchedCut);
                                         }
                                       } else if (w) {
-                                        setSelectedChatWordCut(null);
-                                        void handleChatWordJump(key, audioObj, w.start);
+                                        void handleChatPlayWordSmart(
+                                          key,
+                                          rec,
+                                          seg,
+                                          audioObj,
+                                          w.start,
+                                          w.end,
+                                          sub.clean || sub.display,
+                                        );
                                       }
                                     }}
                                     title={
-                                      matchedCut
-                                        ? `Saved cut (${matchedCut.startSec.toFixed(2)}s–${matchedCut.endSec.toFixed(2)}s) · Click to play & view cuts`
-                                        : w
-                                          ? `${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`
-                                          : undefined
+                                      sub.chainRaw && playTimed
+                                        ? `Play chain "${sub.chainRaw}" (${playTimed.start.toFixed(2)}s–${playTimed.end.toFixed(2)}s)`
+                                        : matchedCut
+                                          ? `Saved cut (${matchedCut.startSec.toFixed(2)}s–${matchedCut.endSec.toFixed(2)}s) · Click to play & view cuts`
+                                          : w
+                                            ? `${w.start.toFixed(2)}s–${w.end.toFixed(2)}s · Click to jump`
+                                            : undefined
                                     }
                                     className={`inline-block relative align-baseline ${
                                       group.subs.length > 1 ? 'px-0.5' : 'px-1'
@@ -2908,7 +3333,7 @@ export function ChatView({
                                         ? 'text-[#0A4A5A] dark:text-[#BAE6FD]'
                                         : isSelectedWord
                                           ? 'bg-[#0F5C6E]/15 dark:bg-[#38BDF8]/20 text-[#0A4A5A] dark:text-[#BAE6FD]'
-                                          : matchedCut
+                                          : matchedCut || chainCut
                                             ? 'underline decoration-dotted decoration-[#0F5C6E]/80 dark:decoration-[#38BDF8]/80 underline-offset-2 hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
                                             : 'hover:bg-[#0F5C6E]/12 dark:hover:bg-[#38BDF8]/15'
                                     }`}
@@ -2933,10 +3358,14 @@ export function ChatView({
                                 );
                               };
                               if (isSinglePlain) {
-                                return renderSub(subStates[0], 0);
+                                return (
+                                  <span className={langFontCls}>
+                                    {renderSub(subStates[0], 0)}
+                                  </span>
+                                );
                               }
                               return (
-                                <span dir={groupDir} className="inline-flex items-baseline whitespace-nowrap">
+                                <span dir={groupDir} className={`inline-flex items-baseline whitespace-nowrap ${langFontCls}`}>
                                   {subStates.map((st, sIdx) => {
                                     const chainInfo = st.sub.chainId ? activeChainsU.get(st.sub.chainId) : undefined;
                                     const cIdx = typeof st.sub.chainIndex === 'number' ? st.sub.chainIndex : sIdx;
@@ -2991,51 +3420,75 @@ export function ChatView({
                             };
                             return (
                               <div className="pt-1 border-t border-[#ECEAE2] dark:border-[#232830] space-y-1">
-                                {seg.words?.length || uSegCuts.length > 0 ? (
-                                  <div
-                                    dir={uBaseDir}
-                                    className={`font-lang-scaled text-[13px] text-[#171614] dark:text-white leading-[1.75] break-words ${
-                                      isHebU ? 'text-right' : 'text-left'
-                                    }`}
-                                  >
-                                    {bidiRunsU.map((run) => {
-                                      if (run.isLineBreak) {
-                                        return <br key={run.key} />;
-                                      }
-                                      const runContent = run.groups.map((group, gIdx) => (
-                                        <Fragment key={group.key}>
-                                          {gIdx > 0 && !group.noSpaceBefore ? ' ' : null}
-                                          {renderUnlinkedTokenGroup(group)}
-                                        </Fragment>
-                                      ));
-                                      if (run.dir !== uBaseDir) {
-                                        return (
-                                          <Fragment key={run.key}>
-                                            {run.spaceBefore ? ' ' : null}
-                                            {run.leadingPunctBeforeRun || null}
-                                            <bdi dir={run.dir} className="font-lang">
-                                              {runContent}
-                                            </bdi>
-                                            {run.trailingPunctAfterRun || null}
-                                          </Fragment>
-                                        );
-                                      }
+                                <div
+                                  dir={uBaseDir}
+                                  className={`font-lang-scaled text-[13px] text-[#171614] dark:text-white leading-[1.75] break-words ${
+                                    isHebU ? 'text-right' : 'text-left'
+                                  }`}
+                                >
+                                  {bidiRunsU.map((run) => {
+                                    if (run.isLineBreak) {
+                                      return <br key={run.key} />;
+                                    }
+                                    const runContent = run.groups.map((group, gIdx) => (
+                                      <Fragment key={group.key}>
+                                        {gIdx > 0 && !group.noSpaceBefore ? ' ' : null}
+                                        {renderUnlinkedTokenGroup(group)}
+                                      </Fragment>
+                                    ));
+                                    if (run.langCode) {
+                                      const runLangMeta = getTranscriptLanguageMeta(run.langCode);
+                                      const shortLabel = runLangMeta?.shortLabel || run.langCode.toUpperCase();
+                                      const theme = getLangSpanTheme(run.langCode);
                                       return (
                                         <Fragment key={run.key}>
                                           {run.spaceBefore ? ' ' : null}
-                                          {runContent}
+                                          <bdi
+                                            dir={run.dir}
+                                            title={
+                                              runLangMeta
+                                                ? `Code-switch: ${runLangMeta.label}`
+                                                : `Language span: ${run.langCode}`
+                                            }
+                                            className={`inline border rounded-[4px] py-[1px] px-0.5 [box-decoration-break:clone] ${theme.frameClass} ${runLangMeta?.fontClass || ''}`}
+                                          >
+                                            <span
+                                              aria-hidden="true"
+                                              className={`inline-block align-baseline px-1 py-0 me-1 border-e font-mono text-[9px] font-bold uppercase tracking-wider leading-[1.45] rounded-s-[3px] select-none ${theme.startTagClass}`}
+                                            >
+                                              {shortLabel}
+                                            </span>
+                                            {runContent}
+                                            <span
+                                              aria-hidden="true"
+                                              className={`inline-block align-baseline px-1 ms-1 border-s font-mono text-[8.5px] font-semibold uppercase tracking-wider leading-[1.45] select-none ${theme.endCapClass}`}
+                                            >
+                                              /{shortLabel}
+                                            </span>
+                                          </bdi>
                                         </Fragment>
                                       );
-                                    })}
-                                  </div>
-                                ) : (
-                                  <div
-                                    dir={isHebU ? 'rtl' : 'ltr'}
-                                    className={`font-lang-scaled text-[13px] text-[#171614] dark:text-white whitespace-pre-wrap ${isHebU ? 'text-right' : ''}`}
-                                  >
-                                    {seg.ld}
-                                  </div>
-                                )}
+                                    }
+                                    if (run.dir !== uBaseDir) {
+                                      return (
+                                        <Fragment key={run.key}>
+                                          {run.spaceBefore ? ' ' : null}
+                                          {run.leadingPunctBeforeRun || null}
+                                          <bdi dir={run.dir} className="font-lang">
+                                            {runContent}
+                                          </bdi>
+                                          {run.trailingPunctAfterRun || null}
+                                        </Fragment>
+                                      );
+                                    }
+                                    return (
+                                      <Fragment key={run.key}>
+                                        {run.spaceBefore ? ' ' : null}
+                                        {runContent}
+                                      </Fragment>
+                                    );
+                                  })}
+                                </div>
                                 {selectedCutsForU.length > 0 && (
                                   <div className="pt-1 flex flex-wrap items-center gap-1">
                                     <span className="text-[10px] font-mono text-[#0F5C6E] dark:text-[#38BDF8]">

@@ -457,8 +457,9 @@ function buildNaghadaContextPrompt(fewShotContext?: string): string {
     : '';
 
   return `You are an expert computational linguist specializing in **Naghada (Naqadeh / Solduz) Jewish Neo-Aramaic (Lishan Didan)** — specifically the Naghada dialect, NOT Urmia and NOT Christian NENA.
-Orthography rules:
+Orthography & Prosody rules:
 - Use '+' before emphatic segments (e.g. +a, +r), '∅' for weak/zero radical, 'ə' for schwa, macrons ā ē ī ū ō, and consonants š č ž ṣ ṭ ġ/γ ḥ ʿ ʾ.
+- Stress & Nuclear Stress: Default word stress in Naghada is word-final (ultimate). A grave accent (\`\\u0300\`, e.g. yālè / yālè) marks intonation-group **nuclear stress** — it is the EXACT SAME lexical word as yāle, NOT a different word or separate lemma. An acute accent (\`\\u0301\`) marks non-default stress. Always omit nuclear-stress grave accents from dictionary headwords/lemmas and match yālè to yāle.
 - Respect Naghada features (e.g., axni/axnan 'we', ge/g- 'in', x-d-r 'become', annexed/construct forms, hyphenated clitics such as əm-rēši = əm + rēši).
 - Keep Hebrew glosses concise and natural in modern Israeli Hebrew.${extra}`;
 }
@@ -1171,7 +1172,7 @@ Your task is FORCED ALIGNMENT (timestamping): align the EXISTING transcript segm
 
 CRITICAL RULES:
 1. Do NOT rewrite, translate, or alter the spelling of the words in the existing transcript — keep every word token in each segment in the exact order given.
-2. Split hyphenated words at every '-' (e.g. "əm-rēši" → two separate word entries "əm" and "rēši") and timestamp each hyphen-separated part individually.
+2. Keep hyphenated words together as ONE single word entry (e.g. "əm-rēši" or "g-bet-mədraš" stays ONE word entry with the full chain's start and end — do NOT split on '-'). Skip bracketed non-speech annotations like "[chatter]", "[laughter]", "[pause]", "[?]", and unwrap inline language tags like "{he: לבית ספר}" so only the actual spoken words ("לבית", "ספר") are timed.
 3. Exact acoustic onset (NO DELAY): set each word's "start" at the VERY FIRST audible millisecond of that word's initial consonant or vowel onset — do NOT lag behind into the middle of the word or stressed vowel! Set "end" right when the word finishes sounding.
 4.${
     hasAnyAnchors
@@ -1179,7 +1180,7 @@ CRITICAL RULES:
       : ` Measure exact timestamps directly from the audio timing — do not drift late as the sentence progresses.`
   }
 5. Any "(approx window ...)" bracket is only a rough search hint — measure exact timestamps strictly from the actual audio timing and verified cuts.
-6. For each segment id, output accurate "start" and "end" times in seconds (0.01s precision) AND a "words" array with exact {"word", "start", "end"} for every word token (splitting on both spaces and hyphens '-') in that segment.
+6. For each segment id, output accurate "start" and "end" times in seconds (0.01s precision) AND a "words" array with exact {"word", "start", "end"} for every space-separated spoken word token (keeping hyphenated chains intact as one token, ignoring [...] tags and {lang:} wrappers) in that segment.
 7. Timestamps must be monotonically non-decreasing within each segment and stay within the audio duration.
 
 Existing transcript segments to timestamp:

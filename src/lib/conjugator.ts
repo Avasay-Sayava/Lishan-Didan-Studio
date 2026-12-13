@@ -50,16 +50,24 @@ export function generateNaghadaParadigm(rootText: string): { rows: ParadigmRow[]
   return { rows, error: anySuccess ? undefined : lastError || 'Root pattern not yet handled by conjugator rules' };
 }
 
+export function stripNuclearStress(input: string): string {
+  return (input || '')
+    .normalize('NFD')
+    .replace(/[\u0300\u030F]/g, '')
+    .normalize('NFC');
+}
+
 export function foldClientSearch(input: string): string {
   return (input || '')
-    .normalize('NFC')
+    .normalize('NFD')
     .toLowerCase()
-    .replace(/[\u0301\u0306]/g, '')
-    .replace(/[āáă]/g, 'a')
-    .replace(/[ēéĕ]/g, 'e')
-    .replace(/[īíĭ]/g, 'i')
-    .replace(/[ōóŏ]/g, 'o')
-    .replace(/[ūúŭ]/g, 'u')
+    .replace(/[\u0300\u0301\u0304\u0306\u030F\u02C8\u02CC]/g, '')
+    .normalize('NFC')
+    .replace(/[āáàă]/g, 'a')
+    .replace(/[ēéèĕḕḗ]/g, 'e')
+    .replace(/[īíìĭ]/g, 'i')
+    .replace(/[ōóòŏṑṓ]/g, 'o')
+    .replace(/[ūúùŭ]/g, 'u')
     .replace(/[+∅ʾʿ'’`\-/]/g, '')
     .replace(/γ/g, 'ġ')
     .trim();
@@ -67,9 +75,10 @@ export function foldClientSearch(input: string): string {
 
 export function guessConsonantSkeleton(word: string): string {
   return (word || '')
-    .normalize('NFC')
+    .normalize('NFD')
     .toLowerCase()
-    .replace(/[\u0301\u0306+]/g, '')
-    .replace(/[āēīōūáéíóúăĕĭŏŭaeiouə]/g, '')
+    .replace(/[\u0300\u0301\u0304\u0306\u030F\u02C8\u02CC+]/g, '')
+    .normalize('NFC')
+    .replace(/[āēīōūáéíóúàèìòùăĕĭŏŭḕḗṑṓaeiouə]/g, '')
     .replace(/[^a-zčšṣžġγḥʿʾ∅]/g, '');
 }

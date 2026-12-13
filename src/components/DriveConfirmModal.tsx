@@ -1,16 +1,20 @@
 import { CloudUpload, FileAudio, FolderLock, Layers, ShieldCheck, X } from 'lucide-react';
 import type { DriveSyncPlan, DriveUserInfo } from '../../shared/types';
+import type { DriveSyncSnapshot } from '../lib/googleDrive';
+import { SyncDiffPanel } from './SyncDiffPanel';
 
 interface DriveConfirmModalProps {
   open: boolean;
   user: DriveUserInfo | null;
   plan: DriveSyncPlan | null;
+  snapshot: DriveSyncSnapshot | null;
   includeWorkbench: boolean;
   onToggleWorkbench: (next: boolean) => void;
   busy: boolean;
   progressText?: string;
   onConfirm: () => void;
   onCancel: () => void;
+  onNotify?: (msg: string, tone?: 'info' | 'error') => void;
 }
 
 function fmtBytes(bytes: number): string {
@@ -21,18 +25,20 @@ function fmtBytes(bytes: number): string {
 
 /**
  * Mandatory explicit confirmation dialog shown before ANY Google Drive write,
- * overwrite, or audio upload. Never silently mutates the user's Google Drive.
+ * overwrite, or audio upload. Displays exact semantic and line-by-line diffs.
  */
 export function DriveConfirmModal({
   open,
   user,
   plan,
+  snapshot,
   includeWorkbench,
   onToggleWorkbench,
   busy,
   progressText,
   onConfirm,
   onCancel,
+  onNotify,
 }: DriveConfirmModalProps) {
   if (!open || !plan) return null;
 
@@ -43,9 +49,9 @@ export function DriveConfirmModal({
       aria-modal="true"
       aria-labelledby="drive-confirm-title"
     >
-      <div className="w-full max-w-lg rounded-md border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D] shadow-xl overflow-hidden text-[#171614] dark:text-[#ECEEEB]">
+      <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-md border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D] shadow-xl overflow-hidden text-[#171614] dark:text-[#ECEEEB]">
         {/* Header */}
-        <div className="px-4 py-3 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] flex items-center justify-between gap-2">
+        <div className="px-4 py-3 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <CloudUpload className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8] shrink-0" />
             <h2 id="drive-confirm-title" className="text-sm font-semibold truncate">
@@ -65,7 +71,7 @@ export function DriveConfirmModal({
         </div>
 
         {/* Body */}
-        <div className="p-4 space-y-3 text-xs">
+        <div className="p-4 space-y-3 text-xs overflow-y-auto flex-1 min-h-0">
           <div className="p-2.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] space-y-1">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[#6C6960] dark:text-[#8E959E]">Google Account</span>
@@ -78,38 +84,28 @@ export function DriveConfirmModal({
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[#6C6960] dark:text-[#8E959E]">Scope</span>
-              <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
-                drive.file (this app&apos;s folder only)
+              <span className="text-[#6C6960] dark:text-[#8E959E]">Changed Files</span>
+              <span className="font-mono text-[11px] tabular-nums">
+                {plan.curatedFiles.length + (includeWorkbench ? plan.workbenchFiles.length : 0)} text
+                {plan.audioUploads.length > 0 ? ` · ${plan.audioUploads.length} audio` : ''}
+                {(plan.skippedUnchangedCount ?? 0) > 0 ? (
+                  <span className="text-emerald-700 dark:text-emerald-400">
+                    {' '}· {plan.skippedUnchangedCount} unchanged skipped
+                  </span>
+                ) : null}
               </span>
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <div className="font-medium flex items-center justify-between gap-2">
-              <span>
-                {plan.isNewVault ? 'Create Vault & Write' : 'Update'} Curated Archive ({plan.curatedFiles.length} changed)
-              </span>
-              {(plan.skippedUnchangedCount ?? 0) > 0 && (
-                <span className="font-mono text-[10.5px] text-emerald-700 dark:text-emerald-400">
-                  {plan.skippedUnchangedCount} unchanged skipped
-                </span>
-              )}
-            </div>
-            <div className="max-h-32 overflow-y-auto p-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] font-mono text-[10.5px] text-[#57544C] dark:text-[#9CA3AF] space-y-0.5">
-              {plan.curatedFiles.length > 0 ? (
-                plan.curatedFiles.map((f) => (
-                  <div key={f} className="truncate">
-                    {f}
-                  </div>
-                ))
-              ) : (
-                <div className="text-emerald-700 dark:text-emerald-400">
-                  All curated files are already up to date on Drive.
-                </div>
-              )}
-            </div>
-          </div>
+          {/* Live Semantic & Line-by-Line Diff Viewer */}
+          <SyncDiffPanel
+            snapshot={snapshot}
+            isNewVault={plan.isNewVault}
+            includeWorkbench={includeWorkbench}
+            driveConnected={Boolean(user)}
+            maxListHeightClass="max-h-72"
+            onNotify={onNotify}
+          />
 
           {/* Private Cross-Device Workbench Toggle */}
           <label className="p-2.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] flex items-start gap-2 cursor-pointer">
@@ -127,15 +123,6 @@ export function DriveConfirmModal({
                   Also sync private <code className="font-mono">workbench/</code> (staging &amp; dismissed)
                 </span>
               </div>
-              {includeWorkbench && plan.workbenchFiles.length > 0 && (
-                <div className="font-mono text-[10.5px] text-[#0F5C6E] dark:text-[#38BDF8] space-y-0.5 pt-0.5">
-                  {plan.workbenchFiles.map((wf) => (
-                    <div key={wf} className="truncate">
-                      {wf}
-                    </div>
-                  ))}
-                </div>
-              )}
               <p className="text-[11px] text-[#6C6960] dark:text-[#8E959E]">
                 Lets you edit staged WhatsApp &amp; fieldwork drafts across your phone and computer. Strictly kept out of
                 curated exports, archives, PDFs, and GitHub pushes.
@@ -153,7 +140,7 @@ export function DriveConfirmModal({
                   {plan.audioUploads.length > 1 ? 's' : ''} to <code className="font-mono">audio/</code>
                 </span>
               </div>
-              <div className="max-h-20 overflow-y-auto font-mono text-[10.5px] text-[#57544C] dark:text-[#CBD5E1] space-y-0.5">
+              <div className="max-h-24 overflow-y-auto font-mono text-[10.5px] text-[#57544C] dark:text-[#CBD5E1] space-y-0.5 tabular-nums">
                 {plan.audioUploads.map((a) => (
                   <div key={a.filename} className="flex items-center justify-between gap-2">
                     <span className="truncate">{a.filename}</span>
@@ -167,7 +154,7 @@ export function DriveConfirmModal({
           <div className="flex items-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-400">
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
             <span>
-              Runs in the background directly from your browser to your private Google Drive — you can keep working while files upload.
+              Runs in the background directly from your browser to your private Google Drive — you can cancel anytime.
             </span>
           </div>
 
@@ -179,7 +166,7 @@ export function DriveConfirmModal({
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-2.5 border-t border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] flex items-center justify-end gap-2">
+        <div className="px-4 py-2.5 border-t border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] flex items-center justify-end gap-2 shrink-0">
           <button
             type="button"
             onClick={onCancel}
