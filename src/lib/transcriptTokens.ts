@@ -29,60 +29,44 @@ export function getTranscriptLanguageMeta(code?: string): TranscriptLanguageMeta
 }
 
 export interface LangSpanTheme {
-  frameClass: string;
-  startTagClass: string;
-  endCapClass: string;
+  spanClass: string;
+  labelClass: string;
 }
 
 export function getLangSpanTheme(code?: string): LangSpanTheme {
   const norm = (code || '').trim().toLowerCase();
   if (norm === 'he') {
     return {
-      frameClass:
-        'bg-sky-500/[0.08] dark:bg-sky-400/[0.11] border-sky-600/35 dark:border-sky-400/40',
-      startTagClass:
-        'bg-sky-600/15 dark:bg-sky-400/20 text-sky-900 dark:text-sky-200 border-sky-600/25 dark:border-sky-400/30',
-      endCapClass:
-        'text-sky-800/70 dark:text-sky-300/75 border-sky-600/25 dark:border-sky-400/30',
+      spanClass:
+        'bg-sky-500/[0.08] dark:bg-sky-400/[0.11] border-b-[1.5px] border-sky-500/55 dark:border-sky-400/55',
+      labelClass: 'text-sky-700 dark:text-sky-300',
     };
   }
   if (norm === 'fa') {
     return {
-      frameClass:
-        'bg-amber-500/[0.09] dark:bg-amber-400/[0.11] border-amber-600/35 dark:border-amber-400/40',
-      startTagClass:
-        'bg-amber-600/15 dark:bg-amber-400/20 text-amber-900 dark:text-amber-200 border-amber-600/25 dark:border-amber-400/30',
-      endCapClass:
-        'text-amber-800/70 dark:text-amber-300/75 border-amber-600/25 dark:border-amber-400/30',
+      spanClass:
+        'bg-amber-500/[0.08] dark:bg-amber-400/[0.11] border-b-[1.5px] border-amber-500/55 dark:border-amber-400/55',
+      labelClass: 'text-amber-700 dark:text-amber-300',
     };
   }
   if (norm === 'ar') {
     return {
-      frameClass:
-        'bg-emerald-500/[0.08] dark:bg-emerald-400/[0.11] border-emerald-600/35 dark:border-emerald-400/40',
-      startTagClass:
-        'bg-emerald-600/15 dark:bg-emerald-400/20 text-emerald-900 dark:text-emerald-200 border-emerald-600/25 dark:border-emerald-400/30',
-      endCapClass:
-        'text-emerald-800/70 dark:text-emerald-300/75 border-emerald-600/25 dark:border-emerald-400/30',
+      spanClass:
+        'bg-emerald-500/[0.08] dark:bg-emerald-400/[0.11] border-b-[1.5px] border-emerald-500/55 dark:border-emerald-400/55',
+      labelClass: 'text-emerald-700 dark:text-emerald-300',
     };
   }
   if (norm === 'ku') {
     return {
-      frameClass:
-        'bg-violet-500/[0.08] dark:bg-violet-400/[0.11] border-violet-600/35 dark:border-violet-400/40',
-      startTagClass:
-        'bg-violet-600/15 dark:bg-violet-400/20 text-violet-900 dark:text-violet-200 border-violet-600/25 dark:border-violet-400/30',
-      endCapClass:
-        'text-violet-800/70 dark:text-violet-300/75 border-violet-600/25 dark:border-violet-400/30',
+      spanClass:
+        'bg-violet-500/[0.08] dark:bg-violet-400/[0.11] border-b-[1.5px] border-violet-500/55 dark:border-violet-400/55',
+      labelClass: 'text-violet-700 dark:text-violet-300',
     };
   }
   return {
-    frameClass:
-      'bg-slate-500/[0.08] dark:bg-slate-400/[0.12] border-slate-500/35 dark:border-slate-400/40',
-    startTagClass:
-      'bg-slate-600/15 dark:bg-slate-400/20 text-slate-800 dark:text-slate-200 border-slate-500/25 dark:border-slate-400/30',
-    endCapClass:
-      'text-slate-700/70 dark:text-slate-300/75 border-slate-500/25 dark:border-slate-400/30',
+    spanClass:
+      'bg-slate-500/[0.08] dark:bg-slate-400/[0.12] border-b-[1.5px] border-slate-500/50 dark:border-slate-400/50',
+    labelClass: 'text-slate-600 dark:text-slate-300',
   };
 }
 
@@ -482,11 +466,13 @@ export function buildBidiDisplayRuns(
   // keep them in the opposite-script run ONLY if sandwiched between two opposite-script tokens.
   const resolvedDirs: Array<'rtl' | 'ltr'> = groups.map((g, i) => {
     if (g.isLineBreak) return baseDir;
+    // Always respect the actual script written inside a token first (e.g. `{he: bet-séfer}` is Latin LTR,
+    // while `{he: בית ספר}` is Hebrew RTL). Only fall back to language default dir when the token is neutral.
+    if (g.dir !== 'neutral') return g.dir;
     if (g.langCode) {
       const lm = getTranscriptLanguageMeta(g.langCode);
       if (lm) return lm.dir;
     }
-    if (g.dir !== 'neutral') return g.dir;
     let prevDir: 'rtl' | 'ltr' | null = null;
     for (let k = i - 1; k >= 0; k--) {
       if (groups[k].isLineBreak) break;

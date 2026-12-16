@@ -712,10 +712,10 @@ export interface WorkspaceState {
 
 interface HistorySnapshot {
   action: string;
-  words: WordEntry[];
-  roots: RootEntry[];
-  transcripts: TranscriptRecording[];
-  attestations: Attestation[];
+  words?: WordEntry[];
+  roots?: RootEntry[];
+  transcripts?: TranscriptRecording[];
+  attestations?: Attestation[];
 }
 
 function emptyWorkspace(): WorkspaceState {
@@ -834,6 +834,99 @@ class LocalStudioStore {
   private audioUrlCache = new Map<string, string>();
   private wordnetAntonyms: Record<string, string[]> = {};
   private antonymsLoaded = false;
+  private coverageCache: {
+    words: WordEntry[];
+    roots: RootEntry[];
+    attestations: Attestation[];
+    entryMeta: EntryAcademicMeta[];
+    report: CoverageReport;
+  } | null = null;
+  private surfaceIndexCache: {
+    words: WordEntry[];
+    roots: RootEntry[];
+    attestations: Attestation[];
+    index: Map<string, SurfaceMatch[]>;
+  } | null = null;
+  private detectorCache: {
+    words: WordEntry[];
+    roots: RootEntry[];
+    transcripts: TranscriptRecording[];
+    dismissed: WorkspaceState['dismissed'];
+    antonymsLoaded: boolean;
+    report: DetectorReport;
+  } | null = null;
+  private elicitationCache: {
+    words: WordEntry[];
+    roots: RootEntry[];
+    transcripts: TranscriptRecording[];
+    attestations: Attestation[];
+    dismissed: WorkspaceState['dismissed'];
+    items: ElicitationItem[];
+  } | null = null;
+  private audioKeyIndex: {
+    exact: Set<string>;
+    lower: Map<string, string>;
+    stem: Map<string, string>;
+    wa: Map<string, string>;
+    readySet: Set<string>;
+    driveIndexRef: Record<string, { fileId: string; name: string }>;
+  } | null = null;
+  private audioBlobCache = new Map<string, LocalAudioRecord>();
+  private readonly MAX_AUDIO_BLOB_CACHE = 32;
+
+  private invalidateAudioIndex(clearBlobs = false) {
+    this.audioKeyIndex = null;
+    if (clearBlobs) this.audioBlobCache.clear();
+  }
+
+  private cacheAudioBlob(rec: LocalAudioRecord) {
+    this.audioBlobCache.delete(rec.filename);
+    this.audioBlobCache.set(rec.filename, rec);
+    if (this.audioBlobCache.size > this.MAX_AUDIO_BLOB_CACHE) {
+      const oldest = this.audioBlobCache.keys().next().value;
+      if (oldest !== undefined) this.audioBlobCache.delete(oldest);
+    }
+  }
+
+  private async ensureAudioKeyIndex() {
+    await this.ensureLoaded();
+    const driveIdx = this.state.driveAudioIndex || {};
+    if (this.audioKeyIndex && this.audioKeyIndex.driveIndexRef === driveIdx) {
+      return this.audioKeyIndex;
+    }
+    const keys = await idbGetAllKeys(STORE_AUDIO);
+    const exact = new Set<string>();
+    const lower = new Map<string, string>();
+    const stem = new Map<string, string>();
+    const wa = new Map<string, string>();
+    const readySet = new Set<string>();
+
+    for (const k of keys) {
+      exact.add(k);
+      const baseLower = basenameOf(k).toLowerCase();
+      if (baseLower && !lower.has(baseLower)) lower.set(baseLower, k);
+      const norm = normalizeAudioKey(k);
+      if (norm && norm.length >= 2 && !stem.has(norm)) stem.set(norm, k);
+      const waTok = extractWaMediaToken(k);
+      if (waTok && !wa.has(waTok)) wa.set(waTok, k);
+
+      readySet.add(k);
+      readySet.add(k.toLowerCase());
+      if (norm) readySet.add(`stem:${norm}`);
+      if (waTok) readySet.add(`wa:${waTok}`);
+    }
+    for (const k of Object.keys(driveIdx)) {
+      readySet.add(k);
+      readySet.add(k.toLowerCase());
+      const norm = normalizeAudioKey(k);
+      if (norm) readySet.add(`stem:${norm}`);
+      const waTok = extractWaMediaToken(k);
+      if (waTok) readySet.add(`wa:${waTok}`);
+    }
+
+    this.audioKeyIndex = { exact, lower, stem, wa, readySet, driveIndexRef: driveIdx };
+    return this.audioKeyIndex;
+  }
 
   async ensureLoaded(): Promise<WorkspaceState> {
     if (this.loaded) return this.state;
@@ -869,14 +962,19 @@ class LocalStudioStore {
     await idbPut(STORE_WORKSPACE, this.state, 'state');
   }
 
-  private pushUndo(action: string) {
-    this.undoStack.push({
-      action,
-      words: structuredClone(this.state.words),
-      roots: structuredClone(this.state.roots),
-      transcripts: structuredClone(this.state.transcripts),
-      attestations: structuredClone(this.state.attestations),
-    });
+  private pushUndo(action: string, scope: 'all' | 'lexicon' | 'transcripts' = 'all') {
+    const snap: HistorySnapshot = { action };
+    if (scope === 'all' || scope === 'lexicon') {
+      snap.words = structuredClone(this.state.words);
+      snap.roots = structuredClone(this.state.roots);
+    }
+    if (scope === 'all' || scope === 'transcripts') {
+      snap.transcripts = structuredClone(this.state.transcripts);
+    }
+    if (scope === 'all') {
+      snap.attestations = structuredClone(this.state.attestations);
+    }
+    this.undoStack.push(snap);
     if (this.undoStack.length > 35) this.undoStack.shift();
     this.redoStack = [];
   }
@@ -928,17 +1026,24 @@ class LocalStudioStore {
     await this.ensureLoaded();
     const prev = this.undoStack.pop();
     if (!prev) return { ok: false, meta: this.getMeta() };
-    this.redoStack.push({
-      action: prev.action,
-      words: structuredClone(this.state.words),
-      roots: structuredClone(this.state.roots),
-      transcripts: structuredClone(this.state.transcripts),
-      attestations: structuredClone(this.state.attestations),
-    });
-    this.state.words = prev.words;
-    this.state.roots = prev.roots;
-    this.state.transcripts = prev.transcripts;
-    this.state.attestations = prev.attestations;
+    const redoSnap: HistorySnapshot = { action: prev.action };
+    if (prev.words !== undefined) {
+      redoSnap.words = structuredClone(this.state.words);
+      this.state.words = prev.words;
+    }
+    if (prev.roots !== undefined) {
+      redoSnap.roots = structuredClone(this.state.roots);
+      this.state.roots = prev.roots;
+    }
+    if (prev.transcripts !== undefined) {
+      redoSnap.transcripts = structuredClone(this.state.transcripts);
+      this.state.transcripts = prev.transcripts;
+    }
+    if (prev.attestations !== undefined) {
+      redoSnap.attestations = structuredClone(this.state.attestations);
+      this.state.attestations = prev.attestations;
+    }
+    this.redoStack.push(redoSnap);
     this.state.dirtyCount++;
     await this.persist();
     return { ok: true, action: prev.action, meta: this.getMeta() };
@@ -948,41 +1053,60 @@ class LocalStudioStore {
     await this.ensureLoaded();
     const next = this.redoStack.pop();
     if (!next) return { ok: false, meta: this.getMeta() };
-    this.undoStack.push({
-      action: next.action,
-      words: structuredClone(this.state.words),
-      roots: structuredClone(this.state.roots),
-      transcripts: structuredClone(this.state.transcripts),
-      attestations: structuredClone(this.state.attestations),
-    });
-    this.state.words = next.words;
-    this.state.roots = next.roots;
-    this.state.transcripts = next.transcripts;
-    this.state.attestations = next.attestations;
+    const undoSnap: HistorySnapshot = { action: next.action };
+    if (next.words !== undefined) {
+      undoSnap.words = structuredClone(this.state.words);
+      this.state.words = next.words;
+    }
+    if (next.roots !== undefined) {
+      undoSnap.roots = structuredClone(this.state.roots);
+      this.state.roots = next.roots;
+    }
+    if (next.transcripts !== undefined) {
+      undoSnap.transcripts = structuredClone(this.state.transcripts);
+      this.state.transcripts = next.transcripts;
+    }
+    if (next.attestations !== undefined) {
+      undoSnap.attestations = structuredClone(this.state.attestations);
+      this.state.attestations = next.attestations;
+    }
+    this.undoStack.push(undoSnap);
     this.state.dirtyCount++;
     await this.persist();
     return { ok: true, action: next.action, meta: this.getMeta() };
   }
 
   private ensureReciprocalCf(sourceId: string, cfs?: CfItem[]) {
-    for (const item of cfs || []) {
+    if (!cfs || cfs.length === 0) return;
+    const wordAdds = new Map<string, CfItem>();
+    const rootAdds = new Map<string, CfItem>();
+    for (const item of cfs) {
       const targetId = getCfId(item);
       if (!targetId || targetId === sourceId || isCfOneWay(item)) continue;
       const relation = typeof item === 'object' ? item.relation : undefined;
       const reciprocal: CfItem = relation ? { id: sourceId, relation } : sourceId;
-      const tw = this.state.words.find((w) => w.id === targetId);
-      if (tw) {
-        if (!(tw.cf || []).some((c) => getCfId(c) === sourceId)) {
-          tw.cf = [...(tw.cf || []), reciprocal];
-        }
-        continue;
-      }
-      const tr = this.state.roots.find((r) => r.id === targetId);
-      if (tr) {
-        if (!(tr.cf || []).some((c) => getCfId(c) === sourceId)) {
-          tr.cf = [...(tr.cf || []), reciprocal];
-        }
-      }
+      if (targetId.startsWith('r')) rootAdds.set(targetId, reciprocal);
+      else wordAdds.set(targetId, reciprocal);
+    }
+    if (wordAdds.size > 0) {
+      let changed = false;
+      const nextWords = this.state.words.map((w) => {
+        const rec = wordAdds.get(w.id);
+        if (!rec || (w.cf || []).some((c) => getCfId(c) === sourceId)) return w;
+        changed = true;
+        return { ...w, cf: [...(w.cf || []), rec] };
+      });
+      if (changed) this.state.words = nextWords;
+    }
+    if (rootAdds.size > 0) {
+      let changed = false;
+      const nextRoots = this.state.roots.map((r) => {
+        const rec = rootAdds.get(r.id);
+        if (!rec || (r.cf || []).some((c) => getCfId(c) === sourceId)) return r;
+        changed = true;
+        return { ...r, cf: [...(r.cf || []), rec] };
+      });
+      if (changed) this.state.roots = nextRoots;
     }
   }
 
@@ -1001,7 +1125,7 @@ class LocalStudioStore {
       word: normalizeOrthography(input.word || '').trim(),
       meanings,
     });
-    this.pushUndo(`${isNew ? 'Add' : 'Edit'} word "${entry.word}"`);
+    this.pushUndo(`${isNew ? 'Add' : 'Edit'} word "${entry.word}"`, 'lexicon');
     this.state.words = sortWordsInPlace([
       ...this.state.words.filter((w) => w.id !== id),
       entry,
@@ -1016,13 +1140,14 @@ class LocalStudioStore {
     await this.ensureLoaded();
     const target = this.state.words.find((w) => w.id === id);
     if (!target) return { ok: false, meta: this.getMeta() };
-    this.pushUndo(`Delete word "${target.word}"`);
-    this.state.words = this.state.words.filter((w) => w.id !== id);
-    for (const w of this.state.words) {
-      if (w.cf) w.cf = w.cf.filter((c) => getCfId(c) !== id);
-    }
-    for (const r of this.state.roots) {
-      if (r.cf) r.cf = r.cf.filter((c) => getCfId(c) !== id);
+    this.pushUndo(`Delete word "${target.word}"`, 'lexicon');
+    this.state.words = this.state.words
+      .filter((w) => w.id !== id)
+      .map((w) => (w.cf?.some((c) => getCfId(c) === id) ? { ...w, cf: w.cf.filter((c) => getCfId(c) !== id) } : w));
+    if (this.state.roots.some((r) => r.cf?.some((c) => getCfId(c) === id))) {
+      this.state.roots = this.state.roots.map((r) =>
+        r.cf?.some((c) => getCfId(c) === id) ? { ...r, cf: r.cf.filter((c) => getCfId(c) !== id) } : r,
+      );
     }
     this.state.dirtyCount++;
     await this.persist();
@@ -1048,7 +1173,7 @@ class LocalStudioStore {
       root: normalizeOrthography(input.root || '').trim(),
       stems,
     });
-    this.pushUndo(`${isNew ? 'Add' : 'Edit'} root "${entry.root}"`);
+    this.pushUndo(`${isNew ? 'Add' : 'Edit'} root "${entry.root}"`, 'lexicon');
     this.state.roots = sortRootsInPlace([
       ...this.state.roots.filter((r) => r.id !== id),
       entry,
@@ -1063,13 +1188,14 @@ class LocalStudioStore {
     await this.ensureLoaded();
     const target = this.state.roots.find((r) => r.id === id);
     if (!target) return { ok: false, meta: this.getMeta() };
-    this.pushUndo(`Delete root "${target.root}"`);
-    this.state.roots = this.state.roots.filter((r) => r.id !== id);
-    for (const w of this.state.words) {
-      if (w.cf) w.cf = w.cf.filter((c) => getCfId(c) !== id);
-    }
-    for (const r of this.state.roots) {
-      if (r.cf) r.cf = r.cf.filter((c) => getCfId(c) !== id);
+    this.pushUndo(`Delete root "${target.root}"`, 'lexicon');
+    this.state.roots = this.state.roots
+      .filter((r) => r.id !== id)
+      .map((r) => (r.cf?.some((c) => getCfId(c) === id) ? { ...r, cf: r.cf.filter((c) => getCfId(c) !== id) } : r));
+    if (this.state.words.some((w) => w.cf?.some((c) => getCfId(c) === id))) {
+      this.state.words = this.state.words.map((w) =>
+        w.cf?.some((c) => getCfId(c) === id) ? { ...w, cf: w.cf.filter((c) => getCfId(c) !== id) } : w,
+      );
     }
     this.state.dirtyCount++;
     await this.persist();
@@ -1120,24 +1246,47 @@ class LocalStudioStore {
 
   private rewriteRefs(oldId: string, newId: string) {
     const rx = new RegExp(`\\b${oldId}\\b`, 'g');
-    for (const w of this.state.words) {
-      if (w.root && rx.test(w.root)) w.root = w.root.replace(rx, newId);
-      if (w.cf) {
-        w.cf = w.cf
+    let wordsChanged = false;
+    const nextWords = this.state.words.map((w) => {
+      const rootHit = Boolean(w.root && rx.test(w.root));
+      rx.lastIndex = 0;
+      const cfHit = Boolean(w.cf?.some((c) => getCfId(c) === oldId));
+      if (!rootHit && !cfHit) return w;
+      wordsChanged = true;
+      return {
+        ...w,
+        ...(rootHit && w.root ? { root: w.root.replace(rx, newId) } : {}),
+        ...(cfHit && w.cf
+          ? {
+              cf: w.cf
+                .map((c) => (getCfId(c) === oldId ? (typeof c === 'string' ? newId : { ...c, id: newId }) : c))
+                .filter((c) => getCfId(c) !== w.id),
+            }
+          : {}),
+      };
+    });
+    if (wordsChanged) this.state.words = nextWords;
+
+    let rootsChanged = false;
+    const nextRoots = this.state.roots.map((r) => {
+      if (!r.cf?.some((c) => getCfId(c) === oldId)) return r;
+      rootsChanged = true;
+      return {
+        ...r,
+        cf: r.cf
           .map((c) => (getCfId(c) === oldId ? (typeof c === 'string' ? newId : { ...c, id: newId }) : c))
-          .filter((c) => getCfId(c) !== w.id);
-      }
-    }
-    for (const r of this.state.roots) {
-      if (r.cf) {
-        r.cf = r.cf
-          .map((c) => (getCfId(c) === oldId ? (typeof c === 'string' ? newId : { ...c, id: newId }) : c))
-          .filter((c) => getCfId(c) !== r.id);
-      }
-    }
-    for (const a of this.state.attestations) {
-      if (a.target.entryId === oldId) a.target.entryId = newId;
-    }
+          .filter((c) => getCfId(c) !== r.id),
+      };
+    });
+    if (rootsChanged) this.state.roots = nextRoots;
+
+    let attsChanged = false;
+    const nextAtts = this.state.attestations.map((a) => {
+      if (a.target.entryId !== oldId) return a;
+      attsChanged = true;
+      return { ...a, target: { ...a.target, entryId: newId } };
+    });
+    if (attsChanged) this.state.attestations = nextAtts;
   }
 
   private computeSpeakerInitials(name: string): string {
@@ -1405,7 +1554,7 @@ class LocalStudioStore {
     if (idx >= 0) {
       this.state.transcripts = this.state.transcripts.map((t, i) => (i === idx ? record : t));
     } else {
-      this.pushUndo(`Add recording "${record.title || record.id}"`);
+      this.pushUndo(`Add recording "${record.title || record.id}"`, 'transcripts');
       this.state.transcripts = [record, ...this.state.transcripts];
     }
     this.syncSpeakersFromCorpus();
@@ -1422,7 +1571,7 @@ class LocalStudioStore {
     const idx = this.state.transcripts.findIndex((t) => t.id === id);
     if (idx < 0) throw new Error(`Recording "${id}" not found`);
     const existing = this.state.transcripts[idx];
-    this.pushUndo(`Rename "${existing.title}"`);
+    this.pushUndo(`Rename "${existing.title}"`, 'transcripts');
     const updated: TranscriptRecording = normalizeDeepText({
       ...existing,
       title: patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
@@ -1441,7 +1590,7 @@ class LocalStudioStore {
     await this.ensureLoaded();
     const existing = this.state.transcripts.find((t) => t.id === id);
     if (!existing) throw new Error(`Recording "${id}" not found`);
-    this.pushUndo(`Delete "${existing.title}"`);
+    this.pushUndo(`Delete "${existing.title}"`, 'transcripts');
     this.state.transcripts = this.state.transcripts.filter((t) => t.id !== id);
     this.state.igt = this.state.igt.filter((g) => g.recordingId !== id);
     this.state.dirtyCount++;
@@ -1612,6 +1761,8 @@ class LocalStudioStore {
       updatedAt: new Date().toISOString(),
     };
     await idbPut(STORE_AUDIO, rec);
+    this.cacheAudioBlob(rec);
+    this.invalidateAudioIndex();
     const objectUrl = URL.createObjectURL(normalizedBlob);
     this.audioUrlCache.set(safeName, objectUrl);
     this.state.dirtyCount++;
@@ -1624,26 +1775,8 @@ class LocalStudioStore {
   }
 
   async getAudioFilenameSet(): Promise<Set<string>> {
-    await this.ensureLoaded();
-    const keys = await idbGetAllKeys(STORE_AUDIO);
-    const out = new Set<string>();
-    for (const k of keys) {
-      out.add(k);
-      out.add(k.toLowerCase());
-      const norm = normalizeAudioKey(k);
-      if (norm) out.add(`stem:${norm}`);
-      const wa = extractWaMediaToken(k);
-      if (wa) out.add(`wa:${wa}`);
-    }
-    for (const k of Object.keys(this.state.driveAudioIndex || {})) {
-      out.add(k);
-      out.add(k.toLowerCase());
-      const norm = normalizeAudioKey(k);
-      if (norm) out.add(`stem:${norm}`);
-      const wa = extractWaMediaToken(k);
-      if (wa) out.add(`wa:${wa}`);
-    }
-    return out;
+    const idx = await this.ensureAudioKeyIndex();
+    return idx.readySet;
   }
 
   hasSegmentAudioInSet(
@@ -1885,6 +2018,7 @@ class LocalStudioStore {
     const flushBatch = async () => {
       if (!batch.length) return;
       await idbPutBatch(STORE_AUDIO, batch.splice(0, batch.length));
+      this.invalidateAudioIndex();
     };
 
     for (const file of audioFiles) {
@@ -2037,6 +2171,8 @@ class LocalStudioStore {
       updatedAt: new Date().toISOString(),
     };
     await idbPut(STORE_AUDIO, recAudio);
+    this.cacheAudioBlob(recAudio);
+    this.invalidateAudioIndex();
     const prevUrl = this.audioUrlCache.get(filename);
     if (prevUrl) {
       try {
@@ -2072,13 +2208,16 @@ class LocalStudioStore {
       audio_url: `local_audio:${filename}`,
       segments: nextSegments,
     };
-    this.state.transcripts[idx] = updated;
-    for (const att of this.state.attestations) {
+    this.state.transcripts = this.state.transcripts.map((t, i) => (i === idx ? updated : t));
+    let attsChanged = false;
+    const nextAtts = this.state.attestations.map((att) => {
       if (att.recordingId === recordingId && (isLongRec || !att.audioFilename)) {
-        att.audioFilename = filename;
-        att.audioUrl = `local_audio:${filename}`;
+        attsChanged = true;
+        return { ...att, audioFilename: filename, audioUrl: `local_audio:${filename}` };
       }
-    }
+      return att;
+    });
+    if (attsChanged) this.state.attestations = nextAtts;
     this.state.dirtyCount++;
     await this.persist();
     return { transcript: updated, filename, meta: this.getMeta() };
@@ -2095,14 +2234,17 @@ class LocalStudioStore {
 
     const filename = basenameOf(file.name) || `${segmentId}.opus`;
     const { blob, mimeType } = normalizeBlobForPlayback(file, filename);
-    await idbPut(STORE_AUDIO, {
+    const segAudioRec: LocalAudioRecord = {
       filename,
       blob,
       mimeType,
       bytes: blob.size,
       dirty: true,
       updatedAt: new Date().toISOString(),
-    });
+    };
+    await idbPut(STORE_AUDIO, segAudioRec);
+    this.cacheAudioBlob(segAudioRec);
+    this.invalidateAudioIndex();
     const prevUrl = this.audioUrlCache.get(filename);
     if (prevUrl) {
       try {
@@ -2172,14 +2314,21 @@ class LocalStudioStore {
             driveFileId: seg.driveFileId || single.driveFileId,
             notes: seg.notes || single.notes,
           });
-          for (const att of this.state.attestations) {
+          let attChanged = false;
+          const nextAtts = this.state.attestations.map((att) => {
             if (att.recordingId === single.id && (!att.segmentId || att.segmentId === seg.id)) {
-              att.recordingId = monthRec.id;
-              att.segmentId = newSegId;
-              att.audioFilename = att.audioFilename || fn;
-              att.audioUrl = att.audioUrl || `local_audio:${fn}`;
+              attChanged = true;
+              return {
+                ...att,
+                recordingId: monthRec.id,
+                segmentId: newSegId,
+                audioFilename: att.audioFilename || fn,
+                audioUrl: att.audioUrl || `local_audio:${fn}`,
+              };
             }
-          }
+            return att;
+          });
+          if (attChanged) this.state.attestations = nextAtts;
           for (const g of this.state.igt) {
             if (g.recordingId === single.id && g.segmentId === seg.id) {
               g.recordingId = monthRec.id;
@@ -2268,35 +2417,81 @@ class LocalStudioStore {
       ref.filename,
       ref.audioUrl?.startsWith('local_audio:') ? ref.audioUrl.slice(12) : basenameOf(ref.audioUrl || ''),
     ].filter(Boolean) as string[];
+    if (rawCandidates.length === 0) return null;
 
+    // 1. Instant O(1) RAM blob cache hit (0ms, zero IndexedDB transaction)
     for (const cand of rawCandidates) {
-      const exact = await idbGet<LocalAudioRecord>(STORE_AUDIO, cand);
-      if (exact?.blob) return exact;
-      const base = basenameOf(cand);
-      if (base && base !== cand) {
-        const byBase = await idbGet<LocalAudioRecord>(STORE_AUDIO, base);
-        if (byBase?.blob) return byBase;
+      const hit = this.audioBlobCache.get(cand) || this.audioBlobCache.get(basenameOf(cand));
+      if (hit?.blob) {
+        this.cacheAudioBlob(hit);
+        return hit;
       }
     }
 
-    // Fallback: match case-insensitively, by stem, or by WhatsApp PTT/AUD/iOS AUDIO token across stored keys
-    if (rawCandidates.length > 0) {
-      const allKeys = await idbGetAllKeys(STORE_AUDIO);
-      for (const cand of rawCandidates) {
-        const lower = basenameOf(cand).toLowerCase();
-        const norm = normalizeAudioKey(cand);
-        const wa = extractWaMediaToken(cand);
-        const matchedKey = allKeys.find(
-          (k) =>
-            basenameOf(k).toLowerCase() === lower ||
-            (wa && extractWaMediaToken(k) === wa) ||
-            (norm && norm.length >= 2 && normalizeAudioKey(k) === norm),
-        );
-        if (matchedKey) {
-          const hit = await idbGet<LocalAudioRecord>(STORE_AUDIO, matchedKey);
-          if (hit?.blob) return hit;
+    // 2. O(1) pre-indexed key lookup (exact -> lowercase basename -> WhatsApp token -> normalized stem)
+    const idx = await this.ensureAudioKeyIndex();
+    let matchedKey: string | undefined;
+    for (const cand of rawCandidates) {
+      if (idx.exact.has(cand)) {
+        matchedKey = cand;
+        break;
+      }
+      const base = basenameOf(cand);
+      if (base && idx.exact.has(base)) {
+        matchedKey = base;
+        break;
+      }
+      const lower = base.toLowerCase();
+      const byLower = idx.lower.get(lower);
+      if (byLower) {
+        matchedKey = byLower;
+        break;
+      }
+      const wa = extractWaMediaToken(cand);
+      if (wa) {
+        const byWa = idx.wa.get(wa);
+        if (byWa) {
+          matchedKey = byWa;
+          break;
         }
       }
+      const norm = normalizeAudioKey(cand);
+      if (norm && norm.length >= 2) {
+        const byStem = idx.stem.get(norm);
+        if (byStem) {
+          matchedKey = byStem;
+          break;
+        }
+      }
+    }
+
+    if (!matchedKey) return null;
+    const cachedMatched = this.audioBlobCache.get(matchedKey);
+    if (cachedMatched?.blob) {
+      this.cacheAudioBlob(cachedMatched);
+      return cachedMatched;
+    }
+    const hit = await idbGet<LocalAudioRecord>(STORE_AUDIO, matchedKey);
+    if (hit?.blob) {
+      this.cacheAudioBlob(hit);
+      return hit;
+    }
+    return null;
+  }
+
+  /**
+   * Local-only audio blob lookup (RAM cache -> IndexedDB) without triggering Google Drive downloads.
+   * Used by background precalc/preload so idle warming never consumes network bandwidth.
+   */
+  async getLocalAudioBlobOnly(ref: {
+    audioUrl?: string;
+    filename?: string;
+    driveFileId?: string;
+  }): Promise<{ blob: Blob; filename: string } | null> {
+    await this.ensureLoaded();
+    const local = await this.lookupAudioRecord(ref);
+    if (local?.blob) {
+      return { blob: local.blob, filename: local.filename };
     }
     return null;
   }
@@ -2312,7 +2507,7 @@ class LocalStudioStore {
       const blob = await downloadDriveAudioBlob(driveHit.fileId);
       const cacheKey = driveHit.name || `drive_${driveHit.fileId}.webm`;
       const { blob: normBlob, mimeType } = normalizeBlobForPlayback(blob, cacheKey);
-      await idbPut(STORE_AUDIO, {
+      const rec: LocalAudioRecord = {
         filename: cacheKey,
         blob: normBlob,
         mimeType,
@@ -2320,7 +2515,10 @@ class LocalStudioStore {
         driveFileId: driveHit.fileId,
         dirty: false,
         updatedAt: new Date().toISOString(),
-      } satisfies LocalAudioRecord);
+      };
+      await idbPut(STORE_AUDIO, rec);
+      this.cacheAudioBlob(rec);
+      this.invalidateAudioIndex();
       return { blob: normBlob, filename: cacheKey };
     }
     return null;
@@ -2348,7 +2546,7 @@ class LocalStudioStore {
       const blob = await downloadDriveAudioBlob(driveHit.fileId);
       const cacheKey = driveHit.name || `drive_${driveHit.fileId}.webm`;
       const { blob: normBlob, mimeType } = normalizeBlobForPlayback(blob, cacheKey);
-      await idbPut(STORE_AUDIO, {
+      const rec: LocalAudioRecord = {
         filename: cacheKey,
         blob: normBlob,
         mimeType,
@@ -2356,7 +2554,10 @@ class LocalStudioStore {
         driveFileId: driveHit.fileId,
         dirty: false,
         updatedAt: new Date().toISOString(),
-      } satisfies LocalAudioRecord);
+      };
+      await idbPut(STORE_AUDIO, rec);
+      this.cacheAudioBlob(rec);
+      this.invalidateAudioIndex();
       const url = URL.createObjectURL(normBlob);
       this.audioUrlCache.set(cacheKey, url);
       if (fname) this.audioUrlCache.set(fname, url);
@@ -2524,6 +2725,7 @@ class LocalStudioStore {
     const branch = this.state.githubBranch;
     this.state = { ...emptyWorkspace(), githubRepo: repo, githubBranch: branch };
     await idbClear(STORE_AUDIO);
+    this.invalidateAudioIndex(true);
     await idbPut(STORE_WORKSPACE, {}, 'drive_sync_baseline').catch(() => {});
     await this.persist();
     return { ok: true, clearedAudioFiles: stats.count, meta: this.getMeta() };
@@ -3773,15 +3975,42 @@ class LocalStudioStore {
 
   // ---- Pure Client-Side Linguistic Engines (Coverage, Lookup, Auto-Attest, Detectors, WhatsApp, Exports) ----
   computeCoverage(): CoverageReport {
-    return computeCoverageReport(
+    const cached = this.coverageCache;
+    if (
+      cached &&
+      cached.words === this.state.words &&
+      cached.roots === this.state.roots &&
+      cached.attestations === this.state.attestations &&
+      cached.entryMeta === this.state.entryMeta
+    ) {
+      return cached.report;
+    }
+    const report = computeCoverageReport(
       this.state.words,
       this.state.roots,
       this.state.attestations,
       new Map(this.state.entryMeta.map((m) => [m.entryId, m])),
     );
+    this.coverageCache = {
+      words: this.state.words,
+      roots: this.state.roots,
+      attestations: this.state.attestations,
+      entryMeta: this.state.entryMeta,
+      report,
+    };
+    return report;
   }
 
   private buildSurfaceIndex(): Map<string, SurfaceMatch[]> {
+    const cached = this.surfaceIndexCache;
+    if (
+      cached &&
+      cached.words === this.state.words &&
+      cached.roots === this.state.roots &&
+      cached.attestations === this.state.attestations
+    ) {
+      return cached.index;
+    }
     const index = new Map<string, SurfaceMatch[]>();
     const attCounts = new Map<string, number>();
     for (const a of this.state.attestations) {
@@ -3847,6 +4076,12 @@ class LocalStudioStore {
         }
       }
     }
+    this.surfaceIndexCache = {
+      words: this.state.words,
+      roots: this.state.roots,
+      attestations: this.state.attestations,
+      index,
+    };
     return index;
   }
 
@@ -3974,8 +4209,19 @@ class LocalStudioStore {
   async runDetectors(): Promise<DetectorReport> {
     await this.ensureLoaded();
     const antonyms = await this.loadWordnetAntonyms();
-    const { words, roots, transcripts } = this.state;
-    const dismissed = new Set(this.state.dismissed.map((d) => d.key));
+    const { words, roots, transcripts, dismissed: dismissedArr } = this.state;
+    const cached = this.detectorCache;
+    if (
+      cached &&
+      cached.words === words &&
+      cached.roots === roots &&
+      cached.transcripts === transcripts &&
+      cached.dismissed === dismissedArr &&
+      cached.antonymsLoaded === this.antonymsLoaded
+    ) {
+      return cached.report;
+    }
+    const dismissed = new Set(dismissedArr.map((d) => d.key));
     const wordById = new Map(words.map((w) => [w.id, w]));
     const rootById = new Map(roots.map((r) => [r.id, r]));
     const isDism = (k: string) => dismissed.has(k);
@@ -4222,7 +4468,7 @@ class LocalStudioStore {
     }
     unindexedTokens.sort((a, b) => b.count - a.count);
 
-    return {
+    const report: DetectorReport = {
       duplicates: duplicates.slice(0, 80),
       rootMatches: rootMatches.slice(0, 100),
       cfGaps: cfGaps.slice(0, 120),
@@ -4230,11 +4476,31 @@ class LocalStudioStore {
       unindexedTokens: unindexedTokens.slice(0, 100),
       dismissedCount: dismissed.size,
     };
+    this.detectorCache = {
+      words,
+      roots,
+      transcripts,
+      dismissed: dismissedArr,
+      antonymsLoaded: this.antonymsLoaded,
+      report,
+    };
+    return report;
   }
 
   buildElicitationQueue(): ElicitationItem[] {
-    const { words, roots, transcripts, attestations } = this.state;
-    const dismissed = new Set(this.state.dismissed.map((d) => d.key));
+    const { words, roots, transcripts, attestations, dismissed: dismissedArr } = this.state;
+    const cached = this.elicitationCache;
+    if (
+      cached &&
+      cached.words === words &&
+      cached.roots === roots &&
+      cached.transcripts === transcripts &&
+      cached.attestations === attestations &&
+      cached.dismissed === dismissedArr
+    ) {
+      return cached.items;
+    }
+    const dismissed = new Set(dismissedArr.map((d) => d.key));
     const attestedEntries = new Set(attestations.map((a) => a.target.entryId));
     const attestedSurfaces = new Set(attestations.map((a) => `${a.target.entryId}|${foldForSearch(a.target.surface)}`));
     const items: ElicitationItem[] = [];
@@ -4352,6 +4618,14 @@ class LocalStudioStore {
       }
     }
 
+    this.elicitationCache = {
+      words,
+      roots,
+      transcripts,
+      attestations,
+      dismissed: dismissedArr,
+      items,
+    };
     return items;
   }
 
@@ -4555,6 +4829,7 @@ class LocalStudioStore {
       const flush = async () => {
         if (!batch.length) return;
         await idbPutBatch(STORE_AUDIO, batch.splice(0, batch.length));
+        this.invalidateAudioIndex();
       };
 
       for (const file of selectedFiles) {

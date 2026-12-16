@@ -179,6 +179,9 @@ function transliterateWordToken(raw: string): string {
   return isEmphaticWord && !joined.includes('ˤ') ? `ˁ${joined}` : joined;
 }
 
+const IPA_CACHE = new Map<string, string>();
+const MAX_IPA_CACHE = 4096;
+
 /**
  * Computes deterministic Naghada IPA wrapped in /.../.
  * Handles multi-word expressions, slash variants, and root skeletons gracefully.
@@ -186,6 +189,11 @@ function transliterateWordToken(raw: string): string {
 export function computeNaghadaIpa(input: string, isRoot = false): string {
   const trimmed = (input || '').trim();
   if (!trimmed) return '';
+  const cacheKey = `${isRoot ? '1' : '0'}|${trimmed}`;
+  const cached = IPA_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  let result: string;
   if (isRoot) {
     // For consonantal roots like "+r-x-š" or "∅-d-y", render consonant skeleton IPA
     const isEmph = trimmed.includes('+');
@@ -202,19 +210,26 @@ export function computeNaghadaIpa(input: string, isRoot = false): string {
         });
         return sub.join('/');
       });
-    return `/${isEmph ? 'ˁ' : ''}${parts.join('-')}/`;
+    result = `/${isEmph ? 'ˁ' : ''}${parts.join('-')}/`;
+  } else {
+    const words = trimmed.split(/\s+/).filter(Boolean);
+    const rendered = words.map((w) => {
+      if (w.includes('/')) {
+        return w
+          .split('/')
+          .map((part) => transliterateWordToken(part))
+          .filter(Boolean)
+          .join(' ~ ');
+      }
+      return transliterateWordToken(w);
+    });
+    result = `/${rendered.filter(Boolean).join(' ')}/`;
   }
 
-  const words = trimmed.split(/\s+/).filter(Boolean);
-  const rendered = words.map((w) => {
-    if (w.includes('/')) {
-      return w
-        .split('/')
-        .map((part) => transliterateWordToken(part))
-        .filter(Boolean)
-        .join(' ~ ');
-    }
-    return transliterateWordToken(w);
-  });
-  return `/${rendered.filter(Boolean).join(' ')}/`;
+  if (IPA_CACHE.size >= MAX_IPA_CACHE) {
+    const firstKey = IPA_CACHE.keys().next().value;
+    if (firstKey !== undefined) IPA_CACHE.delete(firstKey);
+  }
+  IPA_CACHE.set(cacheKey, result);
+  return result;
 }

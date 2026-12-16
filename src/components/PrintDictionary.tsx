@@ -1,26 +1,27 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import type { CfItem, EntryAcademicMeta, RootEntry, WordEntry } from '../../shared/types';
 import { computeNaghadaIpa } from '../../shared/naghadaIpa';
-import { buildEntityIndex } from '../lib/entityResolver';
+import { buildEntityIndex, type EntityIndex } from '../lib/entityResolver';
 
 interface PrintDictionaryProps {
   words: WordEntry[];
   roots: RootEntry[];
   entryMeta?: EntryAcademicMeta[];
+  resolver?: EntityIndex;
 }
 
 function letterBucket(raw: string): string {
-  const s = (raw || '').trim().replace(/^[+*\-–—\s]+/, '');
+  const s = (raw || '').normalize('NFC').trim().replace(/^[+*\-–—\s]+/, '');
   if (!s) return '#';
   const ch = Array.from(s)[0] || '#';
   if (ch === '∅' || ch === 'ʔ' || ch === 'ʾ') return '∅';
   const lower = ch.toLowerCase();
-  if (lower === 'ā' || lower === 'á') return 'A';
-  if (lower === 'ē' || lower === 'é') return 'E';
-  if (lower === 'ī' || lower === 'í') return 'I';
-  if (lower === 'ō' || lower === 'ó') return 'O';
-  if (lower === 'ū' || lower === 'ú') return 'U';
-  if (lower === 'ə') return 'Ə';
+  if (lower === 'ā' || lower === 'á' || lower === 'à') return 'A';
+  if (lower === 'ē' || lower === 'é' || lower === 'è') return 'E';
+  if (lower === 'ī' || lower === 'í' || lower === 'ì') return 'I';
+  if (lower === 'ō' || lower === 'ó' || lower === 'ò') return 'O';
+  if (lower === 'ū' || lower === 'ú' || lower === 'ù') return 'U';
+  if (lower === 'ə' || lower === 'ə́' || lower === 'ə̀') return 'Ə';
   if (lower === 'č') return 'Č';
   if (lower === 'ġ' || lower === 'γ') return 'Ġ';
   if (lower === 'š') return 'Š';
@@ -30,8 +31,13 @@ function letterBucket(raw: string): string {
   return lower.toUpperCase();
 }
 
-export function PrintDictionary({ words, roots, entryMeta = [] }: PrintDictionaryProps) {
-  const resolver = useMemo(() => buildEntityIndex(words, roots), [words, roots]);
+export const PrintDictionary = memo(function PrintDictionary({
+  words,
+  roots,
+  entryMeta = [],
+  resolver: passedResolver,
+}: PrintDictionaryProps) {
+  const resolver = useMemo(() => passedResolver ?? buildEntityIndex(words, roots), [passedResolver, words, roots]);
   const metaById = useMemo(() => new Map(entryMeta.map((m) => [m.entryId, m])), [entryMeta]);
 
   const formatReadableCf = (cfs?: CfItem[]): string => {
@@ -59,25 +65,25 @@ export function PrintDictionary({ words, roots, entryMeta = [] }: PrintDictionar
   };
 
   const wordGroups = useMemo(() => {
-    const groups: Array<{ letter: string; items: WordEntry[] }> = [];
+    const byLetter = new Map<string, WordEntry[]>();
     for (const w of words) {
       const letter = letterBucket(w.word);
-      const last = groups[groups.length - 1];
-      if (!last || last.letter !== letter) groups.push({ letter, items: [w] });
-      else last.items.push(w);
+      const bucket = byLetter.get(letter);
+      if (bucket) bucket.push(w);
+      else byLetter.set(letter, [w]);
     }
-    return groups;
+    return Array.from(byLetter.entries()).map(([letter, items]) => ({ letter, items }));
   }, [words]);
 
   const rootGroups = useMemo(() => {
-    const groups: Array<{ letter: string; items: RootEntry[] }> = [];
+    const byLetter = new Map<string, RootEntry[]>();
     for (const r of roots) {
       const letter = letterBucket(r.root);
-      const last = groups[groups.length - 1];
-      if (!last || last.letter !== letter) groups.push({ letter, items: [r] });
-      else last.items.push(r);
+      const bucket = byLetter.get(letter);
+      if (bucket) bucket.push(r);
+      else byLetter.set(letter, [r]);
     }
-    return groups;
+    return Array.from(byLetter.entries()).map(([letter, items]) => ({ letter, items }));
   }, [roots]);
 
   const englishIndex = useMemo(() => {
@@ -154,7 +160,7 @@ export function PrintDictionary({ words, roots, entryMeta = [] }: PrintDictionar
                   )}
                   {' — '}
                   {(w.meanings || []).map((m, idx) => (
-                    <span key={m.id || idx}>
+                    <span key={`${w.id}_m_${m.id || ''}_${idx}`}>
                       {idx > 0 ? '; ' : ''}
                       {(w.meanings || []).length > 1 ? <b>{idx + 1}. </b> : null}
                       {m.meaning_en}
@@ -223,8 +229,8 @@ export function PrintDictionary({ words, roots, entryMeta = [] }: PrintDictionar
                   <span className="font-lang font-bold tracking-wider">{r.root}</span>
                   {ipa && <span className="text-[8.5pt] text-neutral-600"> /{ipa}/</span>}
                   {r.from && <span className="italic text-[8.5pt] text-neutral-600"> ({r.from})</span>}
-                  {(r.stems || []).map((st) => (
-                    <div key={st.id} className="pl-3 text-[9pt]">
+                  {(r.stems || []).map((st, stIdx) => (
+                    <div key={`${r.id}_st_${st.id || ''}_${stIdx}`} className="pl-3 text-[9pt]">
                       <span className="font-semibold">Stem {st.stem}</span>
                       {(st.transitivity || st.telicity) && (
                         <span className="italic text-[8pt] text-neutral-600">
@@ -245,7 +251,7 @@ export function PrintDictionary({ words, roots, entryMeta = [] }: PrintDictionar
                       )}
                       {' — '}
                       {(st.meanings || []).map((m, idx) => (
-                        <span key={m.id || idx}>
+                        <span key={`${r.id}_${stIdx}_m_${m.id || ''}_${idx}`}>
                           {idx > 0 ? '; ' : ''}
                           {m.meaning_en}
                           {m.meaning_he ? (
@@ -292,4 +298,4 @@ export function PrintDictionary({ words, roots, entryMeta = [] }: PrintDictionar
       )}
     </div>
   );
-}
+});

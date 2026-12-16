@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
@@ -27,11 +27,14 @@ import type {
 } from '../../shared/types';
 import { computeNaghadaIpa } from '../../shared/naghadaIpa';
 import { api } from '../lib/api';
+import { CutProgressFill } from '../lib/audioCutContext';
 import { prewarmCutAudio } from '../lib/audioSlice';
+import { prewarmAttestationCut } from '../lib/prewarmEngine';
 import type { EntityIndex } from '../lib/entityResolver';
 import { foldClientSearch, generateNaghadaParadigm, guessConsonantSkeleton } from '../lib/conjugator';
 import { EntityRefLink } from './EntityRefLink';
 import { EntitySearchPicker } from './EntitySearchPicker';
+import { ToggleFilterButton, WindowSearchInput } from './FilterToolbar';
 import type { WordClipAlignerInitial } from './WordClipAlignerModal';
 
 const POS_OPTIONS = [
@@ -109,7 +112,6 @@ interface GlossaryViewProps {
   attestations: Attestation[];
   resolver: EntityIndex;
   entryMetaMap: Map<string, EntryAcademicMeta>;
-  globalSearch: string;
   selectedEntry: { type: 'word' | 'root'; id: string } | null;
   aiEnabled?: boolean;
   onSelectEntry: (sel: { type: 'word' | 'root'; id: string } | null) => void;
@@ -132,7 +134,6 @@ export function GlossaryView({
   attestations,
   resolver,
   entryMetaMap,
-  globalSearch,
   selectedEntry,
   aiEnabled = true,
   onSelectEntry,
@@ -149,8 +150,10 @@ export function GlossaryView({
   onNotify,
 }: GlossaryViewProps) {
   const [mode, setMode] = useState<'word' | 'root'>(selectedEntry?.type || 'word');
-  const [posFilter, setPosFilter] = useState<string>('all');
-  const [qualityFilter, setQualityFilter] = useState<'all' | 'missing_gloss' | 'has_audio' | 'no_audio'>('all');
+  const [search, setSearch] = useState('');
+  const [posFilters, setPosFilters] = useState<string[]>([]);
+  const [audioFilter, setAudioFilter] = useState<'all' | 'has_audio' | 'no_audio'>('all');
+  const [missingGlossOnly, setMissingGlossOnly] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(80);
 
   // Isolated draft state (fixes leaked draftEntry bug!)
@@ -228,61 +231,129 @@ export function GlossaryView({
     return map;
   }, [words, roots]);
 
-  // Filtered lists (matching headwords, inflected sub-forms like axni, roots, English & Hebrew glosses, and IDs)
-  const filteredWords = useMemo(() => {
-    const q = foldClientSearch(globalSearch);
-    const rawQ = globalSearch.trim().toLowerCase();
-    return words.filter((w) => {
-      if (posFilter !== 'all' && w.pos !== posFilter) return false;
-      if (qualityFilter === 'missing_gloss') {
-        const hasMissing = (w.meanings || []).some((m) => !m.meaning_en || !m.meaning_he);
-        if (!hasMissing) return false;
-      } else if (qualityFilter === 'has_audio') {
-        if (!attestationsByEntry.has(w.id)) return false;
-      } else if (qualityFilter === 'no_audio') {
-        if (attestationsByEntry.has(w.id)) return false;
-      }
-      if (!rawQ) return true;
-      if (w.id.toLowerCase().includes(rawQ)) return true;
-      if (foldClientSearch(w.word).includes(q)) return true;
+  const availablePosCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const w of words) {
+      if (w.pos) counts.set(w.pos, (counts.get(w.pos) || 0) + 1);
+    }
+    return POS_OPTIONS.filter((p) => (counts.get(p) || 0) > 0).map((p) => ({
+      pos: p,
+      count: counts.get(p) || 0,
+    }));
+  }, [words]);
+
+  const deferredSearch = useDeferredValue(search);
+
+  // Precomputed folded search records so keystrokes do zero Unicode NFD/regex work per entry
+  const wordSearchIndex = useMemo(() => {
+    const map = new Map<
+      string,
+      { idL: string; wordFold: string; formsFold: string[]; enLower: string[]; heRaw: string[]; hasMissing: boolean }
+    >();
+    for (const w of words) {
+      const formsFold: string[] = [];
       if (w.forms) {
         for (const v of Object.values(w.forms)) {
           if (!v) continue;
           const arr = Array.isArray(v) ? v : [v];
-          if (arr.some((s) => foldClientSearch(s).includes(q))) return true;
+          for (const s of arr) {
+            if (s) formsFold.push(foldClientSearch(s));
+          }
         }
       }
-      if ((w.meanings || []).some((m) => (m.meaning_en || '').toLowerCase().includes(rawQ) || (m.meaning_he || '').includes(globalSearch.trim()))) {
-        return true;
+      const enLower: string[] = [];
+      const heRaw: string[] = [];
+      let hasMissing = false;
+      for (const m of w.meanings || []) {
+        if (!m.meaning_en || !m.meaning_he) hasMissing = true;
+        if (m.meaning_en) enLower.push(m.meaning_en.toLowerCase());
+        if (m.meaning_he) heRaw.push(m.meaning_he);
       }
+      map.set(w.id, {
+        idL: w.id.toLowerCase(),
+        wordFold: foldClientSearch(w.word),
+        formsFold,
+        enLower,
+        heRaw,
+        hasMissing,
+      });
+    }
+    return map;
+  }, [words]);
+
+  const rootSearchIndex = useMemo(() => {
+    const map = new Map<
+      string,
+      { idL: string; rootFold: string; basesFold: string[]; enLower: string[]; heRaw: string[]; hasMissing: boolean }
+    >();
+    for (const r of roots) {
+      const basesFold: string[] = [];
+      const enLower: string[] = [];
+      const heRaw: string[] = [];
+      let hasMissing = false;
+      for (const st of r.stems || []) {
+        for (const b of Object.values(st.bases || {})) {
+          if (b) basesFold.push(foldClientSearch(b));
+        }
+        for (const m of st.meanings || []) {
+          if (!m.meaning_en || !m.meaning_he) hasMissing = true;
+          if (m.meaning_en) enLower.push(m.meaning_en.toLowerCase());
+          if (m.meaning_he) heRaw.push(m.meaning_he);
+        }
+      }
+      map.set(r.id, {
+        idL: r.id.toLowerCase(),
+        rootFold: foldClientSearch(r.root),
+        basesFold,
+        enLower,
+        heRaw,
+        hasMissing,
+      });
+    }
+    return map;
+  }, [roots]);
+
+  // Filtered lists (matching headwords, inflected sub-forms like axni, roots, English & Hebrew glosses, and IDs)
+  const filteredWords = useMemo(() => {
+    const trimmed = deferredSearch.trim();
+    const q = trimmed ? foldClientSearch(trimmed) : '';
+    const rawQ = trimmed.toLowerCase();
+    return words.filter((w) => {
+      if (posFilters.length > 0 && !posFilters.includes(w.pos || '')) return false;
+      const idx = wordSearchIndex.get(w.id);
+      if (missingGlossOnly && !idx?.hasMissing) return false;
+      if (audioFilter === 'has_audio' && !attestationsByEntry.has(w.id)) return false;
+      if (audioFilter === 'no_audio' && attestationsByEntry.has(w.id)) return false;
+      if (!rawQ) return true;
+      if (!idx) return false;
+      if (idx.idL.includes(rawQ)) return true;
+      if (idx.wordFold.includes(q)) return true;
+      if (idx.formsFold.some((s) => s.includes(q))) return true;
+      if (idx.enLower.some((s) => s.includes(rawQ))) return true;
+      if (idx.heRaw.some((s) => s.includes(trimmed))) return true;
       return false;
     });
-  }, [words, globalSearch, posFilter, qualityFilter, attestationsByEntry]);
+  }, [words, wordSearchIndex, deferredSearch, posFilters, audioFilter, missingGlossOnly, attestationsByEntry]);
 
   const filteredRoots = useMemo(() => {
-    const q = foldClientSearch(globalSearch);
-    const rawQ = globalSearch.trim().toLowerCase();
+    const trimmed = deferredSearch.trim();
+    const q = trimmed ? foldClientSearch(trimmed) : '';
+    const rawQ = trimmed.toLowerCase();
     return roots.filter((r) => {
-      if (qualityFilter === 'missing_gloss') {
-        const hasMissing = (r.stems || []).some((s) => (s.meanings || []).some((m) => !m.meaning_en || !m.meaning_he));
-        if (!hasMissing) return false;
-      } else if (qualityFilter === 'has_audio') {
-        if (!attestationsByEntry.has(r.id)) return false;
-      } else if (qualityFilter === 'no_audio') {
-        if (attestationsByEntry.has(r.id)) return false;
-      }
+      const idx = rootSearchIndex.get(r.id);
+      if (missingGlossOnly && !idx?.hasMissing) return false;
+      if (audioFilter === 'has_audio' && !attestationsByEntry.has(r.id)) return false;
+      if (audioFilter === 'no_audio' && attestationsByEntry.has(r.id)) return false;
       if (!rawQ) return true;
-      if (r.id.toLowerCase().includes(rawQ)) return true;
-      if (foldClientSearch(r.root).includes(q)) return true;
-      for (const st of r.stems || []) {
-        if (Object.values(st.bases || {}).some((b) => b && foldClientSearch(b).includes(q))) return true;
-        if ((st.meanings || []).some((m) => (m.meaning_en || '').toLowerCase().includes(rawQ) || (m.meaning_he || '').includes(globalSearch.trim()))) {
-          return true;
-        }
-      }
+      if (!idx) return false;
+      if (idx.idL.includes(rawQ)) return true;
+      if (idx.rootFold.includes(q)) return true;
+      if (idx.basesFold.some((b) => b.includes(q))) return true;
+      if (idx.enLower.some((s) => s.includes(rawQ))) return true;
+      if (idx.heRaw.some((s) => s.includes(trimmed))) return true;
       return false;
     });
-  }, [roots, globalSearch, qualityFilter, attestationsByEntry]);
+  }, [roots, rootSearchIndex, deferredSearch, audioFilter, missingGlossOnly, attestationsByEntry]);
 
   // Load clean copy into draft whenever selectedEntry changes
   useEffect(() => {
@@ -709,32 +780,84 @@ export function GlossaryView({
           </button>
         </div>
 
-        {/* Compact Filter Row */}
-        <div className="px-2.5 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] flex items-center gap-1.5 text-[11px]">
-          {mode === 'word' && (
-            <select
-              value={posFilter}
-              onChange={(e) => setPosFilter(e.target.value)}
-              className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1B1F25] text-[#171614] dark:text-[#ECEEEB]"
+        {/* Per-Window Search + Toggle Filters */}
+        <div className="px-2.5 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] space-y-2">
+          <WindowSearchInput
+            value={search}
+            onChange={(v) => {
+              setSearch(v);
+              setVisibleLimit(80);
+            }}
+            placeholder="Search LD, forms, EN, עברית…"
+            resultCount={mode === 'word' ? filteredWords.length : filteredRoots.length}
+          />
+
+          <div className="flex flex-wrap items-center gap-1">
+            <ToggleFilterButton
+              active={audioFilter === 'has_audio'}
+              onClick={() => {
+                setAudioFilter((cur) => (cur === 'has_audio' ? 'all' : 'has_audio'));
+                setVisibleLimit(80);
+              }}
             >
-              <option value="all">All POS</option>
-              {POS_OPTIONS.map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
-            </select>
+              With audio
+            </ToggleFilterButton>
+            <ToggleFilterButton
+              active={audioFilter === 'no_audio'}
+              onClick={() => {
+                setAudioFilter((cur) => (cur === 'no_audio' ? 'all' : 'no_audio'));
+                setVisibleLimit(80);
+              }}
+            >
+              No audio
+            </ToggleFilterButton>
+            <ToggleFilterButton
+              active={missingGlossOnly}
+              onClick={() => {
+                setMissingGlossOnly((v) => !v);
+                setVisibleLimit(80);
+              }}
+            >
+              Missing gloss
+            </ToggleFilterButton>
+            {(audioFilter !== 'all' || missingGlossOnly || posFilters.length > 0) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAudioFilter('all');
+                  setMissingGlossOnly(false);
+                  setPosFilters([]);
+                  setVisibleLimit(80);
+                }}
+                className="h-6 px-1.5 text-[10.5px] text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+
+          {mode === 'word' && availablePosCounts.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1">
+              {availablePosCounts.map(({ pos, count }) => {
+                const active = posFilters.includes(pos);
+                return (
+                  <ToggleFilterButton
+                    key={pos}
+                    active={active}
+                    count={count}
+                    onClick={() => {
+                      setPosFilters((prev) =>
+                        prev.includes(pos) ? prev.filter((p) => p !== pos) : [...prev, pos],
+                      );
+                      setVisibleLimit(80);
+                    }}
+                  >
+                    {pos}
+                  </ToggleFilterButton>
+                );
+              })}
+            </div>
           )}
-          <select
-            value={qualityFilter}
-            onChange={(e) => setQualityFilter(e.target.value as typeof qualityFilter)}
-            className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1B1F25] text-[#171614] dark:text-[#ECEEEB] flex-1"
-          >
-            <option value="all">All entries</option>
-            <option value="has_audio">With audio cuts</option>
-            <option value="no_audio">No audio yet</option>
-            <option value="missing_gloss">Missing EN/HE gloss</option>
-          </select>
         </div>
 
         {/* Windowed High-Density List */}
@@ -762,6 +885,9 @@ export function GlossaryView({
                     key={w.id}
                     role="button"
                     tabIndex={0}
+                    onMouseEnter={() => {
+                      if (bestCut) void prewarmAttestationCut(bestCut);
+                    }}
                     onClick={() => selectWord(w.id)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
@@ -842,6 +968,9 @@ export function GlossaryView({
                     key={r.id}
                     role="button"
                     tabIndex={0}
+                    onMouseEnter={() => {
+                      if (bestCut) void prewarmAttestationCut(bestCut);
+                    }}
                     onClick={() => selectRoot(r.id)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
@@ -1066,9 +1195,9 @@ export function GlossaryView({
                         <>
                           <div className="relative flex-1 overflow-hidden rounded">
                             {activeHead && activePlayback && (
-                              <div
-                                className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/18 dark:bg-[#38BDF8]/22 transition-[width] duration-75"
-                                style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+                              <CutProgressFill
+                                attestationId={activePlayback.attestation.id}
+                                className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/18 dark:bg-[#38BDF8]/22"
                               />
                             )}
                             <input
@@ -1372,119 +1501,18 @@ export function GlossaryView({
               {/* Inflected Forms & Variations with Form-Exact Audio Cuts (e.g. axni -> w0385.forms.plural.axni!) */}
               <div className="border-t border-[#ECEAE2] dark:border-[#22272E] pt-3">
                 <div className="flex items-center justify-between mb-2">
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-[#57544C] dark:text-[#9CA3AF]">
+                  <h3 className="text-xs font-semibold text-[#57544C] dark:text-[#9CA3AF]">
                     Inflected Forms & Variations (Form-Exact Audio)
                   </h3>
                 </div>
 
-                <div className="space-y-1.5">
-                  {Object.entries(draftWord.forms || {}).map(([fKey, fVal]) => {
-                    if (!fVal) return null;
-                    const vals = Array.isArray(fVal) ? fVal : [fVal];
-                    return (
-                      <div key={fKey} className="flex flex-wrap items-center gap-2 text-xs py-1">
-                        <span className="w-28 font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E] shrink-0">
-                          {fKey}
-                        </span>
-                        <div className="flex flex-wrap items-center gap-1.5 flex-1">
-                          {vals.map((surface, idx) => {
-                            const formAtts = draftWord.id
-                              ? getSlotAttestations(draftWord.id, 'word_form', surface, fKey)
-                              : [];
-                            const isFormPlaying =
-                              Boolean(activePlayback?.playing) &&
-                              formAtts.some((a) => a.id === activePlayback?.attestation.id);
-                            return (
-                              <div
-                                key={`${fKey}-${idx}`}
-                                className={`relative overflow-hidden inline-flex items-center gap-1 px-2 py-0.5 rounded border transition-all ${
-                                  isFormPlaying
-                                    ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12'
-                                    : 'border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#181B20]'
-                                }`}
-                              >
-                                {isFormPlaying && activePlayback && (
-                                  <div
-                                    className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/18 dark:bg-[#38BDF8]/22 transition-[width] duration-75"
-                                    style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
-                                  />
-                                )}
-                                <span className="relative font-lang font-medium text-[13px] text-[#171614] dark:text-white">{surface}</span>
-                                {formAtts.length > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      isFormPlaying && onStopAttestation
-                                        ? onStopAttestation()
-                                        : onPlayAttestation(formAtts[0])
-                                    }
-                                    title={`Play exact form "${surface}" (${formAtts[0].speaker}, ${formAtts.length} cut${formAtts.length > 1 ? 's' : ''})`}
-                                    className="relative inline-flex items-center gap-0.5 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] hover:underline cursor-pointer"
-                                  >
-                                    {isFormPlaying ? (
-                                      <span className="flex items-end gap-[1.5px] h-3 w-3">
-                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
-                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
-                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
-                                      </span>
-                                    ) : (
-                                      <Play className="w-2.5 h-2.5 fill-current" />
-                                    )}
-                                    {formAtts.length}
-                                  </button>
-                                )}
-                                {draftWord.id && onOpenWordClipAligner && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      onOpenWordClipAligner({
-                                        targetWord: surface,
-                                        entryType: 'word',
-                                        entryId: draftWord.id,
-                                        slotKind: 'word_form',
-                                        formKey: fKey,
-                                        contextEn: draftWord.meanings[0]?.meaning_en,
-                                        contextHe: draftWord.meanings[0]?.meaning_he,
-                                      })
-                                    }
-                                    title={`Clip & link audio for form "${surface}"`}
-                                    className="relative text-[#8A867C] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] cursor-pointer"
-                                  >
-                                    <Scissors className="w-2.5 h-2.5" />
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const nextForms = { ...(draftWord.forms || {}) };
-                                    const rem = vals.filter((_, i) => i !== idx);
-                                    if (rem.length === 0) delete nextForms[fKey];
-                                    else nextForms[fKey] = rem.length === 1 ? rem[0] : rem;
-                                    setDraftWord({
-                                      ...draftWord,
-                                      forms: Object.keys(nextForms).length ? nextForms : undefined,
-                                    });
-                                    setDirty(true);
-                                  }}
-                                  className="text-[#8A867C] hover:text-red-600 cursor-pointer"
-                                  aria-label={`Remove ${surface}`}
-                                >
-                                  <X className="w-3 h-3" />
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })}
-
-                  {/* Add Form Inline Row */}
-                  <div className="flex items-center gap-1.5 pt-1">
+                <div className="space-y-2">
+                  {/* Input Row FIRST (h-8) */}
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <select
                       value={newFormKey}
                       onChange={(e) => setNewFormKey(e.target.value)}
-                      className="h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E]"
+                      className="h-8 px-2.5 text-xs rounded-md border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] text-[#171614] dark:text-[#ECEEEB]"
                     >
                       {FORM_KEYS.map((fk) => (
                         <option key={fk.key} value={fk.key}>
@@ -1510,7 +1538,7 @@ export function GlossaryView({
                         }
                       }}
                       placeholder="Add inflected form (e.g. axni)…"
-                      className="h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] flex-1 max-w-xs"
+                      className="h-8 px-2.5 text-xs rounded-md border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] flex-1 min-w-[180px] max-w-sm focus:outline-none focus:border-[#0F5C6E]"
                     />
                     <button
                       type="button"
@@ -1526,11 +1554,115 @@ export function GlossaryView({
                         setNewFormVal('');
                         setDirty(true);
                       }}
-                      className="h-7 px-2.5 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] hover:border-[#0F5C6E] cursor-pointer"
+                      className="h-8 px-3 text-xs font-medium rounded-md border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#171A1E] hover:border-[#0F5C6E] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] transition-colors cursor-pointer whitespace-nowrap"
                     >
                       Add
                     </button>
                   </div>
+
+                  {/* Saved Form Cards AFTER input row, matching exact h-8 height */}
+                  {Object.entries(draftWord.forms || {}).some(([, v]) => Boolean(v)) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {Object.entries(draftWord.forms || {}).flatMap(([fKey, fVal]) => {
+                        if (!fVal) return [];
+                        const vals = Array.isArray(fVal) ? fVal : [fVal];
+                        const fkLabel = FORM_KEYS.find((f) => f.key === fKey)?.label || fKey;
+                        return vals.map((surface, idx) => {
+                          const formAtts = draftWord.id
+                            ? getSlotAttestations(draftWord.id, 'word_form', surface, fKey)
+                            : [];
+                          const isFormPlaying =
+                            Boolean(activePlayback?.playing) &&
+                            formAtts.some((a) => a.id === activePlayback?.attestation.id);
+                          return (
+                            <div
+                              key={`${fKey}-${idx}`}
+                              className={`relative overflow-hidden h-8 inline-flex items-center gap-1.5 px-2.5 rounded-md border text-xs transition-all ${
+                                isFormPlaying
+                                  ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-[#0F5C6E]/10 dark:bg-[#38BDF8]/12'
+                                  : 'border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#181B20]'
+                              }`}
+                            >
+                              {isFormPlaying && activePlayback && (
+                                <CutProgressFill
+                                  attestationId={activePlayback.attestation.id}
+                                  className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/18 dark:bg-[#38BDF8]/22"
+                                />
+                              )}
+                              <span className="relative font-mono text-[10.5px] text-[#7A766C] dark:text-[#8E959E] select-none">
+                                {fkLabel}
+                              </span>
+                              <span className="relative text-[#D8D4C8] dark:text-[#2C323B] select-none">·</span>
+                              <span className="relative font-lang font-medium text-[13px] text-[#171614] dark:text-white">
+                                {surface}
+                              </span>
+                              {formAtts.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    isFormPlaying && onStopAttestation
+                                      ? onStopAttestation()
+                                      : onPlayAttestation(formAtts[0])
+                                  }
+                                  title={`Play exact form "${surface}" (${formAtts[0].speaker}, ${formAtts.length} cut${formAtts.length > 1 ? 's' : ''})`}
+                                  className="relative inline-flex items-center gap-0.5 text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10.5px] tabular-nums hover:underline cursor-pointer"
+                                >
+                                  {isFormPlaying ? (
+                                    <span className="flex items-end gap-[1.5px] h-3 w-3">
+                                      <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                                      <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                                      <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                                    </span>
+                                  ) : (
+                                    <Play className="w-2.5 h-2.5 fill-current" />
+                                  )}
+                                  {formAtts.length}
+                                </button>
+                              )}
+                              {draftWord.id && onOpenWordClipAligner && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenWordClipAligner({
+                                      targetWord: surface,
+                                      entryType: 'word',
+                                      entryId: draftWord.id,
+                                      slotKind: 'word_form',
+                                      formKey: fKey,
+                                      contextEn: draftWord.meanings[0]?.meaning_en,
+                                      contextHe: draftWord.meanings[0]?.meaning_he,
+                                    })
+                                  }
+                                  title={`Clip & link audio for form "${surface}"`}
+                                  className="relative text-[#8A867C] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] cursor-pointer"
+                                >
+                                  <Scissors className="w-3 h-3" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextForms = { ...(draftWord.forms || {}) };
+                                  const rem = vals.filter((_, i) => i !== idx);
+                                  if (rem.length === 0) delete nextForms[fKey];
+                                  else nextForms[fKey] = rem.length === 1 ? rem[0] : rem;
+                                  setDraftWord({
+                                    ...draftWord,
+                                    forms: Object.keys(nextForms).length ? nextForms : undefined,
+                                  });
+                                  setDirty(true);
+                                }}
+                                className="relative text-[#8A867C] hover:text-red-600 cursor-pointer"
+                                aria-label={`Remove ${surface}`}
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          );
+                        });
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1717,9 +1849,9 @@ export function GlossaryView({
                         <>
                           <div className="relative flex-1 overflow-hidden rounded">
                             {isRootPlaying && activePlayback && (
-                              <div
-                                className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/18 dark:bg-[#38BDF8]/22 transition-[width] duration-75"
-                                style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+                              <CutProgressFill
+                                attestationId={activePlayback.attestation.id}
+                                className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/18 dark:bg-[#38BDF8]/22"
                               />
                             )}
                             <input
@@ -2070,9 +2202,9 @@ export function GlossaryView({
                             </div>
                             <div className="relative overflow-hidden rounded">
                               {isBasePlaying && activePlayback && (
-                                <div
-                                  className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/22 transition-[width] duration-75"
-                                  style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+                                <CutProgressFill
+                                  attestationId={activePlayback.attestation.id}
+                                  className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/22"
                                 />
                               )}
                               <input
@@ -2461,8 +2593,6 @@ export function GlossaryView({
                   {entryAttestations.map((att) => {
                     const isThisPlaying =
                       Boolean(activePlayback?.playing) && activePlayback?.attestation.id === att.id;
-                    const progressPct =
-                      activePlayback?.attestation.id === att.id ? Math.round(activePlayback.progress * 100) : 0;
                     const sSec = Number.isFinite(att.startSec) ? att.startSec : 0;
                     const eSec = Number.isFinite(att.endSec) ? att.endSec : 0;
                     return (
@@ -2473,9 +2603,9 @@ export function GlossaryView({
                         }`}
                       >
                         {isThisPlaying && (
-                          <div
-                            className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/12 dark:bg-[#38BDF8]/16 transition-[width] duration-75"
-                            style={{ width: `${progressPct}%` }}
+                          <CutProgressFill
+                            attestationId={att.id}
+                            className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/12 dark:bg-[#38BDF8]/16"
                           />
                         )}
                         <div className="relative min-w-0 flex-1">

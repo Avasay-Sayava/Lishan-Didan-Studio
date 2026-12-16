@@ -18,11 +18,16 @@ const TENSE_CONFIG: Array<{ key: string; label: string; morphs: Array<string | n
   { key: TENSES.GERUND, label: 'Gerund', morphs: [null] },
 ];
 
+const PARADIGM_CACHE = new Map<string, { rows: ParadigmRow[]; error?: string }>();
+const MAX_PARADIGM_CACHE = 512;
+
 export function generateNaghadaParadigm(rootText: string): { rows: ParadigmRow[]; error?: string } {
   const clean = (rootText || '').trim().replace(/ġ/g, 'γ');
   if (!clean || !clean.includes('-')) {
     return { rows: [], error: 'Enter a hyphenated Naghada root (e.g. k-t-b or h-w-y/∅)' };
   }
+  const hit = PARADIGM_CACHE.get(clean);
+  if (hit) return hit;
 
   const rows: ParadigmRow[] = [];
   let anySuccess = false;
@@ -47,7 +52,13 @@ export function generateNaghadaParadigm(rootText: string): { rows: ParadigmRow[]
     }
   }
 
-  return { rows, error: anySuccess ? undefined : lastError || 'Root pattern not yet handled by conjugator rules' };
+  const result = { rows, error: anySuccess ? undefined : lastError || 'Root pattern not yet handled by conjugator rules' };
+  if (PARADIGM_CACHE.size >= MAX_PARADIGM_CACHE) {
+    const firstKey = PARADIGM_CACHE.keys().next().value;
+    if (firstKey !== undefined) PARADIGM_CACHE.delete(firstKey);
+  }
+  PARADIGM_CACHE.set(clean, result);
+  return result;
 }
 
 export function stripNuclearStress(input: string): string {

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
   Check,
@@ -57,6 +57,7 @@ import {
 import { isAbortError } from '../lib/requestTracker';
 import { reconcileWordStampsWithText, resolveSegmentWordStamps } from '../lib/wordStampSync';
 import { AutoResizeTextarea } from './AutoResizeTextarea';
+import { SegmentedToggle, ToggleFilterButton, WindowSearchInput } from './FilterToolbar';
 import { InteractiveWaveformTimeline } from './InteractiveWaveformTimeline';
 
 interface ChatViewProps {
@@ -394,8 +395,10 @@ export function ChatView({
     return [...set].sort((a, b) => a.localeCompare(b));
   }, [messages]);
 
+  const deferredSearch = useDeferredValue(search);
+
   const { filteredMessages, hiddenAttachmentCount } = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     let hiddenCount = 0;
     const list = messages.filter((m) => {
       if (selectedMonth !== 'all' && (m.month || 'undated') !== selectedMonth) return false;
@@ -430,11 +433,11 @@ export function ChatView({
       return true;
     });
     return { filteredMessages: list, hiddenAttachmentCount: hiddenCount };
-  }, [messages, selectedMonth, senderFilter, filterMode, search, segmentIndex, showHiddenAttachments]);
+  }, [messages, selectedMonth, senderFilter, filterMode, deferredSearch, segmentIndex, showHiddenAttachments]);
 
   // Unlinked/orphan voice notes for the selected month (e.g. voice notes imported without .txt or not referenced in .txt)
   const unlinkedVoiceNotes = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     const out: Array<{ rec: TranscriptRecording; seg: TranscriptSegment }> = [];
     for (const rec of waRecordings) {
       const mo = rec.month || 'undated';
@@ -451,7 +454,7 @@ export function ChatView({
       }
     }
     return out;
-  }, [waRecordings, selectedMonth, linkedSegmentKeys, filterMode, senderFilter, search]);
+  }, [waRecordings, selectedMonth, linkedSegmentKeys, filterMode, senderFilter, deferredSearch]);
 
   // Stats for current scope
   const scopeStats = useMemo(() => {
@@ -1331,76 +1334,47 @@ export function ChatView({
         {/* Top Filter Bar */}
         <div className="px-3 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <div className="flex flex-wrap items-center gap-1.5 flex-1 min-w-0">
-            <div className="relative flex-1 min-w-[160px] max-w-xs">
-              <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-[#8A867C]" />
-              <input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search chat, sender, voice transcript…"
-                className="w-full h-7 pl-7 pr-6 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] text-xs"
-              />
-              {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[#8A867C] cursor-pointer"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              )}
-            </div>
+            <WindowSearchInput
+              value={search}
+              onChange={setSearch}
+              placeholder="Search chat, sender, voice transcript…"
+              className="flex-1 min-w-[170px] max-w-xs"
+            />
 
-            <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden text-[11px] bg-white dark:bg-[#111315]">
-              {(
-                [
-                  ['all', 'All'],
-                  ['audio', 'Recordings'],
-                  ['untranscribed', 'Untranscribed'],
-                  ['unanalyzed', 'Unanalyzed'],
-                ] as const
-              ).map(([k, lbl]) => (
-                <button
-                  key={k}
-                  type="button"
-                  onClick={() => setFilterMode(k)}
-                  className={`px-2 py-1 cursor-pointer ${
-                    filterMode === k ? 'bg-[#0F5C6E] text-white font-medium' : ''
-                  }`}
-                >
-                  {lbl}
-                </button>
-              ))}
-            </div>
+            <SegmentedToggle
+              value={filterMode}
+              onChange={setFilterMode}
+              options={[
+                { value: 'all', label: 'All' },
+                { value: 'audio', label: 'Recordings' },
+                { value: 'untranscribed', label: 'Untranscribed' },
+                { value: 'unanalyzed', label: 'Unanalyzed' },
+              ]}
+            />
 
             {senders.length > 1 && (
-              <select
-                value={senderFilter}
-                onChange={(e) => setSenderFilter(e.target.value)}
-                className="h-7 px-2 max-w-[140px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] text-[11px]"
-              >
-                <option value="all">All speakers ({senders.length})</option>
+              <div className="flex flex-wrap items-center gap-1">
                 {senders.map((s) => (
-                  <option key={s} value={s}>
+                  <ToggleFilterButton
+                    key={s}
+                    active={senderFilter === s}
+                    onClick={() => setSenderFilter((cur) => (cur === s ? 'all' : s))}
+                    title={`Filter by speaker: ${s}`}
+                  >
                     {s}
-                  </option>
+                  </ToggleFilterButton>
                 ))}
-              </select>
+              </div>
             )}
             {hiddenAttachmentCount > 0 && (
-              <button
-                type="button"
+              <ToggleFilterButton
+                active={showHiddenAttachments}
                 onClick={() => setShowHiddenAttachments((v) => !v)}
+                count={hiddenAttachmentCount}
                 title="Toggle visibility of WhatsApp stickers and non-audio attached files"
-                className={`h-7 px-2 rounded border text-[11px] font-mono cursor-pointer transition-colors ${
-                  showHiddenAttachments
-                    ? 'border-[#0F5C6E] bg-[#0F5C6E]/12 text-[#0F5C6E] dark:text-[#38BDF8]'
-                    : 'border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] text-[#6C6960] dark:text-[#8E959E] hover:border-[#0F5C6E]'
-                }`}
               >
-                {showHiddenAttachments
-                  ? `Hide stickers/files (${hiddenAttachmentCount})`
-                  : `+ ${hiddenAttachmentCount} stickers/files`}
-              </button>
+                Stickers/files
+              </ToggleFilterButton>
             )}
           </div>
 
@@ -1473,14 +1447,14 @@ export function ChatView({
           <div className="flex flex-wrap items-center gap-1.5">
             {aiEnabled && scopeStats.untranscribedClips > 0 && (
               <>
-                <select
+                <SegmentedToggle
                   value={waProvider}
-                  onChange={(e) => setWaProvider(e.target.value as 'gemini' | 'groq')}
-                  className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315] text-[11px]"
-                >
-                  <option value="gemini">Gemini</option>
-                  <option value="groq">Groq Whisper</option>
-                </select>
+                  onChange={setWaProvider}
+                  options={[
+                    { value: 'gemini', label: 'Gemini' },
+                    { value: 'groq', label: 'Groq' },
+                  ]}
+                />
                 <button
                   type="button"
                   onClick={async () => {
@@ -2317,10 +2291,10 @@ export function ChatView({
                                 const isQ = group.rawText === '[?]';
                                 return (
                                   <span
-                                    className={`inline-block align-baseline px-1 py-0 rounded font-sans italic text-[11.5px] select-none ${
+                                    className={`inline align-baseline font-sans italic text-[11.5px] select-none ${
                                       isQ
-                                        ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
-                                        : 'bg-[#EFECE3]/80 dark:bg-[#232830] text-[#6C6960] dark:text-[#9CA3AF]'
+                                        ? 'px-1 rounded-[3px] bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                        : 'text-[#7A766C] dark:text-[#8E959E]'
                                     }`}
                                   >
                                     {group.rawText}
@@ -2607,24 +2581,18 @@ export function ChatView({
                                             dir={run.dir}
                                             title={
                                               runLangMeta
-                                                ? `Code-switch: ${runLangMeta.label}`
-                                                : `Language span: ${run.langCode}`
+                                                ? `Language: ${runLangMeta.label}`
+                                                : `Language: ${run.langCode}`
                                             }
-                                            className={`inline border rounded-[4px] py-[1px] px-0.5 [box-decoration-break:clone] ${theme.frameClass} ${runLangMeta?.fontClass || ''}`}
+                                            className={`inline rounded-[3px] px-1 py-[0.5px] [box-decoration-break:clone] ${theme.spanClass} ${runLangMeta?.fontClass || ''}`}
                                           >
                                             <span
                                               aria-hidden="true"
-                                              className={`inline-block align-baseline px-1 py-0 me-1 border-e font-mono text-[9px] font-bold uppercase tracking-wider leading-[1.45] rounded-s-[3px] select-none ${theme.startTagClass}`}
+                                              className={`font-mono text-[9px] font-semibold uppercase tracking-wider opacity-75 me-1 select-none ${theme.labelClass}`}
                                             >
                                               {shortLabel}
                                             </span>
                                             {runContent}
-                                            <span
-                                              aria-hidden="true"
-                                              className={`inline-block align-baseline px-1 ms-1 border-s font-mono text-[8.5px] font-semibold uppercase tracking-wider leading-[1.45] select-none ${theme.endCapClass}`}
-                                            >
-                                              /{shortLabel}
-                                            </span>
                                           </bdi>
                                         </Fragment>
                                       );
@@ -3158,10 +3126,10 @@ export function ChatView({
                                 const isQ = group.rawText === '[?]';
                                 return (
                                   <span
-                                    className={`inline-block align-baseline px-1 py-0 rounded font-sans italic text-[11.5px] select-none ${
+                                    className={`inline align-baseline font-sans italic text-[11.5px] select-none ${
                                       isQ
-                                        ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
-                                        : 'bg-[#EFECE3]/80 dark:bg-[#232830] text-[#6C6960] dark:text-[#9CA3AF]'
+                                        ? 'px-1 rounded-[3px] bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                        : 'text-[#7A766C] dark:text-[#8E959E]'
                                     }`}
                                   >
                                     {group.rawText}
@@ -3447,24 +3415,18 @@ export function ChatView({
                                             dir={run.dir}
                                             title={
                                               runLangMeta
-                                                ? `Code-switch: ${runLangMeta.label}`
-                                                : `Language span: ${run.langCode}`
+                                                ? `Language: ${runLangMeta.label}`
+                                                : `Language: ${run.langCode}`
                                             }
-                                            className={`inline border rounded-[4px] py-[1px] px-0.5 [box-decoration-break:clone] ${theme.frameClass} ${runLangMeta?.fontClass || ''}`}
+                                            className={`inline rounded-[3px] px-1 py-[0.5px] [box-decoration-break:clone] ${theme.spanClass} ${runLangMeta?.fontClass || ''}`}
                                           >
                                             <span
                                               aria-hidden="true"
-                                              className={`inline-block align-baseline px-1 py-0 me-1 border-e font-mono text-[9px] font-bold uppercase tracking-wider leading-[1.45] rounded-s-[3px] select-none ${theme.startTagClass}`}
+                                              className={`font-mono text-[9px] font-semibold uppercase tracking-wider opacity-75 me-1 select-none ${theme.labelClass}`}
                                             >
                                               {shortLabel}
                                             </span>
                                             {runContent}
-                                            <span
-                                              aria-hidden="true"
-                                              className={`inline-block align-baseline px-1 ms-1 border-s font-mono text-[8.5px] font-semibold uppercase tracking-wider leading-[1.45] select-none ${theme.endCapClass}`}
-                                            >
-                                              /{shortLabel}
-                                            </span>
                                           </bdi>
                                         </Fragment>
                                       );

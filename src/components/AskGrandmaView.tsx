@@ -5,6 +5,7 @@ import { api } from '../lib/api';
 import { useAudioCuts } from '../lib/audioCutContext';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
+import { ToggleFilterButton, WindowSearchInput } from './FilterToolbar';
 
 interface AskGrandmaViewProps {
   speakers: SpeakerProfile[];
@@ -33,6 +34,7 @@ export function AskGrandmaView({
   const [items, setItems] = useState<ElicitationItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [category, setCategory] = useState<'all' | ElicitationItem['category']>('all');
+  const [search, setSearch] = useState('');
   const [speakerName, setSpeakerName] = useState<string>(() => speakers[0]?.name || 'Elder Consultant');
   const [showCoverage, setShowCoverage] = useState(true);
   const [selectedDomainId, setSelectedDomainId] = useState<string | null>(null);
@@ -88,8 +90,21 @@ export function AskGrandmaView({
       );
       if (matching.length > 0) base = matching;
     }
+    const q = search.trim().toLowerCase();
+    if (q) {
+      base = base.filter(
+        (i) =>
+          i.title.toLowerCase().includes(q) ||
+          i.promptEn.toLowerCase().includes(q) ||
+          i.promptHe.includes(q) ||
+          (i.domain || '').toLowerCase().includes(q) ||
+          (i.contextLd || '').toLowerCase().includes(q) ||
+          (i.targetSlot?.surface || '').toLowerCase().includes(q) ||
+          (i.entryId || '').toLowerCase().includes(q),
+      );
+    }
     return base;
-  }, [items, category, selectedDomain]);
+  }, [items, category, selectedDomain, search]);
 
   const counts = useMemo(() => {
     const map: Record<string, number> = { all: items.length };
@@ -157,7 +172,6 @@ export function AskGrandmaView({
                 start: 0,
                 end: durSec,
                 sender: speakerName,
-                language: 'Naghada LD',
                 ld: ldText || '[recorded audio]',
                 en: enText || item.promptEn,
                 he: heText || item.promptHe,
@@ -264,24 +278,22 @@ export function AskGrandmaView({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {speakers.length > 0 ? (
-            <select
-              value={speakers.some((s) => s.name === speakerName) ? speakerName : '__custom__'}
-              onChange={(e) => {
-                if (e.target.value !== '__custom__') setSpeakerName(e.target.value);
-              }}
-              className="h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228]"
-            >
+            <div className="flex flex-wrap items-center gap-1">
+              <span className="text-[11px] text-[#6C6960] dark:text-[#8E959E] mr-0.5">Speaker:</span>
               {speakers.map((sp) => (
-                <option key={sp.id} value={sp.name}>
-                  {sp.name} ({sp.role})
-                </option>
+                <ToggleFilterButton
+                  key={sp.id}
+                  size="sm"
+                  active={speakerName === sp.name}
+                  onClick={() => setSpeakerName(sp.name)}
+                  title={`${sp.name} (${sp.role})`}
+                >
+                  {sp.name}
+                </ToggleFilterButton>
               ))}
-              {!speakers.some((s) => s.name === speakerName) && (
-                <option value="__custom__">{speakerName}</option>
-              )}
-            </select>
+            </div>
           ) : (
             <input
               value={speakerName}
@@ -290,15 +302,15 @@ export function AskGrandmaView({
               className="h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] w-40"
             />
           )}
-          <button
-            type="button"
+          <ToggleFilterButton
+            size="sm"
+            active={showCoverage}
             onClick={() => setShowCoverage((v) => !v)}
-            className="h-7 px-2.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-xs inline-flex items-center gap-1 cursor-pointer"
           >
-            <BarChart3 className="w-3.5 h-3.5 text-[#0F5C6E] dark:text-[#38BDF8]" />
-            SIL / NENA Coverage
-            {showCoverage ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-          </button>
+            <BarChart3 className="w-3.5 h-3.5 inline mr-1" />
+            Coverage
+            {showCoverage ? <ChevronUp className="w-3 h-3 inline ml-0.5" /> : <ChevronDown className="w-3 h-3 inline ml-0.5" />}
+          </ToggleFilterButton>
           <button
             type="button"
             onClick={() => void loadQueue()}
@@ -389,31 +401,51 @@ export function AskGrandmaView({
         </div>
       )}
 
-      {/* Category Filter Strip */}
-      <div className="px-4 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#13161A] flex items-center gap-1.5 overflow-x-auto shrink-0 text-xs">
-        {(
-          [
-            ['all', 'All'],
-            ['uncertain_span', '[?] Uncertainties'],
-            ['zero_audio', '0-Audio Forms'],
-            ['missing_form', 'Missing Plurals'],
-            ['missing_base', 'Missing Verb Bases'],
-            ['domain_gap', 'Naghada Gaps'],
-          ] as const
-        ).map(([k, lbl]) => (
-          <button
-            key={k}
-            type="button"
-            onClick={() => setCategory(k)}
-            className={`h-7 px-2.5 rounded border whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-              category === k
-                ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white font-medium'
-                : 'border-[#D8D4C8] dark:border-[#2C323B] text-[#57544C] dark:text-[#9CA3AF] hover:border-[#0F5C6E]'
-            }`}
-          >
-            {lbl} <span className="font-mono text-[10.5px] opacity-80">{counts[k] || 0}</span>
-          </button>
-        ))}
+      {/* Search & Category Toggle Filter Strip */}
+      <div className="px-4 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#13161A] flex flex-wrap items-center gap-2 shrink-0 text-xs">
+        <WindowSearchInput
+          value={search}
+          onChange={setSearch}
+          placeholder="Search prompts, words, Hebrew, domains…"
+          primaryShortcut={true}
+          resultCount={filtered.length}
+          className="w-full sm:w-64 shrink-0"
+        />
+        <div className="flex items-center gap-1.5 overflow-x-auto min-w-0 flex-1">
+          {(
+            [
+              ['all', 'All'],
+              ['uncertain_span', '[?] Uncertainties'],
+              ['zero_audio', '0-Audio Forms'],
+              ['missing_form', 'Missing Plurals'],
+              ['missing_base', 'Missing Verb Bases'],
+              ['domain_gap', 'Naghada Gaps'],
+            ] as const
+          ).map(([k, lbl]) => (
+            <ToggleFilterButton
+              key={k}
+              size="sm"
+              active={category === k}
+              onClick={() => setCategory(k === category && k !== 'all' ? 'all' : k)}
+              count={counts[k] || 0}
+            >
+              {lbl}
+            </ToggleFilterButton>
+          ))}
+          {(search.trim() || category !== 'all' || selectedDomainId) && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearch('');
+                setCategory('all');
+                setSelectedDomainId(null);
+              }}
+              className="h-7 px-2 text-[11px] font-medium text-[#0F5C6E] dark:text-[#38BDF8] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Reset
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Prompt Cards */}

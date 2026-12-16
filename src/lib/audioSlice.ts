@@ -12,11 +12,6 @@
 export const MAX_AI_AUDIO_BYTES = 8 * 1024 * 1024; // 8 MB safe ceiling (under proxy & inline limits)
 const DEFAULT_SPEECH_RATE = 16000; // 16 kHz mono 16-bit PCM = 32 KB/sec (~1.92 MB/min)
 
-interface CachedDecode {
-  key: string;
-  buffer: AudioBuffer;
-}
-
 interface CachedCutBuffer {
   key: string;
   buffer: AudioBuffer;
@@ -24,9 +19,13 @@ interface CachedCutBuffer {
   endSec: number;
 }
 
-const decodeCache: CachedDecode[] = [];
-const cutBufferCache: CachedCutBuffer[] = [];
+const decodeCache = new Map<string, AudioBuffer>();
+const cutBufferCache = new Map<string, CachedCutBuffer>();
 const pendingDecodes = new Map<string, Promise<AudioBuffer>>();
+const waveformPeaksCache = new WeakMap<AudioBuffer, Map<string, Float32Array>>();
+const MAX_DECODE_CACHE = 24;
+const MAX_CUT_BUFFER_CACHE = 256;
+const MAX_PEAKS_PER_BUFFER = 24;
 
 let sharedAudioCtx: AudioContext | null = null;
 
@@ -44,15 +43,11 @@ function getSharedAudioContext(): AudioContext {
 
 export async function decodeAudioBlobCached(blob: Blob, filename: string): Promise<AudioBuffer> {
   const key = `${filename}|${blob.size}|${blob.type}`;
-  const hit = decodeCache.find((c) => c.key === key);
+  const hit = decodeCache.get(key);
   if (hit) {
-    // Move to front (LRU)
-    const idx = decodeCache.indexOf(hit);
-    if (idx > 0) {
-      decodeCache.splice(idx, 1);
-      decodeCache.unshift(hit);
-    }
-    return hit.buffer;
+    decodeCache.delete(key);
+    decodeCache.set(key, hit);
+    return hit;
   }
 
   const inflight = pendingDecodes.get(key);
@@ -62,8 +57,11 @@ export async function decodeAudioBlobCached(blob: Blob, filename: string): Promi
     const ctx = getSharedAudioContext();
     const ab = await blob.arrayBuffer();
     const decoded = await ctx.decodeAudioData(ab.slice(0));
-    decodeCache.unshift({ key, buffer: decoded });
-    if (decodeCache.length > 4) decodeCache.pop();
+    decodeCache.set(key, decoded);
+    if (decodeCache.size > MAX_DECODE_CACHE) {
+      const oldestKey = decodeCache.keys().next().value;
+      if (oldestKey !== undefined) decodeCache.delete(oldestKey);
+    }
     return decoded;
   })();
 
@@ -108,12 +106,23 @@ export function extractWaveformPeaks(
   barCount = 240,
 ): Float32Array {
   const count = Math.max(8, Math.min(2048, Math.floor(barCount)));
+  const clampedStart = Math.max(0, startSec);
+  const clampedEnd = Math.min(sourceBuffer.duration, endSec);
+  const peakKey = `${clampedStart.toFixed(3)}|${clampedEnd.toFixed(3)}|${count}`;
+  let perBuf = waveformPeaksCache.get(sourceBuffer);
+  const hit = perBuf?.get(peakKey);
+  if (hit) {
+    perBuf!.delete(peakKey);
+    perBuf!.set(peakKey, hit);
+    return hit;
+  }
+
   const out = new Float32Array(count);
   const ch = sourceBuffer.getChannelData(0);
   if (!ch || ch.length === 0) return out;
   const sr = sourceBuffer.sampleRate;
-  const s0 = Math.max(0, Math.min(ch.length - 1, Math.floor(Math.max(0, startSec) * sr)));
-  const s1 = Math.max(s0 + 1, Math.min(ch.length, Math.ceil(Math.min(sourceBuffer.duration, endSec) * sr)));
+  const s0 = Math.max(0, Math.min(ch.length - 1, Math.floor(clampedStart * sr)));
+  const s1 = Math.max(s0 + 1, Math.min(ch.length, Math.ceil(clampedEnd * sr)));
   const span = Math.max(1, s1 - s0);
   const samplesPerBar = span / count;
 
@@ -133,6 +142,15 @@ export function extractWaveformPeaks(
   const inv = 1 / maxPeak;
   for (let i = 0; i < count; i++) {
     out[i] = Math.max(0.03, out[i] * inv);
+  }
+  if (!perBuf) {
+    perBuf = new Map<string, Float32Array>();
+    waveformPeaksCache.set(sourceBuffer, perBuf);
+  }
+  perBuf.set(peakKey, out);
+  if (perBuf.size > MAX_PEAKS_PER_BUFFER) {
+    const oldest = perBuf.keys().next().value;
+    if (oldest !== undefined) perBuf.delete(oldest);
   }
   return out;
 }
@@ -176,13 +194,10 @@ export function precomputeCutAudioBuffer(
   const bufEnd = Math.min(sourceBuffer.duration, wordEnd + padAfter);
 
   const cutKey = `${sourceKey}|${wordStart.toFixed(3)}-${wordEnd.toFixed(3)}|${padBefore.toFixed(3)}-${padAfter.toFixed(3)}`;
-  const hit = cutBufferCache.find((c) => c.key === cutKey);
+  const hit = cutBufferCache.get(cutKey);
   if (hit) {
-    const idx = cutBufferCache.indexOf(hit);
-    if (idx > 0) {
-      cutBufferCache.splice(idx, 1);
-      cutBufferCache.unshift(hit);
-    }
+    cutBufferCache.delete(cutKey);
+    cutBufferCache.set(cutKey, hit);
     return {
       buffer: hit.buffer,
       startSec: hit.startSec,
@@ -233,8 +248,11 @@ export function precomputeCutAudioBuffer(
   }
 
   const entry: CachedCutBuffer = { key: cutKey, buffer: trimmed, startSec: bufStart, endSec: bufEnd };
-  cutBufferCache.unshift(entry);
-  if (cutBufferCache.length > 48) cutBufferCache.pop();
+  cutBufferCache.set(cutKey, entry);
+  if (cutBufferCache.size > MAX_CUT_BUFFER_CACHE) {
+    const oldestKey = cutBufferCache.keys().next().value;
+    if (oldestKey !== undefined) cutBufferCache.delete(oldestKey);
+  }
 
   return {
     buffer: trimmed,
@@ -262,6 +280,30 @@ export async function prewarmCutAudio(
     precomputeCutAudioBuffer(full, key, startSec, endSec, { exact });
   } catch {
     // Non-fatal; fallback playback handles unsupported codecs
+  }
+}
+
+/**
+ * Pre-decode a full recording and precompute its default overview waveform peaks so
+ * opening Audio Studio or Word Cut Studio renders instantaneously without a decode spinner.
+ */
+export async function prewarmRecordingAudio(
+  blob: Blob,
+  filename: string,
+  cuts?: Array<{ startSec: number; endSec: number; exact?: boolean }>,
+): Promise<void> {
+  try {
+    const full = await decodeAudioBlobCached(blob, filename);
+    // Precompute standard waveform overview peak resolution
+    extractWaveformPeaks(full, 0, full.duration, 360);
+    if (cuts && cuts.length > 0) {
+      const key = `${filename}|${blob.size}|${blob.type}`;
+      for (const c of cuts) {
+        precomputeCutAudioBuffer(full, key, c.startSec, c.endSec, { exact: c.exact });
+      }
+    }
+  } catch {
+    // Non-fatal; unsupported codecs fall back cleanly
   }
 }
 

@@ -38,6 +38,7 @@ import { useAudioCuts } from '../lib/audioCutContext';
 import { isAudioFilename } from '../lib/localStore';
 import type { EntityIndex } from '../lib/entityResolver';
 import { EntityRefLink } from './EntityRefLink';
+import { SegmentedToggle, ToggleFilterButton, WindowSearchInput } from './FilterToolbar';
 import type { WordClipAlignerInitial } from './WordClipAlignerModal';
 
 interface StagingDetectorsViewProps {
@@ -642,13 +643,96 @@ export function StagingDetectorsView({
     () => waRecordings.filter((r) => countUntranscribedInRec(r) > 0),
     [waRecordings],
   );
-  const visibleWaRecs = waVoiceFilter === 'untranscribed' ? waRecsWithUntranscribed : waRecordings;
+  const visibleWaRecs = useMemo(() => {
+    const base = waVoiceFilter === 'untranscribed' ? waRecsWithUntranscribed : waRecordings;
+    const q = queueFilter.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (r) =>
+        r.title.toLowerCase().includes(q) ||
+        r.id.toLowerCase().includes(q) ||
+        (r.month || '').toLowerCase().includes(q) ||
+        (r.segments || []).some(
+          (s) =>
+            (s.ld || '').toLowerCase().includes(q) ||
+            (s.en || '').toLowerCase().includes(q) ||
+            (s.he || '').includes(q) ||
+            (s.sender || '').toLowerCase().includes(q),
+        ),
+    );
+  }, [waVoiceFilter, waRecsWithUntranscribed, waRecordings, queueFilter]);
 
   const activeJobs = jobs.filter(
     (j) =>
       (j.kind === 'enrich_staging' || j.kind === 'transcribe_whatsapp') &&
       (j.status === 'running' || j.status === 'paused'),
   );
+
+  const detectorQuery = queueFilter.trim().toLowerCase();
+  const filteredDuplicates = useMemo(() => {
+    if (!report) return [];
+    if (!detectorQuery) return report.duplicates;
+    return report.duplicates.filter(
+      (d) =>
+        d.entryA.label.toLowerCase().includes(detectorQuery) ||
+        d.entryB.label.toLowerCase().includes(detectorQuery) ||
+        d.entryA.id.toLowerCase().includes(detectorQuery) ||
+        d.entryB.id.toLowerCase().includes(detectorQuery) ||
+        d.reason.toLowerCase().includes(detectorQuery),
+    );
+  }, [report, detectorQuery]);
+
+  const filteredRootMatches = useMemo(() => {
+    if (!report) return [];
+    if (!detectorQuery) return report.rootMatches;
+    return report.rootMatches.filter(
+      (rm) =>
+        rm.wordId.toLowerCase().includes(detectorQuery) ||
+        rm.skeleton.toLowerCase().includes(detectorQuery) ||
+        rm.candidates.some((c) => c.rootId.toLowerCase().includes(detectorQuery)),
+    );
+  }, [report, detectorQuery]);
+
+  const filteredCfGaps = useMemo(() => {
+    if (!report) return [];
+    if (!detectorQuery) return report.cfGaps;
+    return report.cfGaps.filter(
+      (g) =>
+        g.sourceId.toLowerCase().includes(detectorQuery) ||
+        g.targetId.toLowerCase().includes(detectorQuery) ||
+        g.kind.toLowerCase().includes(detectorQuery) ||
+        (g.relation || '').toLowerCase().includes(detectorQuery),
+    );
+  }, [report, detectorQuery]);
+
+  const filteredSchemaIssues = useMemo(() => {
+    if (!report) return [];
+    if (!detectorQuery) return report.schemaIssues;
+    return report.schemaIssues.filter(
+      (iss) =>
+        iss.entryId.toLowerCase().includes(detectorQuery) ||
+        iss.message.toLowerCase().includes(detectorQuery),
+    );
+  }, [report, detectorQuery]);
+
+  const filteredUnindexed = useMemo(() => {
+    if (!report) return [];
+    if (!detectorQuery) return report.unindexedTokens;
+    return report.unindexedTokens.filter(
+      (tok) =>
+        tok.token.toLowerCase().includes(detectorQuery) ||
+        tok.sampleContext.toLowerCase().includes(detectorQuery),
+    );
+  }, [report, detectorQuery]);
+
+  const filteredDismissed = useMemo(() => {
+    if (!detectorQuery) return dismissedList;
+    return dismissedList.filter(
+      (d) =>
+        d.key.toLowerCase().includes(detectorQuery) ||
+        d.category.toLowerCase().includes(detectorQuery),
+    );
+  }, [dismissedList, detectorQuery]);
 
   const detectorTotal = report
     ? report.duplicates.length +
@@ -658,43 +742,69 @@ export function StagingDetectorsView({
       report.unindexedTokens.length
     : 0;
 
+  const activeDetectorCount =
+    detectorTab === 'duplicates'
+      ? filteredDuplicates.length
+      : detectorTab === 'roots'
+        ? filteredRootMatches.length
+        : detectorTab === 'cf'
+          ? filteredCfGaps.length
+          : detectorTab === 'schema'
+            ? filteredSchemaIssues.length
+            : detectorTab === 'unindexed'
+              ? filteredUnindexed.length
+              : filteredDismissed.length;
+
+  const hasQueueFilters =
+    Boolean(queueFilter.trim()) ||
+    kindFilter !== 'all' ||
+    sourceTypeFilter !== 'all' ||
+    facetFilter !== 'all';
+
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-[#F6F5F0] dark:bg-[#111315] overflow-hidden">
       {/* Top Bar */}
-      <div className="px-3 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#EFECE3] dark:bg-[#1C2026] p-0.5 text-xs">
-          {(
-            [
-              ['queue', 'Queue', totalPending],
-              ['whatsapp', 'WhatsApp Folder', waRecordings.length],
-              ['detectors', 'Detectors', detectorTotal],
-            ] as const
-          ).map(([k, lbl, cnt]) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => setSubTab(k)}
-              className={`px-2.5 py-1 rounded-sm font-medium cursor-pointer ${
-                subTab === k
-                  ? 'bg-white dark:bg-[#272D35] text-[#171614] dark:text-white shadow-xs'
-                  : 'text-[#6C6960] dark:text-[#8E959E]'
-              }`}
-            >
-              {lbl} <span className="font-mono text-[11px] opacity-75">{cnt}</span>
-            </button>
-          ))}
+      <div className="px-3 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <SegmentedToggle
+            size="sm"
+            value={subTab}
+            onChange={setSubTab}
+            options={[
+              { value: 'queue', label: 'Queue', count: totalPending },
+              { value: 'whatsapp', label: 'WhatsApp Folder', count: waRecordings.length },
+              { value: 'detectors', label: 'Detectors', count: detectorTotal },
+            ]}
+          />
+          <WindowSearchInput
+            value={queueFilter}
+            onChange={(v) => {
+              setQueueFilter(v);
+              setVisibleLimit(60);
+            }}
+            placeholder={
+              subTab === 'queue'
+                ? 'Search queue, gloss, sender, root…'
+                : subTab === 'whatsapp'
+                  ? 'Search WhatsApp months or clips…'
+                  : 'Search detector flags, IDs, tokens…'
+            }
+            primaryShortcut={true}
+            resultCount={
+              subTab === 'queue'
+                ? filteredStaging.length
+                : subTab === 'whatsapp'
+                  ? visibleWaRecs.length
+                  : activeDetectorCount
+            }
+            className="w-56 sm:w-72"
+          />
         </div>
 
         {/* Contextual Actions */}
-        <div className="flex items-center gap-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
           {subTab === 'queue' && (
             <>
-              <input
-                value={queueFilter}
-                onChange={(e) => setQueueFilter(e.target.value)}
-                placeholder="Filter queue…"
-                className="h-7 w-36 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] text-xs"
-              />
               <button
                 type="button"
                 onClick={() => setShowAddRow((v) => !v)}
@@ -907,86 +1017,105 @@ export function StagingDetectorsView({
             </div>
           )}
 
-          {/* Status & Facet Filter Strip */}
+          {/* Status & Toggle Filter Strip */}
           {staging.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 pb-1 text-xs">
-              <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#EFECE3] dark:bg-[#1C2026] p-0.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <SegmentedToggle
+                  value={statusFilter}
+                  onChange={(next) => {
+                    setStatusFilter(next);
+                    setVisibleLimit(60);
+                  }}
+                  options={[
+                    { value: 'pending', label: 'Pending', count: statusCounts.pending },
+                    { value: 'approved', label: 'Approved', count: statusCounts.approved },
+                    { value: 'skipped', label: 'Skipped', count: statusCounts.skipped },
+                    { value: 'all', label: 'All', count: statusCounts.all },
+                  ]}
+                />
+
+                <span className="h-4 w-px bg-[#E4E1D8] dark:bg-[#252A30]" />
+
+                <ToggleFilterButton
+                  active={kindFilter === 'word'}
+                  onClick={() => {
+                    setKindFilter(kindFilter === 'word' ? 'all' : 'word');
+                    setVisibleLimit(60);
+                  }}
+                >
+                  Words
+                </ToggleFilterButton>
+                <ToggleFilterButton
+                  active={kindFilter === 'root'}
+                  onClick={() => {
+                    setKindFilter(kindFilter === 'root' ? 'all' : 'root');
+                    setVisibleLimit(60);
+                  }}
+                >
+                  Roots
+                </ToggleFilterButton>
+
+                <span className="h-4 w-px bg-[#E4E1D8] dark:bg-[#252A30]" />
+
                 {(
                   [
-                    ['pending', 'Pending', statusCounts.pending],
-                    ['approved', 'Approved', statusCounts.approved],
-                    ['skipped', 'Skipped', statusCounts.skipped],
-                    ['all', 'All', statusCounts.all],
+                    ['not_in_glossary', 'New'],
+                    ['in_glossary', 'In glossary'],
+                    ['with_audio', 'With audio'],
+                    ['needs_word', 'Empty word'],
                   ] as const
-                ).map(([key, label, cnt]) => (
+                ).map(([fk, flabel]) => (
+                  <ToggleFilterButton
+                    key={fk}
+                    active={facetFilter === fk}
+                    onClick={() => {
+                      setFacetFilter(facetFilter === fk ? 'all' : fk);
+                      setVisibleLimit(60);
+                    }}
+                  >
+                    {flabel}
+                  </ToggleFilterButton>
+                ))}
+
+                {availableSourceTypes.length > 0 && (
+                  <>
+                    <span className="h-4 w-px bg-[#E4E1D8] dark:bg-[#252A30]" />
+                    {availableSourceTypes.map((st) => (
+                      <ToggleFilterButton
+                        key={st}
+                        active={sourceTypeFilter === st}
+                        onClick={() => {
+                          setSourceTypeFilter(sourceTypeFilter === st ? 'all' : st);
+                          setVisibleLimit(60);
+                        }}
+                      >
+                        {st}
+                      </ToggleFilterButton>
+                    ))}
+                  </>
+                )}
+
+                {hasQueueFilters && (
                   <button
-                    key={key}
                     type="button"
                     onClick={() => {
-                      setStatusFilter(key);
+                      setQueueFilter('');
+                      setKindFilter('all');
+                      setSourceTypeFilter('all');
+                      setFacetFilter('all');
                       setVisibleLimit(60);
                     }}
-                    className={`px-2 py-0.5 rounded-sm font-medium cursor-pointer ${
-                      statusFilter === key
-                        ? 'bg-white dark:bg-[#272D35] text-[#171614] dark:text-white shadow-xs'
-                        : 'text-[#6C6960] dark:text-[#8E959E]'
-                    }`}
+                    className="h-6 px-1.5 text-[11px] font-medium text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer"
                   >
-                    {label} <span className="font-mono text-[11px] opacity-75">{cnt}</span>
+                    Reset
                   </button>
-                ))}
+                )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <select
-                  value={kindFilter}
-                  onChange={(e) => {
-                    setKindFilter(e.target.value as 'all' | 'word' | 'root');
-                    setVisibleLimit(60);
-                  }}
-                  className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
-                >
-                  <option value="all">All kinds</option>
-                  <option value="word">Words</option>
-                  <option value="root">Roots</option>
-                </select>
-                {availableSourceTypes.length > 0 && (
-                  <select
-                    value={sourceTypeFilter}
-                    onChange={(e) => {
-                      setSourceTypeFilter(e.target.value);
-                      setVisibleLimit(60);
-                    }}
-                    className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
-                  >
-                    <option value="all">All sources</option>
-                    {availableSourceTypes.map((st) => (
-                      <option key={st} value={st}>
-                        {st}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                <select
-                  value={facetFilter}
-                  onChange={(e) => {
-                    setFacetFilter(
-                      e.target.value as 'all' | 'needs_word' | 'with_audio' | 'not_in_glossary' | 'in_glossary',
-                    );
-                    setVisibleLimit(60);
-                  }}
-                  className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#16191D]"
-                >
-                  <option value="all">All items</option>
-                  <option value="not_in_glossary">New (not in glossary)</option>
-                  <option value="in_glossary">Already in glossary</option>
-                  <option value="with_audio">With audio</option>
-                  <option value="needs_word">Unanswered QA (empty word)</option>
-                </select>
-                <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E]">
-                  Showing {visibleStaging.length}/{filteredStaging.length}
-                </span>
-              </div>
+              <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E] tabular-nums">
+                Showing {visibleStaging.length}/{filteredStaging.length}
+              </span>
             </div>
           )}
 
@@ -1732,24 +1861,14 @@ export function StagingDetectorsView({
                 <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E] tabular-nums">
                   {waUntranscribedClips} untranscribed / {waTotalClips} clips ({waRecordings.length} mo)
                 </span>
-                <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setWaVoiceFilter('untranscribed')}
-                    className={`px-2 py-0.5 cursor-pointer ${
-                      waVoiceFilter === 'untranscribed' ? 'bg-[#0F5C6E] text-white' : ''
-                    }`}
-                  >
-                    Untranscribed
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setWaVoiceFilter('all')}
-                    className={`px-2 py-0.5 cursor-pointer ${waVoiceFilter === 'all' ? 'bg-[#0F5C6E] text-white' : ''}`}
-                  >
-                    All Months
-                  </button>
-                </div>
+                <SegmentedToggle
+                  value={waVoiceFilter}
+                  onChange={setWaVoiceFilter}
+                  options={[
+                    { value: 'untranscribed', label: 'Untranscribed', count: waRecsWithUntranscribed.length },
+                    { value: 'all', label: 'All Months', count: waRecordings.length },
+                  ]}
+                />
                 {legacySingleWaCount > 0 && (
                   <button
                     type="button"
@@ -1767,22 +1886,21 @@ export function StagingDetectorsView({
 
               {aiEnabled && waUntranscribedClips > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <select
+                  <SegmentedToggle
                     value={waProvider}
-                    onChange={(e) => setWaProvider(e.target.value as 'gemini' | 'groq')}
-                    className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315] text-[11px]"
+                    onChange={setWaProvider}
+                    options={[
+                      { value: 'gemini', label: 'Gemini' },
+                      { value: 'groq', label: 'Groq' },
+                    ]}
+                  />
+                  <ToggleFilterButton
+                    active={autoStageOnTranscribe}
+                    onClick={() => setAutoStageOnTranscribe((v) => !v)}
+                    title="Automatically stage new words found during transcription"
                   >
-                    <option value="gemini">Gemini</option>
-                    <option value="groq">Groq Whisper</option>
-                  </select>
-                  <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={autoStageOnTranscribe}
-                      onChange={(e) => setAutoStageOnTranscribe(e.target.checked)}
-                    />
-                    Auto-stage words
-                  </label>
+                    Auto-stage
+                  </ToggleFilterButton>
                   <button
                     type="button"
                     onClick={async () => {
@@ -1942,26 +2060,23 @@ export function StagingDetectorsView({
           <div className="px-3 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#13161A] flex items-center gap-1.5 overflow-x-auto shrink-0 text-xs">
             {(
               [
-                ['duplicates', 'Duplicates', report?.duplicates.length ?? 0],
-                ['roots', 'Multi-Root', report?.rootMatches.length ?? 0],
-                ['cf', 'cf & Antonyms', report?.cfGaps.length ?? 0],
-                ['schema', 'Schema', report?.schemaIssues.length ?? 0],
-                ['unindexed', 'Unindexed', report?.unindexedTokens.length ?? 0],
-                ['dismissed', 'Dismissed', dismissedList.length],
+                ['duplicates', 'Duplicates', filteredDuplicates.length],
+                ['roots', 'Multi-Root', filteredRootMatches.length],
+                ['cf', 'cf & Antonyms', filteredCfGaps.length],
+                ['schema', 'Schema', filteredSchemaIssues.length],
+                ['unindexed', 'Unindexed', filteredUnindexed.length],
+                ['dismissed', 'Dismissed', filteredDismissed.length],
               ] as const
             ).map(([k, lbl, cnt]) => (
-              <button
+              <ToggleFilterButton
                 key={k}
-                type="button"
+                size="sm"
+                active={detectorTab === k}
                 onClick={() => setDetectorTab(k)}
-                className={`h-7 px-2.5 rounded border whitespace-nowrap shrink-0 cursor-pointer ${
-                  detectorTab === k
-                    ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white font-medium'
-                    : 'border-[#D8D4C8] dark:border-[#2C323B] text-[#57544C] dark:text-[#9CA3AF] hover:border-[#0F5C6E]'
-                }`}
+                count={cnt}
               >
-                {lbl} <span className="font-mono text-[10.5px] opacity-80">{cnt}</span>
-              </button>
+                {lbl}
+              </ToggleFilterButton>
             ))}
           </div>
 
@@ -1969,10 +2084,12 @@ export function StagingDetectorsView({
             {!report ? (
               <div className="text-xs text-[#6C6960] py-8 text-center">Scanning lexicon…</div>
             ) : detectorTab === 'duplicates' ? (
-              report.duplicates.length === 0 ? (
-                <div className="text-xs text-[#6C6960] py-8 text-center">No duplicates found.</div>
+              filteredDuplicates.length === 0 ? (
+                <div className="text-xs text-[#6C6960] py-8 text-center">
+                  {detectorQuery ? 'No duplicates match your search.' : 'No duplicates found.'}
+                </div>
               ) : (
-                report.duplicates.map((d) => (
+                filteredDuplicates.map((d) => (
                   <div
                     key={d.key}
                     className="p-2.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-1.5 text-xs"
@@ -2018,155 +2135,173 @@ export function StagingDetectorsView({
                 ))
               )
             ) : detectorTab === 'roots' ? (
-              report.rootMatches.map((rm) => (
-                <div
-                  key={rm.key}
-                  className="p-2.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-1.5 text-xs"
-                >
-                  <div className="flex items-center justify-between gap-2">
+              filteredRootMatches.length === 0 ? (
+                <div className="text-xs text-[#6C6960] py-8 text-center">No matching root candidates.</div>
+              ) : (
+                filteredRootMatches.map((rm) => (
+                  <div
+                    key={rm.key}
+                    className="p-2.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-1.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <EntityRefLink id={rm.wordId} resolver={resolver} onJump={(t, id) => onOpenEntry(t, id)} />
+                        <span className="font-mono text-[11px] text-[#6C6960]">{rm.skeleton}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.dismissFlag(rm.key, 'rootMatches');
+                          await loadDetectors();
+                        }}
+                        className="text-[#8A867C] hover:text-[#171614] cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {rm.candidates.map((c) => (
+                        <div key={c.rootId} className="inline-flex items-center gap-1">
+                          <EntityRefLink id={c.rootId} resolver={resolver} compact onJump={(t, id) => onOpenEntry(t, id)} />
+                          <button
+                            type="button"
+                            onClick={() => void handleLinkRoot(rm.wordId, c.rootId, c.stems[0])}
+                            className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[10.5px] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Link2 className="w-3 h-3" /> {Math.round(c.score * 100)}%
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )
+            ) : detectorTab === 'cf' ? (
+              filteredCfGaps.length === 0 ? (
+                <div className="text-xs text-[#6C6960] py-8 text-center">No matching cross-reference gaps.</div>
+              ) : (
+                filteredCfGaps.map((g) => (
+                  <div
+                    key={g.key}
+                    className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[10px] uppercase text-[#0F5C6E] dark:text-[#38BDF8] font-semibold">
+                        {g.kind.replace('_', ' ')}
+                      </span>
+                      <EntityRefLink id={g.sourceId} resolver={resolver} compact onJump={(t, id) => onOpenEntry(t, id)} />
+                      <span className="text-[#6C6960]">↔</span>
+                      <EntityRefLink
+                        id={g.targetId}
+                        relation={g.relation}
+                        resolver={resolver}
+                        compact
+                        onJump={(t, id) => onOpenEntry(t, id)}
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {g.kind !== 'broken_ref' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleFixCfGap(g.sourceId, g.targetId, g.relation)}
+                          className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] cursor-pointer"
+                        >
+                          Link Both
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.dismissFlag(g.key, 'cfGaps');
+                          await loadDetectors();
+                        }}
+                        className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )
+            ) : detectorTab === 'schema' ? (
+              filteredSchemaIssues.length === 0 ? (
+                <div className="text-xs text-[#6C6960] py-8 text-center">No matching schema issues.</div>
+              ) : (
+                filteredSchemaIssues.map((iss) => (
+                  <div
+                    key={iss.key}
+                    className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
                     <div className="flex flex-wrap items-center gap-2">
-                      <EntityRefLink id={rm.wordId} resolver={resolver} onJump={(t, id) => onOpenEntry(t, id)} />
-                      <span className="font-mono text-[11px] text-[#6C6960]">{rm.skeleton}</span>
+                      <EntityRefLink id={iss.entryId} resolver={resolver} compact onJump={(t, id) => onOpenEntry(t, id)} />
+                      <span className="text-[#57544C] dark:text-[#9CA3AF]">{iss.message}</span>
                     </div>
                     <button
                       type="button"
                       onClick={async () => {
-                        await api.dismissFlag(rm.key, 'rootMatches');
+                        await api.dismissFlag(iss.key, 'schema');
                         await loadDetectors();
                       }}
-                      className="text-[#8A867C] hover:text-[#171614] cursor-pointer"
+                      className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] shrink-0 cursor-pointer"
                     >
                       Dismiss
                     </button>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {rm.candidates.map((c) => (
-                      <div key={c.rootId} className="inline-flex items-center gap-1">
-                        <EntityRefLink id={c.rootId} resolver={resolver} compact onJump={(t, id) => onOpenEntry(t, id)} />
-                        <button
-                          type="button"
-                          onClick={() => void handleLinkRoot(rm.wordId, c.rootId, c.stems[0])}
-                          className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[10.5px] inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          <Link2 className="w-3 h-3" /> {Math.round(c.score * 100)}%
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))
-            ) : detectorTab === 'cf' ? (
-              report.cfGaps.map((g) => (
-                <div
-                  key={g.key}
-                  className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex flex-wrap items-center justify-between gap-2 text-xs"
-                >
-                  <div className="min-w-0 flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono text-[10px] uppercase text-[#0F5C6E] dark:text-[#38BDF8] font-semibold">
-                      {g.kind.replace('_', ' ')}
-                    </span>
-                    <EntityRefLink id={g.sourceId} resolver={resolver} compact onJump={(t, id) => onOpenEntry(t, id)} />
-                    <span className="text-[#6C6960]">↔</span>
-                    <EntityRefLink
-                      id={g.targetId}
-                      relation={g.relation}
-                      resolver={resolver}
-                      compact
-                      onJump={(t, id) => onOpenEntry(t, id)}
-                    />
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {g.kind !== 'broken_ref' && (
+                ))
+              )
+            ) : detectorTab === 'unindexed' ? (
+              filteredUnindexed.length === 0 ? (
+                <div className="text-xs text-[#6C6960] py-8 text-center">No matching unindexed tokens.</div>
+              ) : (
+                filteredUnindexed.map((tok) => (
+                  <div
+                    key={tok.key}
+                    className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-semibold mr-2">{tok.token}</span>
+                      <span className="font-mono text-[11px] text-[#6C6960] mr-2">×{tok.count}</span>
+                      <span className="text-[11px] text-[#6C6960] truncate">{tok.sampleContext}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() => void handleFixCfGap(g.sourceId, g.targetId, g.relation)}
-                        className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] cursor-pointer"
+                        onClick={async () => {
+                          await api.saveStaging({
+                            word: tok.token,
+                            entryType: 'word',
+                            source: 'transcript',
+                            sourceMeta: tok.recordings.join(', '),
+                            context: [tok.sampleContext],
+                            status: 'pending',
+                          });
+                          await api.dismissFlag(tok.key, 'unindexed');
+                          onRefreshBootstrap();
+                          await loadDetectors();
+                          onNotify(`Staged "${tok.token}"`);
+                        }}
+                        className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] inline-flex items-center gap-1 cursor-pointer"
                       >
-                        Link Both
+                        <Plus className="w-3 h-3" /> Stage
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await api.dismissFlag(g.key, 'cfGaps');
-                        await loadDetectors();
-                      }}
-                      className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
-                    >
-                      Dismiss
-                    </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.dismissFlag(tok.key, 'unindexed');
+                          await loadDetectors();
+                        }}
+                        className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))
-            ) : detectorTab === 'schema' ? (
-              report.schemaIssues.map((iss) => (
-                <div
-                  key={iss.key}
-                  className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex flex-wrap items-center justify-between gap-2 text-xs"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <EntityRefLink id={iss.entryId} resolver={resolver} compact onJump={(t, id) => onOpenEntry(t, id)} />
-                    <span className="text-[#57544C] dark:text-[#9CA3AF]">{iss.message}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await api.dismissFlag(iss.key, 'schema');
-                      await loadDetectors();
-                    }}
-                    className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] shrink-0 cursor-pointer"
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              ))
-            ) : detectorTab === 'unindexed' ? (
-              report.unindexedTokens.map((tok) => (
-                <div
-                  key={tok.key}
-                  className="px-2.5 py-1.5 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] flex items-center justify-between gap-2 text-xs"
-                >
-                  <div className="min-w-0">
-                    <span className="font-semibold mr-2">{tok.token}</span>
-                    <span className="font-mono text-[11px] text-[#6C6960] mr-2">×{tok.count}</span>
-                    <span className="text-[11px] text-[#6C6960] truncate">{tok.sampleContext}</span>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await api.saveStaging({
-                          word: tok.token,
-                          entryType: 'word',
-                          source: 'transcript',
-                          sourceMeta: tok.recordings.join(', '),
-                          context: [tok.sampleContext],
-                          status: 'pending',
-                        });
-                        await api.dismissFlag(tok.key, 'unindexed');
-                        onRefreshBootstrap();
-                        await loadDetectors();
-                        onNotify(`Staged "${tok.token}"`);
-                      }}
-                      className="h-6 px-2 rounded bg-[#0F5C6E] text-white text-[11px] inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <Plus className="w-3 h-3" /> Stage
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await api.dismissFlag(tok.key, 'unindexed');
-                        await loadDetectors();
-                      }}
-                      className="h-6 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] text-[11px] cursor-pointer"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                </div>
-              ))
+                ))
+              )
+            ) : filteredDismissed.length === 0 ? (
+              <div className="text-xs text-[#6C6960] py-8 text-center">No matching dismissed items.</div>
             ) : (
-              dismissedList.map((d) => {
+              filteredDismissed.map((d) => {
                 const embeddedIds = Array.from(new Set(d.key.match(/\b[wrsm]\d{4}\b/g) || []));
                 return (
                   <div

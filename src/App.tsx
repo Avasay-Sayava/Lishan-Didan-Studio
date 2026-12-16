@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   BookOpen,
   CloudDownload,
@@ -18,7 +19,6 @@ import {
   RefreshCw,
   RotateCcw,
   Scissors,
-  Search,
   Sun,
   Terminal,
   Type,
@@ -63,19 +63,11 @@ import { buildEntityIndex } from './lib/entityResolver';
 import { trackFocusElement } from './lib/diacritics';
 import { DiacriticBar } from './components/DiacriticBar';
 import { GlossaryView } from './components/GlossaryView';
-import { TranscriptsView } from './components/TranscriptsView';
-import { ChatView } from './components/ChatView';
-import { AskGrandmaView } from './components/AskGrandmaView';
-import { StagingDetectorsView } from './components/StagingDetectorsView';
-import { SyncExportView } from './components/SyncExportView';
-import { AIProvidersDrawer } from './components/AIProvidersDrawer';
 import { PrintDictionary } from './components/PrintDictionary';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
-import { DriveConfirmModal } from './components/DriveConfirmModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { WordClipAlignerModal, type WordClipAlignerInitial } from './components/WordClipAlignerModal';
-import { TerminalDrawer } from './components/TerminalDrawer';
+import type { WordClipAlignerInitial } from './components/WordClipAlignerModal';
 import { emitTerminalLog, getClientTerminalLogs, subscribeTerminalLogs } from './lib/terminalLog';
 import {
   DEFAULT_CUT_PAD_AFTER_SEC,
@@ -85,18 +77,66 @@ import {
   setExactCutPlaybackPref,
   type ActiveCutPlaybackHandle,
 } from './lib/audioSlice';
-import { AudioCutProvider, type PlaySliceRequest } from './lib/audioCutContext';
+import {
+  AudioCutProvider,
+  CutProgressFill,
+  publishPlaybackProgress,
+  type PlaySliceRequest,
+} from './lib/audioCutContext';
 import {
   applyFontPreferences,
   loadFontPreferences,
   saveFontPreferences,
   type FontPreferences,
 } from './lib/fontPrefs';
-import { FontSettingsModal } from './components/FontSettingsModal';
 import { ActiveOperationsBar } from './components/ActiveOperationsBar';
 import { isAbortError, startTrackedOperation } from './lib/requestTracker';
+import { scheduleWorkspacePrewarm } from './lib/prewarmEngine';
+
+const loadTranscriptsView = () => import('./components/TranscriptsView');
+const loadChatView = () => import('./components/ChatView');
+const loadStagingView = () => import('./components/StagingDetectorsView');
+const loadGrandmaView = () => import('./components/AskGrandmaView');
+const loadSyncView = () => import('./components/SyncExportView');
+const loadAIProvidersDrawer = () => import('./components/AIProvidersDrawer');
+const loadDriveConfirmModal = () => import('./components/DriveConfirmModal');
+const loadWordClipAlignerModal = () => import('./components/WordClipAlignerModal');
+const loadTerminalDrawer = () => import('./components/TerminalDrawer');
+const loadFontSettingsModal = () => import('./components/FontSettingsModal');
+
+const ALL_LAZY_CHUNK_LOADERS = [
+  loadTranscriptsView,
+  loadChatView,
+  loadStagingView,
+  loadGrandmaView,
+  loadSyncView,
+  loadWordClipAlignerModal,
+  loadAIProvidersDrawer,
+  loadDriveConfirmModal,
+  loadTerminalDrawer,
+  loadFontSettingsModal,
+];
+
+const TranscriptsView = lazy(() => loadTranscriptsView().then((m) => ({ default: m.TranscriptsView })));
+const ChatView = lazy(() => loadChatView().then((m) => ({ default: m.ChatView })));
+const StagingDetectorsView = lazy(() => loadStagingView().then((m) => ({ default: m.StagingDetectorsView })));
+const AskGrandmaView = lazy(() => loadGrandmaView().then((m) => ({ default: m.AskGrandmaView })));
+const SyncExportView = lazy(() => loadSyncView().then((m) => ({ default: m.SyncExportView })));
+const AIProvidersDrawer = lazy(() => loadAIProvidersDrawer().then((m) => ({ default: m.AIProvidersDrawer })));
+const DriveConfirmModal = lazy(() => loadDriveConfirmModal().then((m) => ({ default: m.DriveConfirmModal })));
+const WordClipAlignerModal = lazy(() => loadWordClipAlignerModal().then((m) => ({ default: m.WordClipAlignerModal })));
+const TerminalDrawer = lazy(() => loadTerminalDrawer().then((m) => ({ default: m.TerminalDrawer })));
+const FontSettingsModal = lazy(() => loadFontSettingsModal().then((m) => ({ default: m.FontSettingsModal })));
 
 type TabId = 'glossary' | 'transcripts' | 'chat' | 'staging' | 'grandma' | 'sync';
+
+function prefetchTabChunk(id: TabId) {
+  if (id === 'transcripts') void loadTranscriptsView();
+  else if (id === 'chat') void loadChatView();
+  else if (id === 'staging') void loadStagingView();
+  else if (id === 'grandma') void loadGrandmaView();
+  else if (id === 'sync') void loadSyncView();
+}
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('glossary');
@@ -104,10 +144,10 @@ export default function App() {
   const [showDiacritics, setShowDiacritics] = useState<boolean>(() => localStorage.getItem('naghada_diacritics') !== '0');
   const [fontPrefs, setFontPrefs] = useState<FontPreferences>(() => loadFontPreferences());
   const [fontModalOpen, setFontModalOpen] = useState(false);
-  const [globalSearch, setGlobalSearch] = useState('');
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalCount, setTerminalCount] = useState(() => getClientTerminalLogs().length);
+  const [printMounted, setPrintMounted] = useState(false);
 
   // Per-User Google Drive Vault State (access token strictly in JS memory, never localStorage)
   const [driveUser, setDriveUser] = useState<DriveUserInfo | null>(null);
@@ -157,7 +197,6 @@ export default function App() {
     setExactCutPlaybackPref(exact);
   }, []);
 
-  const searchInputRef = useRef<HTMLInputElement>(null);
   const sliceAudioRef = useRef<HTMLAudioElement>(null);
   const sliceRafRef = useRef<number | null>(null);
   const cutHandleRef = useRef<ActiveCutPlaybackHandle | null>(null);
@@ -165,6 +204,8 @@ export default function App() {
   const playbackHideTimer = useRef<number | null>(null);
   const driveSyncCancelRef = useRef<(() => void) | null>(null);
   const drivePullCancelRef = useRef<(() => void) | null>(null);
+  const bootstrapInFlightRef = useRef(false);
+  const bootstrapQueuedRef = useRef(false);
 
   const resolver = useMemo(() => buildEntityIndex(words, roots), [words, roots]);
   const entryMetaMap = useMemo(() => new Map(entryMeta.map((m) => [m.entryId, m])), [entryMeta]);
@@ -194,9 +235,14 @@ export default function App() {
 
   const loadBootstrap = useCallback(
     async (silent = false) => {
+      if (silent && bootstrapInFlightRef.current) {
+        bootstrapQueuedRef.current = true;
+        return;
+      }
+      bootstrapInFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
-        const data = await api.bootstrap();
+        const data = await api.bootstrap({ refreshAi: !silent });
         setMeta(data.meta);
         setWords(data.words);
         setRoots(data.roots);
@@ -215,7 +261,12 @@ export default function App() {
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Failed to load workspace', 'error');
       } finally {
+        bootstrapInFlightRef.current = false;
         if (!silent) setLoading(false);
+        if (bootstrapQueuedRef.current) {
+          bootstrapQueuedRef.current = false;
+          void loadBootstrap(true);
+        }
       }
     },
     [notify],
@@ -234,12 +285,35 @@ export default function App() {
     const unsubTerm = subscribeTerminalLogs(() => {
       setTerminalCount(getClientTerminalLogs().length);
     });
+    const onBeforePrint = () => {
+      flushSync(() => setPrintMounted(true));
+    };
+    const onAfterPrint = () => {
+      setPrintMounted(false);
+    };
+    window.addEventListener('beforeprint', onBeforePrint);
+    window.addEventListener('afterprint', onAfterPrint);
     return () => {
       unsubJobs();
       unsubAuth();
       unsubTerm();
+      window.removeEventListener('beforeprint', onBeforePrint);
+      window.removeEventListener('afterprint', onAfterPrint);
     };
   }, [loadBootstrap]);
+
+  // Background idle precalculation & preloading (chunks, audio index, detectors, elicitation, IPA, paradigms, local audio waveforms & cuts)
+  useEffect(() => {
+    if (loading) return;
+    return scheduleWorkspacePrewarm({
+      words,
+      roots,
+      transcripts,
+      attestations,
+      exactCutPlayback,
+      warmChunks: ALL_LAZY_CHUNK_LOADERS,
+    });
+  }, [loading, words, roots, transcripts, attestations, exactCutPlayback]);
 
   useEffect(() => {
     if (syncModalOpen && syncSnapshot) {
@@ -425,9 +499,12 @@ export default function App() {
       const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
       if (e.key === '/' && !inInput) {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        setTab('glossary');
+        const activeSearch = document.querySelector<HTMLInputElement>('[data-window-search="true"]');
+        if (activeSearch) {
+          e.preventDefault();
+          activeSearch.focus();
+          activeSearch.select();
+        }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !inInput) {
         e.preventDefault();
         if (e.shiftKey) {
@@ -466,6 +543,7 @@ export default function App() {
       playbackHideTimer.current = null;
     }
     sliceAudioRef.current?.pause();
+    publishPlaybackProgress(null, 0, 0);
     setActivePlayback(null);
   }, []);
 
@@ -516,17 +594,21 @@ export default function App() {
           exact: exactCutPlayback,
           onStart: ({ startSec: s }) => {
             if (seq !== playSeqRef.current) return;
+            publishPlaybackProgress(att.id, 0, s);
             setActivePlayback({ attestation: att, progress: 0, currentSec: s, playing: true });
           },
           onProgress: ({ progress, currentSec }) => {
             if (seq !== playSeqRef.current) return;
-            setActivePlayback({ attestation: att, progress, currentSec, playing: true });
+            publishPlaybackProgress(att.id, progress, currentSec);
           },
           onEnded: () => {
             if (seq !== playSeqRef.current) return;
             cutHandleRef.current = null;
+            publishPlaybackProgress(att.id, 1, endSec);
             setActivePlayback({ attestation: att, progress: 1, currentSec: endSec, playing: false });
             playbackHideTimer.current = window.setTimeout(() => {
+              if (seq !== playSeqRef.current) return;
+              publishPlaybackProgress(null, 0, 0);
               setActivePlayback((cur) => (cur?.attestation.id === att.id && !cur.playing ? null : cur));
             }, 2600);
           },
@@ -561,6 +643,7 @@ export default function App() {
         el.src = playableSrc;
       }
       el.currentTime = bufStart;
+      publishPlaybackProgress(att.id, 0, bufStart);
       setActivePlayback({ attestation: att, progress: 0, currentSec: bufStart, playing: true });
 
       await el.play();
@@ -573,14 +656,17 @@ export default function App() {
         const pct = Math.max(0, Math.min(1, (t - bufStart) / span));
         if (t >= bufEnd - 0.015 || sliceAudioRef.current.ended) {
           sliceAudioRef.current.pause();
+          publishPlaybackProgress(att.id, 1, endSec);
           setActivePlayback({ attestation: att, progress: 1, currentSec: endSec, playing: false });
           sliceRafRef.current = null;
           playbackHideTimer.current = window.setTimeout(() => {
+            if (seq !== playSeqRef.current) return;
+            publishPlaybackProgress(null, 0, 0);
             setActivePlayback((cur) => (cur?.attestation.id === att.id && !cur.playing ? null : cur));
           }, 2600);
           return;
         }
-        setActivePlayback({ attestation: att, progress: pct, currentSec: t, playing: true });
+        publishPlaybackProgress(att.id, pct, t);
         sliceRafRef.current = requestAnimationFrame(tick);
       };
       sliceRafRef.current = requestAnimationFrame(tick);
@@ -696,6 +782,8 @@ export default function App() {
                 <button
                   key={t.id}
                   type="button"
+                  onMouseEnter={() => prefetchTabChunk(t.id)}
+                  onFocus={() => prefetchTabChunk(t.id)}
                   onClick={() => setTab(t.id)}
                   className={`h-7 px-2.5 rounded text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                     active
@@ -720,30 +808,6 @@ export default function App() {
               );
             })}
           </nav>
-        </div>
-
-        {/* Global Search (/) */}
-        <div className="flex-1 max-w-xs relative">
-          <Search className="w-3.5 h-3.5 absolute left-2 top-1/2 -translate-y-1/2 text-[#8A867C]" />
-          <input
-            ref={searchInputRef}
-            value={globalSearch}
-            onChange={(e) => {
-              setGlobalSearch(e.target.value);
-              if (tab !== 'glossary' && e.target.value.trim()) setTab('glossary');
-            }}
-            placeholder="Search LD, forms, EN, עברית (/)"
-            className="w-full h-7 pl-7 pr-6 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315] focus:outline-none focus:border-[#0F5C6E]"
-          />
-          {globalSearch && (
-            <button
-              type="button"
-              onClick={() => setGlobalSearch('')}
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[#8A867C] hover:text-[#171614] cursor-pointer"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          )}
         </div>
 
         {/* Compact Tools */}
@@ -974,7 +1038,6 @@ export default function App() {
             attestations={attestations}
             resolver={resolver}
             entryMetaMap={entryMetaMap}
-            globalSearch={globalSearch}
             selectedEntry={selectedEntry}
             aiEnabled={aiEnabled}
             onSelectEntry={setSelectedEntry}
@@ -1013,8 +1076,16 @@ export default function App() {
             }}
             onNotify={notify}
           />
-        ) : tab === 'transcripts' ? (
-          <TranscriptsView
+        ) : (
+          <Suspense
+            fallback={
+              <div className="flex-1 flex items-center justify-center text-xs font-mono text-[#6C6960]">
+                Loading view…
+              </div>
+            }
+          >
+            {tab === 'transcripts' ? (
+              <TranscriptsView
             transcripts={transcripts}
             speakers={speakers}
             igtList={igtList}
@@ -1139,16 +1210,22 @@ export default function App() {
             onRefreshBootstrap={() => void loadBootstrap(true)}
             onNotify={notify}
           />
+            )}
+          </Suspense>
         )}
       </main>
 
       {/* Collapsible Live Studio Terminal Dock */}
-      <TerminalDrawer
-        open={terminalOpen}
-        onClose={() => setTerminalOpen(false)}
-        aiEnabled={aiEnabled}
-        jobs={jobs}
-      />
+      {terminalOpen && (
+        <Suspense fallback={null}>
+          <TerminalDrawer
+            open={terminalOpen}
+            onClose={() => setTerminalOpen(false)}
+            aiEnabled={aiEnabled}
+            jobs={jobs}
+          />
+        </Suspense>
+      )}
 
       {/* Phone Bottom Navigation Bar */}
       <nav className="no-print md:hidden h-12 border-t border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#15181C] grid grid-cols-6 shrink-0">
@@ -1172,62 +1249,78 @@ export default function App() {
       </nav>
 
       {/* Mandatory Google Drive Write Confirmation Modal */}
-      <DriveConfirmModal
-        open={syncModalOpen}
-        user={driveUser}
-        plan={syncPlan}
-        snapshot={syncSnapshot}
-        includeWorkbench={includeWorkbenchSync}
-        onToggleWorkbench={setIncludeWorkbenchSync}
-        busy={syncBusy}
-        progressText={syncProgress}
-        onConfirm={handleConfirmDriveSync}
-        onCancel={() => setSyncModalOpen(false)}
-        onNotify={notify}
-      />
-
-      {/* Local-Only AI Providers & Logs Slide-Over Drawer */}
-      {aiEnabled && aiSettings && (
-        <AIProvidersDrawer
-          open={aiDrawerOpen}
-          onClose={() => setAiDrawerOpen(false)}
-          providers={aiProviders}
-          settings={aiSettings}
-          jobs={jobs}
-          onUpdated={(d) => {
-            setAiProviders(d.providers);
-            setAiSettings(d.settings);
-          }}
-          onNotify={notify}
-        />
+      {syncModalOpen && (
+        <Suspense fallback={null}>
+          <DriveConfirmModal
+            open={syncModalOpen}
+            user={driveUser}
+            plan={syncPlan}
+            snapshot={syncSnapshot}
+            includeWorkbench={includeWorkbenchSync}
+            onToggleWorkbench={setIncludeWorkbenchSync}
+            busy={syncBusy}
+            progressText={syncProgress}
+            onConfirm={handleConfirmDriveSync}
+            onCancel={() => setSyncModalOpen(false)}
+            onNotify={notify}
+          />
+        </Suspense>
       )}
 
-      <PrintDictionary words={words} roots={roots} entryMeta={entryMeta} />
+      {/* Local-Only AI Providers & Logs Slide-Over Drawer */}
+      {aiEnabled && aiSettings && aiDrawerOpen && (
+        <Suspense fallback={null}>
+          <AIProvidersDrawer
+            open={aiDrawerOpen}
+            onClose={() => setAiDrawerOpen(false)}
+            providers={aiProviders}
+            settings={aiSettings}
+            jobs={jobs}
+            onUpdated={(d) => {
+              setAiProviders(d.providers);
+              setAiSettings(d.settings);
+            }}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
+
+      {(printMounted || tab === 'sync') && (
+        <PrintDictionary words={words} roots={roots} entryMeta={entryMeta} resolver={resolver} />
+      )}
       <OfflineIndicator />
 
       {/* Interactive AI Word-Utterance Boundary & Linker Modal */}
-      <WordClipAlignerModal
-        open={Boolean(alignerInitial)}
-        onClose={() => setAlignerInitial(null)}
-        words={words}
-        roots={roots}
-        transcripts={transcripts}
-        attestations={attestations}
-        aiEnabled={aiEnabled}
-        initial={alignerInitial}
-        onSaved={(att) => {
-          setAttestations((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
-          void loadBootstrap(true);
-        }}
-        onNotify={notify}
-      />
+      {alignerInitial && (
+        <Suspense fallback={null}>
+          <WordClipAlignerModal
+            open={Boolean(alignerInitial)}
+            onClose={() => setAlignerInitial(null)}
+            words={words}
+            roots={roots}
+            transcripts={transcripts}
+            attestations={attestations}
+            aiEnabled={aiEnabled}
+            initial={alignerInitial}
+            onSaved={(att) => {
+              setAttestations((prev) => [att, ...prev.filter((a) => a.id !== att.id)]);
+              void loadBootstrap(true);
+            }}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
 
-      <FontSettingsModal
-        open={fontModalOpen}
-        prefs={fontPrefs}
-        onChange={setFontPrefs}
-        onClose={() => setFontModalOpen(false)}
-      />
+      {fontModalOpen && (
+        <Suspense fallback={null}>
+          <FontSettingsModal
+            open={fontModalOpen}
+            prefs={fontPrefs}
+            onChange={setFontPrefs}
+            onClose={() => setFontModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Live Animated Spoken-Word Playback Pill */}
       {activePlayback && (
@@ -1240,16 +1333,16 @@ export default function App() {
         >
           {/* Sweeping live utterance progress bar */}
           <div className="h-1 w-full bg-[#ECEAE2] dark:bg-[#232830]">
-            <div
-              className="h-full bg-[#0F5C6E] dark:bg-[#38BDF8] transition-[width] duration-75"
-              style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+            <CutProgressFill
+              attestationId={activePlayback.attestation.id}
+              className="h-full bg-[#0F5C6E] dark:bg-[#38BDF8]"
             />
           </div>
           <div className="relative px-3 py-2 flex items-center justify-between gap-2">
             {/* Subtle sweeping karaoke highlight fill */}
-            <div
-              className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/10 transition-[width] duration-75"
-              style={{ width: `${Math.round(activePlayback.progress * 100)}%` }}
+            <CutProgressFill
+              attestationId={activePlayback.attestation.id}
+              className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/8 dark:bg-[#38BDF8]/10"
             />
             <div className="relative flex items-center gap-2.5 min-w-0">
               <div className="flex items-end gap-[2px] h-4 w-4 shrink-0">

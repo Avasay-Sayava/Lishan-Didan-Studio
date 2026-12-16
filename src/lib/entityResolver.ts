@@ -129,13 +129,34 @@ export function buildEntityIndex(words: WordEntry[], roots: RootEntry[]): Entity
     });
   };
 
+  const searchableRecords: Array<{
+    ref: EntityRef;
+    idL: string;
+    lblL: string;
+    lblNorm: string;
+    enL: string;
+    heL: string;
+  }> = [];
+  for (const ref of byId.values()) {
+    if (ref.kind === 'meaning') continue;
+    searchableRecords.push({
+      ref,
+      idL: ref.id.toLowerCase(),
+      lblL: ref.label.toLowerCase(),
+      lblNorm: stripDiacritics(ref.label),
+      enL: ref.glossEn.toLowerCase(),
+      heL: ref.glossHe.toLowerCase(),
+    });
+  }
+
   const search = (query: string, kind: 'all' | 'word' | 'root' | 'stem' = 'all', limit = 16): EntityRef[] => {
-    const q = query.trim().toLowerCase();
-    const qNorm = stripDiacritics(query.trim());
+    const trimmed = query.trim();
+    const q = trimmed.toLowerCase();
+    const qNorm = q ? stripDiacritics(trimmed) : '';
     const candidates: Array<{ ref: EntityRef; score: number }> = [];
 
-    for (const ref of byId.values()) {
-      if (ref.kind === 'meaning') continue;
+    for (const rec of searchableRecords) {
+      const { ref } = rec;
       if (kind === 'word' && ref.kind !== 'word') continue;
       if (kind === 'root' && ref.kind !== 'root') continue;
       if (kind === 'stem' && ref.kind !== 'root' && ref.kind !== 'stem') continue;
@@ -146,17 +167,11 @@ export function buildEntityIndex(words: WordEntry[], roots: RootEntry[]): Entity
         continue;
       }
 
-      const idL = ref.id.toLowerCase();
-      const lblL = ref.label.toLowerCase();
-      const lblNorm = stripDiacritics(ref.label);
-      const enL = ref.glossEn.toLowerCase();
-      const heL = ref.glossHe.toLowerCase();
-
       let score = 0;
-      if (idL === q || lblL === q || lblNorm === qNorm) score = 100;
-      else if (idL.startsWith(q) || lblL.startsWith(q) || lblNorm.startsWith(qNorm)) score = 75;
-      else if (lblNorm.includes(qNorm) || lblL.includes(q)) score = 55;
-      else if (enL.includes(q) || heL.includes(q)) score = 40;
+      if (rec.idL === q || rec.lblL === q || rec.lblNorm === qNorm) score = 100;
+      else if (rec.idL.startsWith(q) || rec.lblL.startsWith(q) || rec.lblNorm.startsWith(qNorm)) score = 75;
+      else if (rec.lblNorm.includes(qNorm) || rec.lblL.includes(q)) score = 55;
+      else if (rec.enL.includes(q) || rec.heL.includes(q)) score = 40;
 
       if (score > 0) candidates.push({ ref, score });
     }

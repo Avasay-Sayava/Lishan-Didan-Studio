@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Archive,
@@ -47,6 +47,7 @@ import {
 } from '../lib/googleDrive';
 import { isAudioFilename, isStagingContent, isWhatsAppChatText, localStore } from '../lib/localStore';
 import { isAbortError, startTrackedOperation, throwIfAborted } from '../lib/requestTracker';
+import { SegmentedToggle, ToggleFilterButton, WindowSearchInput } from './FilterToolbar';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { SyncDiffPanel } from './SyncDiffPanel';
 
@@ -513,10 +514,114 @@ export function SyncExportView({
     }
   };
 
+  const [windowSearch, setWindowSearch] = useState('');
+  const [sectionFilter, setSectionFilter] = useState<'all' | 'drive' | 'import' | 'exports' | 'speakers' | 'logs'>('all');
+  const [speakerTierFilter, setSpeakerTierFilter] = useState<'all' | AccessTier>('all');
+  const [logStatusFilter, setLogStatusFilter] = useState<'all' | 'ok' | 'retry' | 'error'>('all');
+
+  const syncQuery = windowSearch.trim().toLowerCase();
+
+  const filteredSpeakers = useMemo(() => {
+    return speakers.filter((sp) => {
+      if (speakerTierFilter !== 'all' && sp.accessTier !== speakerTierFilter) return false;
+      if (!syncQuery) return true;
+      return (
+        sp.name.toLowerCase().includes(syncQuery) ||
+        sp.initials.toLowerCase().includes(syncQuery) ||
+        (sp.role || '').toLowerCase().includes(syncQuery) ||
+        (sp.originPlace || '').toLowerCase().includes(syncQuery) ||
+        (sp.notes || '').toLowerCase().includes(syncQuery) ||
+        sp.accessTier.toLowerCase().includes(syncQuery)
+      );
+    });
+  }, [speakers, speakerTierFilter, syncQuery]);
+
+  const filteredElanTranscripts = useMemo(() => {
+    if (!syncQuery) return transcripts;
+    return transcripts.filter(
+      (t) => t.title.toLowerCase().includes(syncQuery) || t.id.toLowerCase().includes(syncQuery),
+    );
+  }, [transcripts, syncQuery]);
+
+  const filteredAiLogs = useMemo(() => {
+    return aiLogs.filter((log) => {
+      if (logStatusFilter !== 'all' && log.status !== logStatusFilter) return false;
+      if (!syncQuery) return true;
+      return (
+        log.task.toLowerCase().includes(syncQuery) ||
+        log.provider.toLowerCase().includes(syncQuery) ||
+        (log.model || '').toLowerCase().includes(syncQuery) ||
+        (log.label || '').toLowerCase().includes(syncQuery) ||
+        (log.detail || '').toLowerCase().includes(syncQuery) ||
+        log.status.toLowerCase().includes(syncQuery)
+      );
+    });
+  }, [aiLogs, logStatusFilter, syncQuery]);
+
+  const showSection = (sec: 'drive' | 'import' | 'exports' | 'speakers' | 'logs') =>
+    sectionFilter === 'all' || sectionFilter === sec;
+
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto p-3 md:p-4 bg-[#F6F5F0] dark:bg-[#111315]">
-      <div className="max-w-5xl mx-auto space-y-3">
+    <div className="flex-1 min-h-0 flex flex-col bg-[#F6F5F0] dark:bg-[#111315] overflow-hidden">
+      {/* Per-Window Search & Section Toggle Strip */}
+      <div className="px-3 md:px-4 py-2 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#15181C] shrink-0">
+        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2">
+          <WindowSearchInput
+            value={windowSearch}
+            onChange={setWindowSearch}
+            placeholder="Search sync files, speakers, ELAN clips, logs…"
+            primaryShortcut={true}
+            className="w-full sm:w-72"
+          />
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                ['all', 'All'],
+                ['drive', 'Drive'],
+                ['import', 'Import'],
+                ['exports', 'Exports'],
+                ['speakers', 'Speakers'],
+                ['logs', 'Logs'],
+              ] as const
+            ).map(([k, lbl]) => (
+              <ToggleFilterButton
+                key={k}
+                size="sm"
+                active={sectionFilter === k}
+                onClick={() => setSectionFilter(k === sectionFilter && k !== 'all' ? 'all' : k)}
+                count={
+                  k === 'speakers'
+                    ? filteredSpeakers.length
+                    : k === 'logs'
+                      ? filteredAiLogs.length
+                      : undefined
+                }
+              >
+                {lbl}
+              </ToggleFilterButton>
+            ))}
+            {(syncQuery || sectionFilter !== 'all' || speakerTierFilter !== 'all' || logStatusFilter !== 'all') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setWindowSearch('');
+                  setSectionFilter('all');
+                  setSpeakerTierFilter('all');
+                  setLogStatusFilter('all');
+                }}
+                className="h-7 px-1.5 text-[11px] font-medium text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-y-auto p-3 md:p-4">
+        <div className="max-w-5xl mx-auto space-y-3">
         {/* 1. Google Drive Sync */}
+        {showSection('drive') && (
         <section className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -690,10 +795,14 @@ export function SyncExportView({
                   const activeCount = syncFiles.filter((f) => f.status === 'uploading').length;
                   const pct = Math.round((doneCount / Math.max(1, syncFiles.length)) * 100);
                   const visibleFiles = syncFiles.filter((f) => {
-                    if (syncFileFilter === 'remaining') return f.status === 'pending' || f.status === 'uploading';
-                    if (syncFileFilter === 'done') return f.status === 'done';
-                    if (syncFileFilter === 'error') return f.status === 'error';
-                    return true;
+                    if (syncFileFilter === 'remaining' && f.status !== 'pending' && f.status !== 'uploading') return false;
+                    if (syncFileFilter === 'done' && f.status !== 'done') return false;
+                    if (syncFileFilter === 'error' && f.status !== 'error') return false;
+                    if (!syncQuery) return true;
+                    return (
+                      f.label.toLowerCase().includes(syncQuery) ||
+                      (f.error || '').toLowerCase().includes(syncQuery)
+                    );
                   });
                   return (
                     <div className="rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] overflow-hidden">
@@ -721,28 +830,17 @@ export function SyncExportView({
                             )}
                           </div>
                           <div className="flex items-center gap-1">
-                            {syncFiles.length > 8 && (
-                              <div className="inline-flex rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden text-[10px]">
-                                {(
-                                  [
-                                    ['all', 'All'],
-                                    ['remaining', 'Left'],
-                                    ['done', 'Done'],
-                                    ['error', 'Err'],
-                                  ] as const
-                                ).map(([k, lbl]) => (
-                                  <button
-                                    key={k}
-                                    type="button"
-                                    onClick={() => setSyncFileFilter(k)}
-                                    className={`px-1.5 py-0.5 cursor-pointer ${
-                                      syncFileFilter === k ? 'bg-[#0F5C6E] text-white' : ''
-                                    }`}
-                                  >
-                                    {lbl}
-                                  </button>
-                                ))}
-                              </div>
+                            {syncFiles.length > 4 && (
+                              <SegmentedToggle
+                                value={syncFileFilter}
+                                onChange={setSyncFileFilter}
+                                options={[
+                                  { value: 'all', label: 'All' },
+                                  { value: 'remaining', label: 'Left' },
+                                  { value: 'done', label: 'Done' },
+                                  { value: 'error', label: 'Err' },
+                                ]}
+                              />
                             )}
                             {syncBusy && onCancelDriveSync && (
                               <button
@@ -829,8 +927,10 @@ export function SyncExportView({
             </div>
           )}
         </section>
+        )}
 
         {/* 2. One-Step Migrate & Import */}
+        {showSection('import') && (
         <section className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -995,8 +1095,10 @@ export function SyncExportView({
             </div>
           </details>
         </section>
+        )}
 
         {/* 3. Dictionary Book & Exports */}
+        {showSection('exports') && (
         <section className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold">Dictionary Book &amp; Exports</h2>
@@ -1070,15 +1172,15 @@ export function SyncExportView({
             </button>
           </div>
 
-          {transcripts.length > 0 && (
+          {filteredElanTranscripts.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#ECEAE2] dark:border-[#232830]">
               <span className="text-[11px] text-[#57544C] dark:text-[#9CA3AF]">ELAN (.eaf):</span>
               <select
-                value={elanRecId}
+                value={filteredElanTranscripts.some((t) => t.id === elanRecId) ? elanRecId : filteredElanTranscripts[0].id}
                 onChange={(e) => setElanRecId(e.target.value)}
                 className="h-7 px-2 max-w-xs truncate rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315]"
               >
-                {transcripts.map((t) => (
+                {filteredElanTranscripts.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.title}
                   </option>
@@ -1094,14 +1196,37 @@ export function SyncExportView({
             </div>
           )}
         </section>
+        )}
 
         {/* 4. Speakers Registry */}
+        {showSection('speakers') && (
         <section className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Users className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8]" />
               <h2 className="text-sm font-semibold">Speakers</h2>
-              <span className="font-mono text-[11px] text-[#6C6960] tabular-nums">{speakers.length}</span>
+              <span className="font-mono text-[11px] text-[#6C6960] tabular-nums">
+                {filteredSpeakers.length}/{speakers.length}
+              </span>
+              {speakers.length > 0 && (
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      ['family_private', 'Private'],
+                      ['academic', 'Academic'],
+                      ['public', 'Public'],
+                    ] as const
+                  ).map(([tier, lbl]) => (
+                    <ToggleFilterButton
+                      key={tier}
+                      active={speakerTierFilter === tier}
+                      onClick={() => setSpeakerTierFilter(speakerTierFilter === tier ? 'all' : tier)}
+                    >
+                      {lbl}
+                    </ToggleFilterButton>
+                  ))}
+                </div>
+              )}
             </div>
             {speakersNeedCleanup && (
               <button
@@ -1116,9 +1241,9 @@ export function SyncExportView({
             )}
           </div>
 
-          {speakers.length > 0 && (
+          {filteredSpeakers.length > 0 && (
             <div className="divide-y divide-[#ECEAE2] dark:divide-[#232830] border border-[#E4E1D8] dark:border-[#252A30] rounded">
-              {speakers.map((sp) => {
+              {filteredSpeakers.map((sp) => {
                 const isEditing = editingSpeakerId === sp.id && editSpeaker;
                 if (isEditing) {
                   return (
@@ -1225,18 +1350,18 @@ export function SyncExportView({
                       {sp.notes && <span className="text-[#8A867C] ml-2">— {sp.notes}</span>}
                     </div>
                     <div className="flex items-center gap-1">
-                      <select
+                      <SegmentedToggle
                         value={sp.accessTier}
-                        onChange={async (e) => {
-                          await api.saveSpeaker({ ...sp, accessTier: e.target.value as AccessTier });
+                        onChange={async (nextTier) => {
+                          await api.saveSpeaker({ ...sp, accessTier: nextTier });
                           onRefreshBootstrap();
                         }}
-                        className="h-6 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315] text-[11px] font-mono"
-                      >
-                        <option value="family_private">family_private</option>
-                        <option value="academic">academic</option>
-                        <option value="public">public</option>
-                      </select>
+                        options={[
+                          { value: 'family_private', label: 'Private' },
+                          { value: 'academic', label: 'Academic' },
+                          { value: 'public', label: 'Public' },
+                        ]}
+                      />
                       <button
                         type="button"
                         onClick={() => handleStartEditSpeaker(sp)}
@@ -1329,15 +1454,31 @@ export function SyncExportView({
             </button>
           </div>
         </section>
+        )}
 
         {/* 5. AI & Batch Activity Logs */}
-        {(aiEnabled || jobs.length > 0) && (
+        {showSection('logs') && (aiEnabled || jobs.length > 0) && (
           <section className="p-3 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#16191D] space-y-2.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Terminal className="w-4 h-4 text-[#0F5C6E] dark:text-[#38BDF8]" />
                 <h2 className="text-sm font-semibold">AI &amp; Batch Logs</h2>
-                <span className="font-mono text-[11px] text-[#6C6960] tabular-nums">{aiLogs.length} calls</span>
+                <span className="font-mono text-[11px] text-[#6C6960] tabular-nums">
+                  {filteredAiLogs.length}/{aiLogs.length} calls
+                </span>
+                {aiLogs.length > 0 && (
+                  <div className="flex items-center gap-1">
+                    {(['ok', 'retry', 'error'] as const).map((st) => (
+                      <ToggleFilterButton
+                        key={st}
+                        active={logStatusFilter === st}
+                        onClick={() => setLogStatusFilter(logStatusFilter === st ? 'all' : st)}
+                      >
+                        {st}
+                      </ToggleFilterButton>
+                    ))}
+                  </div>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {aiEnabled && (
@@ -1434,12 +1575,14 @@ export function SyncExportView({
 
             {aiEnabled && (
               <div className="rounded border border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#111315] max-h-60 overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#1F242B] font-mono text-[11px]">
-                {aiLogs.length === 0 ? (
+                {filteredAiLogs.length === 0 ? (
                   <div className="px-3 py-4 text-center text-[#8A867C]">
-                    No AI calls recorded yet. Transcribe, translate, gloss, or auto-fill to see live calls, key rotations, and errors here.
+                    {aiLogs.length === 0
+                      ? 'No AI calls recorded yet. Transcribe, translate, gloss, or auto-fill to see live calls, key rotations, and errors here.'
+                      : 'No AI logs match the current filter.'}
                   </div>
                 ) : (
-                  aiLogs.map((log) => (
+                  filteredAiLogs.map((log) => (
                     <div key={log.id} className="px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                         <span className="text-[#8A867C] tabular-nums">
@@ -1481,6 +1624,7 @@ export function SyncExportView({
             )}
           </section>
         )}
+        </div>
       </div>
     </div>
   );

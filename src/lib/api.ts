@@ -211,6 +211,11 @@ export interface BootstrapPayload {
   jobs: BatchJobStatus[];
 }
 
+let cachedAiSnapshot: {
+  aiEnabled: boolean;
+  ai: { providers: AIProviderStatus[]; settings: AISettings };
+} | null = null;
+
 export const api = {
   // ---- Privacy Shield (combines stateless server bundle check + client IndexedDB + Google Drive status) ----
   privacyStatus: async (): Promise<PrivacyStatus> => {
@@ -266,7 +271,7 @@ export const api = {
   }) => localStore.importDataPack(payload),
 
   // ---- Bootstrap / Meta / Undo ----
-  bootstrap: async (): Promise<BootstrapPayload> => {
+  bootstrap: async (opts?: { refreshAi?: boolean }): Promise<BootstrapPayload> => {
     await localStore.ensureLoaded();
     const st = localStore.getState();
     const defaultSettings: AISettings = {
@@ -282,22 +287,25 @@ export const api = {
         kilo: { enabled: false, model: 'kilo-auto/free' },
       },
     };
-    let aiEnabled = false;
-    let ai: { providers: AIProviderStatus[]; settings: AISettings } = {
+    let aiEnabled = cachedAiSnapshot?.aiEnabled ?? false;
+    let ai: { providers: AIProviderStatus[]; settings: AISettings } = cachedAiSnapshot?.ai ?? {
       providers: [],
       settings: defaultSettings,
     };
-    try {
-      const res = await jsonFetch<{ aiEnabled?: boolean; providers?: AIProviderStatus[]; settings?: AISettings | null }>(
-        '/api/ai/providers',
-      );
-      aiEnabled = res.aiEnabled !== false && Array.isArray(res.providers) && res.providers.length > 0;
-      ai = {
-        providers: res.providers || [],
-        settings: res.settings || defaultSettings,
-      };
-    } catch {
-      aiEnabled = false;
+    if (!cachedAiSnapshot || opts?.refreshAi) {
+      try {
+        const res = await jsonFetch<{ aiEnabled?: boolean; providers?: AIProviderStatus[]; settings?: AISettings | null }>(
+          '/api/ai/providers',
+        );
+        aiEnabled = res.aiEnabled !== false && Array.isArray(res.providers) && res.providers.length > 0;
+        ai = {
+          providers: res.providers || [],
+          settings: res.settings || defaultSettings,
+        };
+        cachedAiSnapshot = { aiEnabled, ai };
+      } catch {
+        if (!cachedAiSnapshot) aiEnabled = false;
+      }
     }
 
     return {
@@ -479,16 +487,29 @@ export const api = {
   },
 
   // ---- Stateless Multi-Provider AI Routes (Server Proxy) ----
-  aiProviders: () => jsonFetch<{ providers: AIProviderStatus[]; settings: AISettings }>('/api/ai/providers'),
+  aiProviders: async () => {
+    const res = await jsonFetch<{ aiEnabled?: boolean; providers: AIProviderStatus[]; settings: AISettings }>('/api/ai/providers');
+    cachedAiSnapshot = {
+      aiEnabled: res.aiEnabled !== false && Array.isArray(res.providers) && res.providers.length > 0,
+      ai: { providers: res.providers || [], settings: res.settings },
+    };
+    return res;
+  },
   aiLogs: () => jsonFetch<{ logs: AILogEntry[] }>('/api/ai/logs'),
   clearAiLogs: () => jsonFetch<{ ok: boolean; logs: AILogEntry[] }>('/api/ai/logs', { method: 'DELETE' }),
   getTerminalLogs: () => jsonFetch<{ logs: TerminalMessage[]; aiLogs: AILogEntry[] }>('/api/terminal/logs'),
   clearTerminalLogs: () => jsonFetch<{ ok: boolean }>('/api/terminal/logs', { method: 'DELETE' }),
-  saveAISettings: (settings: AISettings) =>
-    jsonFetch<{ providers: AIProviderStatus[]; settings: AISettings }>('/api/ai/settings', {
+  saveAISettings: async (settings: AISettings) => {
+    const res = await jsonFetch<{ providers: AIProviderStatus[]; settings: AISettings }>('/api/ai/settings', {
       method: 'PUT',
       body: JSON.stringify(settings),
-    }),
+    });
+    cachedAiSnapshot = {
+      aiEnabled: Array.isArray(res.providers) && res.providers.length > 0,
+      ai: { providers: res.providers || [], settings: res.settings },
+    };
+    return res;
+  },
   aiModels: (provider: AIProviderId, refresh = false) =>
     jsonFetch<{ provider: AIProviderId; models: string[] }>(
       `/api/ai/models/${provider}${refresh ? '?refresh=1' : ''}`,

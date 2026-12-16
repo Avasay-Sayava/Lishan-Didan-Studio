@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
   BookmarkPlus,
@@ -47,6 +47,7 @@ import {
   localStore,
   sanitizeSegmentContextNotes,
 } from '../lib/localStore';
+import { prewarmLocalAudioRef } from '../lib/prewarmEngine';
 import {
   buildBidiDisplayRuns,
   computeWordKaraokeState,
@@ -66,6 +67,7 @@ import {
 import type { EntityIndex } from '../lib/entityResolver';
 import { AutoResizeTextarea } from './AutoResizeTextarea';
 import { EntityRefLink } from './EntityRefLink';
+import { SegmentedToggle, ToggleFilterButton, WindowSearchInput } from './FilterToolbar';
 import { InteractiveWaveformTimeline } from './InteractiveWaveformTimeline';
 import type { WordClipAlignerInitial } from './WordClipAlignerModal';
 
@@ -137,6 +139,12 @@ export function TranscriptsView({
   const [clipUndoStack, setClipUndoStack] = useState<TranscriptRecording[]>([]);
   const [clipQuery, setClipQuery] = useState('');
   const [clipFilter, setClipFilter] = useState<'all' | 'ready' | 'missing' | 'whatsapp'>('all');
+  const [segQuery, setSegQuery] = useState('');
+  const [segStampFilter, setSegStampFilter] = useState<'all' | 'stamped' | 'unstamped'>('all');
+  const [segTransFilter, setSegTransFilter] = useState<'all' | 'translated' | 'untranslated'>('all');
+  const [segCutsOnly, setSegCutsOnly] = useState(false);
+  const [segChatterOnly, setSegChatterOnly] = useState(false);
+  const [segSpeakerFilter, setSegSpeakerFilter] = useState<string>('all');
   const [audioKeys, setAudioKeys] = useState<Set<string>>(() => new Set());
   const [audioImportProg, setAudioImportProg] = useState<string>('');
   const [audioRevision, setAudioRevision] = useState(0);
@@ -281,8 +289,11 @@ export function TranscriptsView({
     void api.getAudioFilenameSet().then(setAudioKeys).catch(() => {});
   }, [transcripts.length, audioRevision]);
 
+  const deferredClipQuery = useDeferredValue(clipQuery);
+  const deferredSegQuery = useDeferredValue(segQuery);
+
   const filteredTranscripts = useMemo(() => {
-    const q = clipQuery.trim().toLowerCase();
+    const q = deferredClipQuery.trim().toLowerCase();
     return transcripts.filter((rec) => {
       const ready = localStore.hasAudioInSet(rec, audioKeys);
       if (clipFilter === 'ready' && !ready) return false;
@@ -296,7 +307,7 @@ export function TranscriptsView({
         rec.id.toLowerCase().includes(q)
       );
     });
-  }, [transcripts, clipQuery, clipFilter, audioKeys]);
+  }, [transcripts, deferredClipQuery, clipFilter, audioKeys]);
 
   const handleImportAudioBatch = async (fileList: FileList) => {
     const files = Array.from(fileList);
@@ -343,6 +354,56 @@ export function TranscriptsView({
   const [activeSegId, setActiveSegId] = useState<string | null>(null);
   const [activeSegFilename, setActiveSegFilename] = useState<string>('');
   const [transcribingSegId, setTranscribingSegId] = useState<string | null>(null);
+
+  const segSpeakers = useMemo(() => {
+    if (!selectedRec) return [];
+    const set = new Set<string>();
+    for (const s of selectedRec.segments) {
+      const sp = (s.sender || '').trim();
+      if (sp) set.add(sp);
+    }
+    return Array.from(set);
+  }, [selectedRec]);
+
+  useEffect(() => {
+    setSegSpeakerFilter('all');
+  }, [selectedRec?.id]);
+
+  const filteredSegments = useMemo(() => {
+    if (!selectedRec) return [];
+    const trimmed = deferredSegQuery.trim();
+    const q = trimmed.toLowerCase();
+    const qFold = trimmed ? foldClientSearch(trimmed) : '';
+    return selectedRec.segments.filter((seg) => {
+      if (segStampFilter === 'stamped' && !(seg.words && seg.words.length > 0)) return false;
+      if (segStampFilter === 'unstamped' && seg.words && seg.words.length > 0) return false;
+      if (segTransFilter === 'translated' && !(seg.en?.trim() || seg.he?.trim())) return false;
+      if (segTransFilter === 'untranslated' && (seg.en?.trim() || seg.he?.trim())) return false;
+      if (segChatterOnly && seg.kind !== 'chatter' && seg.kind !== 'aside' && seg.kind !== 'note') return false;
+      if (segSpeakerFilter !== 'all' && (seg.sender || selectedRec.speaker || '') !== segSpeakerFilter) return false;
+      if (segCutsOnly) {
+        const ref = getSegmentAudioRef(seg, selectedRec);
+        if (getCutsForSegment(selectedRec.id, seg.id, ref.filename).length === 0) return false;
+      }
+      if (!q) return true;
+      if (foldClientSearch(seg.ld || '').includes(qFold)) return true;
+      if ((seg.en || '').toLowerCase().includes(q)) return true;
+      if ((seg.he || '').includes(trimmed)) return true;
+      if ((seg.sender || '').toLowerCase().includes(q)) return true;
+      if ((seg.notes || '').toLowerCase().includes(q)) return true;
+      if ((seg.audio_file || seg.local_filename || seg.id).toLowerCase().includes(q)) return true;
+      return false;
+    });
+  }, [
+    selectedRec,
+    deferredSegQuery,
+    segStampFilter,
+    segTransFilter,
+    segCutsOnly,
+    segChatterOnly,
+    segSpeakerFilter,
+    getCutsForSegment,
+  ]);
 
   // Resolve playable audio src directly from persistent IndexedDB or private Google Drive audio/
   // Supports both single-file recordings AND monthly WhatsApp recordings (per-segment audio clips).
@@ -409,6 +470,32 @@ export function TranscriptsView({
     a.playbackRate = speed;
   }, [speed, resolvedAudioSrc]);
 
+  // Predictive preloading: warm the next adjacent clip/segment so switching takes 0ms
+  useEffect(() => {
+    if (!selectedRec) return;
+    const timer = window.setTimeout(() => {
+      if (isMultiClip) {
+        const idx = selectedRec.segments.findIndex((s) => s.id === activeSegId);
+        const nextSeg = idx >= 0 ? selectedRec.segments[idx + 1] : selectedRec.segments[1];
+        if (nextSeg) {
+          void prewarmLocalAudioRef(getSegmentAudioRef(nextSeg, selectedRec));
+        }
+      } else {
+        const idx = filteredTranscripts.findIndex((t) => t.id === selectedRec.id);
+        const nextRec = idx >= 0 ? filteredTranscripts[idx + 1] : undefined;
+        if (nextRec) {
+          const ref = isMultiClipRecording(nextRec)
+            ? nextRec.segments?.[0]
+              ? getSegmentAudioRef(nextRec.segments[0], nextRec)
+              : null
+            : { audioUrl: nextRec.audio_url, filename: nextRec.local_filename, driveFileId: nextRec.driveFileId };
+          if (ref) void prewarmLocalAudioRef(ref);
+        }
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [selectedRec, isMultiClip, activeSegId, filteredTranscripts]);
+
   // Audio loop + time tracking + pending seek application
   useEffect(() => {
     const a = audioRef.current;
@@ -461,21 +548,34 @@ export function TranscriptsView({
     };
   }, [loopSeg, resolvedAudioSrc]);
 
-  // Smooth 60fps requestAnimationFrame clock while playing for crisp word-by-word karaoke animation
+  // Exact 60fps boundary stop & loop enforcement while throttling React UI re-renders to ~22fps (every 45ms)
   useEffect(() => {
     if (!playing) return;
     let rafId = 0;
-    const tick = () => {
+    let lastUiUpdateMs = 0;
+    let lastUiAudioTime = -1;
+    const tick = (now: number) => {
       const a = audioRef.current;
       if (a && !a.paused) {
-        setCurTime(a.currentTime);
-        if (previewStopAtRef.current !== null && a.currentTime >= previewStopAtRef.current) {
+        const t = a.currentTime;
+        if (previewStopAtRef.current !== null && t >= previewStopAtRef.current) {
           previewStopAtRef.current = null;
           a.pause();
+          setCurTime(t);
           return;
         }
-        if (loopSeg && a.currentTime >= loopSeg.end) {
+        if (loopSeg && t >= loopSeg.end) {
           a.currentTime = loopSeg.start;
+          lastUiUpdateMs = now;
+          lastUiAudioTime = loopSeg.start;
+          setCurTime(loopSeg.start);
+          rafId = requestAnimationFrame(tick);
+          return;
+        }
+        if (now - lastUiUpdateMs >= 45 || Math.abs(t - lastUiAudioTime) >= 0.25) {
+          lastUiUpdateMs = now;
+          lastUiAudioTime = t;
+          setCurTime(t);
         }
         rafId = requestAnimationFrame(tick);
       }
@@ -1864,36 +1964,25 @@ export function TranscriptsView({
             </div>
           )}
 
-          <input
+          <WindowSearchInput
             value={clipQuery}
-            onChange={(e) => setClipQuery(e.target.value)}
+            onChange={setClipQuery}
             placeholder="Filter clips, speaker, file…"
-            className="w-full h-7 px-2 text-xs rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#111315]"
+            primaryShortcut={!selectedRec}
+            resultCount={filteredTranscripts.length}
           />
 
-          <div className="grid grid-cols-4 gap-1 text-[10.5px]">
-            {(
-              [
-                ['all', 'All'],
-                ['ready', 'Ready'],
-                ['missing', 'Missing'],
-                ['whatsapp', 'WA'],
-              ] as const
-            ).map(([k, lbl]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setClipFilter(k)}
-                className={`h-6 rounded border cursor-pointer ${
-                  clipFilter === k
-                    ? 'border-[#0F5C6E] bg-[#0F5C6E] text-white font-medium'
-                    : 'border-[#D8D4C8] dark:border-[#2C323B] text-[#57544C] dark:text-[#9CA3AF]'
-                }`}
-              >
-                {lbl}
-              </button>
-            ))}
-          </div>
+          <SegmentedToggle
+            value={clipFilter}
+            onChange={setClipFilter}
+            className="w-full grid grid-cols-4"
+            options={[
+              { value: 'all', label: 'All' },
+              { value: 'ready', label: 'Ready' },
+              { value: 'missing', label: 'Missing' },
+              { value: 'whatsapp', label: 'WA' },
+            ]}
+          />
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-[#ECEAE2] dark:divide-[#1F242B]">
@@ -1908,6 +1997,15 @@ export function TranscriptsView({
               <button
                 key={rec.id}
                 type="button"
+                onMouseEnter={() => {
+                  if (!hasAudio) return;
+                  const ref = multi
+                    ? rec.segments?.[0]
+                      ? getSegmentAudioRef(rec.segments[0], rec)
+                      : null
+                    : { audioUrl: rec.audio_url, filename: rec.local_filename, driveFileId: rec.driveFileId };
+                  if (ref) void prewarmLocalAudioRef(ref);
+                }}
                 onClick={() => {
                   setSelectedId(rec.id);
                   setActiveSegId(null);
@@ -2175,15 +2273,15 @@ export function TranscriptsView({
                       </button>
                     )}
 
-                    <div className="inline-flex items-center rounded border border-[#D8D4C8] dark:border-[#2C323B] overflow-hidden bg-white dark:bg-[#1E2228]">
-                      <select
+                    <div className="inline-flex items-center gap-1.5">
+                      <SegmentedToggle
                         value={aiAudioProvider}
-                        onChange={(e) => setAiAudioProvider(e.target.value as 'gemini' | 'groq')}
-                        className="h-7 px-1.5 text-[11px] bg-transparent border-r border-[#D8D4C8] dark:border-[#2C323B]"
-                      >
-                        <option value="gemini">Gemini</option>
-                        <option value="groq">Groq</option>
-                      </select>
+                        onChange={setAiAudioProvider}
+                        options={[
+                          { value: 'gemini', label: 'Gemini' },
+                          { value: 'groq', label: 'Groq' },
+                        ]}
+                      />
                       {isMultiClip ? (
                         <button
                           type="button"
@@ -2361,16 +2459,16 @@ export function TranscriptsView({
               <span className="font-mono text-[11px] text-[#6C6960] dark:text-[#8E959E] whitespace-nowrap">
                 {fmtSec(curTime)} / {fmtSec(duration)}
               </span>
-              <select
-                value={speed}
-                onChange={(e) => setSpeed(Number(e.target.value))}
-                className="h-7 px-1 font-mono text-[11px] rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228]"
-              >
-                <option value={0.5}>0.5×</option>
-                <option value={0.75}>0.75×</option>
-                <option value={1}>1.0×</option>
-                <option value={1.25}>1.25×</option>
-              </select>
+              <SegmentedToggle
+                value={String(speed)}
+                onChange={(v) => setSpeed(Number(v))}
+                options={[
+                  { value: '0.5', label: '0.5×' },
+                  { value: '0.75', label: '0.75×' },
+                  { value: '1', label: '1×' },
+                  { value: '1.25', label: '1.25×' },
+                ]}
+              />
               <button
                 type="button"
                 onClick={() => setFullWidthWaveOpen((v) => !v)}
@@ -2515,6 +2613,91 @@ export function TranscriptsView({
           </div>
         )}
 
+        {/* Per-Recording Segment Search & Toggle Filter Bar */}
+        {selectedRec && selectedRec.segments.length > 0 && (
+          <div className="px-4 py-1.5 border-b border-[#E4E1D8] dark:border-[#252A30] bg-[#FAF9F5] dark:bg-[#14171A] flex flex-wrap items-center gap-1.5 shrink-0">
+            <WindowSearchInput
+              value={segQuery}
+              onChange={(v) => {
+                setSegQuery(v);
+                setVisibleSegs(40);
+              }}
+              placeholder="Search segments (LD, EN, HE, speaker, file)…"
+              className="flex-1 min-w-[180px] max-w-xs"
+              resultCount={filteredSegments.length}
+            />
+            <div className="flex flex-wrap items-center gap-1">
+              <ToggleFilterButton
+                active={segStampFilter === 'stamped'}
+                onClick={() => setSegStampFilter((cur) => (cur === 'stamped' ? 'all' : 'stamped'))}
+              >
+                Stamped
+              </ToggleFilterButton>
+              <ToggleFilterButton
+                active={segStampFilter === 'unstamped'}
+                onClick={() => setSegStampFilter((cur) => (cur === 'unstamped' ? 'all' : 'unstamped'))}
+              >
+                Unstamped
+              </ToggleFilterButton>
+              <ToggleFilterButton
+                active={segCutsOnly}
+                onClick={() => setSegCutsOnly((v) => !v)}
+              >
+                Has cuts
+              </ToggleFilterButton>
+              <ToggleFilterButton
+                active={segTransFilter === 'translated'}
+                onClick={() => setSegTransFilter((cur) => (cur === 'translated' ? 'all' : 'translated'))}
+              >
+                Translated
+              </ToggleFilterButton>
+              <ToggleFilterButton
+                active={segTransFilter === 'untranslated'}
+                onClick={() => setSegTransFilter((cur) => (cur === 'untranslated' ? 'all' : 'untranslated'))}
+              >
+                Untranslated
+              </ToggleFilterButton>
+              <ToggleFilterButton
+                active={segChatterOnly}
+                onClick={() => setSegChatterOnly((v) => !v)}
+              >
+                Chatter
+              </ToggleFilterButton>
+              {segSpeakers.length > 1 &&
+                segSpeakers.map((sp) => (
+                  <ToggleFilterButton
+                    key={sp}
+                    active={segSpeakerFilter === sp}
+                    onClick={() => setSegSpeakerFilter((cur) => (cur === sp ? 'all' : sp))}
+                  >
+                    {sp}
+                  </ToggleFilterButton>
+                ))}
+              {(segQuery ||
+                segStampFilter !== 'all' ||
+                segTransFilter !== 'all' ||
+                segCutsOnly ||
+                segChatterOnly ||
+                segSpeakerFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSegQuery('');
+                    setSegStampFilter('all');
+                    setSegTransFilter('all');
+                    setSegCutsOnly(false);
+                    setSegChatterOnly(false);
+                    setSegSpeakerFilter('all');
+                  }}
+                  className="h-6 px-1.5 text-[10.5px] text-[#0F5C6E] dark:text-[#38BDF8] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Segments + Token Inspector Split */}
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
           <div
@@ -2524,7 +2707,7 @@ export function TranscriptsView({
               if (
                 selectedRec &&
                 el.scrollTop + el.clientHeight > el.scrollHeight - 250 &&
-                visibleSegs < selectedRec.segments.length
+                visibleSegs < filteredSegments.length
               ) {
                 setVisibleSegs((n) => n + 40);
               }
@@ -2548,7 +2731,13 @@ export function TranscriptsView({
               </div>
             )}
 
-            {selectedRec?.segments.slice(0, visibleSegs).map((seg) => {
+            {selectedRec && selectedRec.segments.length > 0 && filteredSegments.length === 0 && (
+              <div className="p-8 text-center text-xs text-[#6C6960] dark:text-[#8E959E]">
+                No segments match the current search or filters.
+              </div>
+            )}
+
+            {filteredSegments.slice(0, visibleSegs).map((seg) => {
               const isEditing = editingSegId === seg.id && editDraft;
               const segAudioRef = getSegmentAudioRef(seg, selectedRec);
               const segHasAudio = segAudioRef.isSegmentOwn
@@ -3227,10 +3416,10 @@ export function TranscriptsView({
                           const isQ = group.rawText === '[?]';
                           return (
                             <span
-                              className={`inline-block align-baseline px-1.5 py-0 rounded font-sans italic text-[12px] select-none ${
+                              className={`inline align-baseline font-sans italic text-[12px] select-none ${
                                 isQ
-                                  ? 'bg-[#FEF3C7] dark:bg-[#451A03] text-[#92400E] dark:text-[#FDE68A]'
-                                  : 'bg-[#EFECE3]/85 dark:bg-[#232830] text-[#6C6960] dark:text-[#9CA3AF]'
+                                  ? 'px-1 rounded-[3px] bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                  : 'text-[#7A766C] dark:text-[#8E959E]'
                               }`}
                             >
                               {group.rawText}
@@ -3508,24 +3697,18 @@ export function TranscriptsView({
                                       dir={run.dir}
                                       title={
                                         runLangMeta
-                                          ? `Code-switch: ${runLangMeta.label}`
-                                          : `Language span: ${run.langCode}`
+                                          ? `Language: ${runLangMeta.label}`
+                                          : `Language: ${run.langCode}`
                                       }
-                                      className={`inline border rounded-[4px] py-[1px] px-0.5 [box-decoration-break:clone] ${theme.frameClass} ${runLangMeta?.fontClass || ''}`}
+                                      className={`inline rounded-[3px] px-1 py-[0.5px] [box-decoration-break:clone] ${theme.spanClass} ${runLangMeta?.fontClass || ''}`}
                                     >
                                       <span
                                         aria-hidden="true"
-                                        className={`inline-block align-baseline px-1 py-0 me-1 border-e font-mono text-[9px] font-bold uppercase tracking-wider leading-[1.45] rounded-s-[3px] select-none ${theme.startTagClass}`}
+                                        className={`font-mono text-[9px] font-semibold uppercase tracking-wider opacity-75 me-1 select-none ${theme.labelClass}`}
                                       >
                                         {shortLabel}
                                       </span>
                                       {runContent}
-                                      <span
-                                        aria-hidden="true"
-                                        className={`inline-block align-baseline px-1 ms-1 border-s font-mono text-[8.5px] font-semibold uppercase tracking-wider leading-[1.45] select-none ${theme.endCapClass}`}
-                                      >
-                                        /{shortLabel}
-                                      </span>
                                     </bdi>
                                   </Fragment>
                                 );

@@ -29,6 +29,7 @@ import {
 } from '../lib/audioSlice';
 import { useAudioCuts } from '../lib/audioCutContext';
 import { resolveSegmentWordStamps } from '../lib/wordStampSync';
+import { SegmentedToggle } from './FilterToolbar';
 import { InteractiveWaveformTimeline } from './InteractiveWaveformTimeline';
 import { isAbortError } from '../lib/requestTracker';
 
@@ -1146,14 +1147,14 @@ export function WordClipAlignerModal({
                 />
                 {aiEnabled && (
                   <>
-                    <select
+                    <SegmentedToggle
                       value={aiProvider}
-                      onChange={(e) => setAiProvider(e.target.value as 'gemini' | 'groq')}
-                      className="h-7 px-1.5 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-[#FAF9F5] dark:bg-[#111315] text-[11px]"
-                    >
-                      <option value="gemini">Gemini AI</option>
-                      <option value="groq">Groq Whisper</option>
-                    </select>
+                      onChange={setAiProvider}
+                      options={[
+                        { value: 'gemini', label: 'Gemini' },
+                        { value: 'groq', label: 'Groq' },
+                      ]}
+                    />
                     {aiBusy ? (
                       <button
                         type="button"
