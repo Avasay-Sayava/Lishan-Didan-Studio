@@ -569,6 +569,9 @@ Return ONLY valid JSON:
         provider: req.body?.provider === 'groq' ? 'groq' : 'gemini',
         model: req.body?.model ? String(req.body.model) : undefined,
         fewShotContext: req.body?.fewShotContext ? String(req.body.fewShotContext) : undefined,
+        verifiedCalibrationContext: req.body?.verifiedCalibrationContext
+          ? String(req.body.verifiedCalibrationContext)
+          : undefined,
       });
       res.json(result);
     } catch (err) {
@@ -600,6 +603,9 @@ Return ONLY valid JSON:
         durationSec: Number.isFinite(durationSec) ? durationSec : undefined,
         provider: req.body?.provider === 'groq' ? 'groq' : 'gemini',
         fewShotContext: req.body?.fewShotContext ? String(req.body.fewShotContext) : undefined,
+        verifiedCalibrationContext: req.body?.verifiedCalibrationContext
+          ? String(req.body.verifiedCalibrationContext)
+          : undefined,
       });
       res.json(result);
     } catch (err) {
@@ -634,6 +640,18 @@ Return ONLY valid JSON:
         res.status(400).json({ error: 'Provide at least one segment with existing transcript text.' });
         return;
       }
+      let lockedAnchors: Array<{ segmentId: string; start: number; end: number; ld: string }> | undefined;
+      if (req.body?.lockedAnchors) {
+        try {
+          const parsedAnchors =
+            typeof req.body.lockedAnchors === 'string'
+              ? JSON.parse(req.body.lockedAnchors)
+              : req.body.lockedAnchors;
+          if (Array.isArray(parsedAnchors)) lockedAnchors = parsedAnchors;
+        } catch {
+          // ignore malformed optional anchors
+        }
+      }
       const durationSec = req.body?.durationSec ? Number(req.body.durationSec) : undefined;
       const result = await timestampExistingTranscript({
         audioBuffer: req.file.buffer,
@@ -643,6 +661,10 @@ Return ONLY valid JSON:
         durationSec: Number.isFinite(durationSec) ? durationSec : undefined,
         provider: req.body?.provider === 'groq' ? 'groq' : 'gemini',
         fewShotContext: req.body?.fewShotContext ? String(req.body.fewShotContext) : undefined,
+        verifiedCalibrationContext: req.body?.verifiedCalibrationContext
+          ? String(req.body.verifiedCalibrationContext)
+          : undefined,
+        lockedAnchors,
       });
       res.json(result);
     } catch (err) {

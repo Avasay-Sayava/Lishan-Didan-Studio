@@ -15,6 +15,7 @@ import type {
   DriveUserInfo,
   DriveVaultInfo,
   EntryAcademicMeta,
+  GrammarSchema,
   IgtGloss,
   RootEntry,
   SpeakerProfile,
@@ -438,6 +439,7 @@ export interface DrivePullResult {
   speakers?: SpeakerProfile[];
   igt?: IgtGloss[];
   entryMeta?: EntryAcademicMeta[];
+  grammarSchema?: GrammarSchema;
   staging?: StagingCandidate[];
   dismissed?: Array<{ key: string; category: string; created_at: string }>;
   whatsappMessages?: WhatsAppMessage[];
@@ -487,7 +489,7 @@ export async function pullFromDriveVault(includeWorkbench = true, signal?: Abort
     }
   };
 
-  const [wordsText, rootsText, transcripts, attestations, speakers, igt, entryMeta, staging, dismissed, whatsappMessages] =
+  const [wordsText, rootsText, transcripts, attestations, speakers, igt, entryMeta, grammarSchema, staging, dismissed, whatsappMessages] =
     await Promise.all([
       readTextAndStore('glossary/words.yaml', gMap.get('words.yaml')),
       readTextAndStore('glossary/roots.yaml', gMap.get('roots.yaml')),
@@ -496,6 +498,7 @@ export async function pullFromDriveVault(includeWorkbench = true, signal?: Abort
       readJson<SpeakerProfile[]>('studio/speakers.json', sMap.get('speakers.json')),
       readJson<IgtGloss[]>('studio/igt.json', sMap.get('igt.json')),
       readJson<EntryAcademicMeta[]>('studio/academic_meta.json', sMap.get('academic_meta.json')),
+      readJson<GrammarSchema>('studio/grammar.json', sMap.get('grammar.json')),
       includeWorkbench ? readJson<StagingCandidate[]>('workbench/staging.json', wMap.get('staging.json')) : Promise.resolve(undefined),
       includeWorkbench
         ? readJson<Array<{ key: string; category: string; created_at: string }>>('workbench/dismissed.json', wMap.get('dismissed.json'))
@@ -523,6 +526,7 @@ export async function pullFromDriveVault(includeWorkbench = true, signal?: Abort
     speakers,
     igt,
     entryMeta,
+    grammarSchema,
     staging,
     dismissed,
     whatsappMessages,
@@ -556,6 +560,7 @@ export interface DriveSyncSnapshot {
   speakers: SpeakerProfile[];
   igt: IgtGloss[];
   entryMeta: EntryAcademicMeta[];
+  grammarSchema?: GrammarSchema;
   staging: StagingCandidate[];
   dismissed: Array<{ key: string; category: string; created_at: string }>;
   whatsappMessages: WhatsAppMessage[];
@@ -690,6 +695,18 @@ function buildSnapshotTextFiles(
     content: JSON.stringify(snapshot.entryMeta, null, 2) + '\n',
     mimeType: 'application/json',
   });
+  if (snapshot.grammarSchema) {
+    pushSpec({
+      key: 'studio/grammar.json',
+      label: `studio/grammar.json (${Object.keys(snapshot.grammarSchema.classes || {}).length} classes)`,
+      planLabel: `studio/grammar.json (${Object.keys(snapshot.grammarSchema.classes || {}).length} verb classes)`,
+      group: 'curated',
+      folder: 'studio',
+      name: 'grammar.json',
+      content: JSON.stringify(snapshot.grammarSchema, null, 2) + '\n',
+      mimeType: 'application/json',
+    });
+  }
 
   const cldfFiles = generateCldfPackageFiles(
     snapshot.words,

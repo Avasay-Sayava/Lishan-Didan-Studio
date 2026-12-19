@@ -1,5 +1,6 @@
 import type {
   Attestation,
+  BaseComparisonItem,
   CfItem,
   CoverageReport,
   DetectorCfGap,
@@ -10,6 +11,7 @@ import type {
   DetectorUnindexedToken,
   ElicitationItem,
   EntryAcademicMeta,
+  GrammarSchema,
   IgtGloss,
   RootEntry,
   SpeakerProfile,
@@ -23,6 +25,21 @@ import type {
   WhatsAppMessage,
   WordEntry,
 } from '../../shared/types';
+import {
+  areStemsPhoneticallyMerged,
+  buildVirtualFormsForStem,
+  clearGrammarEngineCache,
+  createDefaultGrammarSchema,
+  detectVerbClassForRoot,
+  foldVerbSurface,
+  getClassGeneratedBasesForStem,
+  normalizeGrammarSchema,
+  parseVirtualVerbFormId,
+  resolveVirtualVerbFormById,
+  ROOT_BASE_TO_TENSE,
+  type RootBaseKey,
+} from './grammarEngine';
+import { invalidateVerifiedCalibrationCache } from './verifiedCalibration';
 import {
   assignCanonicalIds,
   dumpCanonicalYaml,
@@ -697,6 +714,7 @@ export interface WorkspaceState {
   speakers: SpeakerProfile[];
   igt: IgtGloss[];
   entryMeta: EntryAcademicMeta[];
+  grammarSchema: GrammarSchema;
   staging: StagingCandidate[];
   dismissed: Array<{ key: string; category: string; created_at: string }>;
   whatsappMessages: WhatsAppMessage[];
@@ -727,6 +745,7 @@ function emptyWorkspace(): WorkspaceState {
     speakers: [],
     igt: [],
     entryMeta: [],
+    grammarSchema: createDefaultGrammarSchema(),
     staging: [],
     dismissed: [],
     whatsappMessages: [],
@@ -845,6 +864,7 @@ class LocalStudioStore {
     words: WordEntry[];
     roots: RootEntry[];
     attestations: Attestation[];
+    grammarSchema: GrammarSchema;
     index: Map<string, SurfaceMatch[]>;
   } | null = null;
   private detectorCache: {
@@ -936,6 +956,7 @@ class LocalStudioStore {
         this.state = {
           ...emptyWorkspace(),
           ...saved,
+          grammarSchema: normalizeGrammarSchema(saved.grammarSchema),
           driveAudioIndex: saved.driveAudioIndex || {},
         };
       }
@@ -1159,9 +1180,14 @@ class LocalStudioStore {
     const isNew = !input.id || !this.state.roots.some((r) => r.id === input.id);
     const id = input.id || nextId(this.state.roots, 'r');
     const allItems = [...this.state.words, ...this.state.roots];
+    const normalizedRootStr = normalizeOrthography(input.root || '').trim();
     const stems = (input.stems || []).map((st) => ({
       ...st,
       id: st.id || nextId(this.state.roots, 's'),
+      // Never silently auto-assign a verb class — only keep classes explicitly approved by the user
+      class: st.class || undefined,
+      classAutoDetected: st.class ? st.classAutoDetected : undefined,
+      customBases: st.class && st.customBases && st.customBases.length > 0 ? st.customBases : undefined,
       meanings: (st.meanings || []).map((m) => ({
         ...m,
         id: m.id || nextId(allItems, 'm'),
@@ -1170,7 +1196,7 @@ class LocalStudioStore {
     const entry: RootEntry = normalizeDeepText({
       ...input,
       id,
-      root: normalizeOrthography(input.root || '').trim(),
+      root: normalizedRootStr,
       stems,
     });
     this.pushUndo(`${isNew ? 'Add' : 'Edit'} root "${entry.root}"`, 'lexicon');
@@ -1179,9 +1205,273 @@ class LocalStudioStore {
       entry,
     ]);
     this.ensureReciprocalCf(id, entry.cf);
+    this.surfaceIndexCache = null;
     this.state.dirtyCount++;
     await this.persist();
     return { root: entry, meta: this.getMeta() };
+  }
+
+  // ---- Editable Grammar Schema & Verb Class Methods ----
+
+  getGrammarSchema(): GrammarSchema {
+    return this.state.grammarSchema || createDefaultGrammarSchema();
+  }
+
+  async saveGrammarSchema(schema: GrammarSchema): Promise<{ grammarSchema: GrammarSchema; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    this.state.grammarSchema = normalizeGrammarSchema(schema);
+    clearGrammarEngineCache();
+    this.surfaceIndexCache = null;
+    this.state.dirtyCount++;
+    await this.persist();
+    return { grammarSchema: this.state.grammarSchema, meta: this.getMeta() };
+  }
+
+  async resetGrammarSchema(): Promise<{ grammarSchema: GrammarSchema; meta: StudioMeta }> {
+    return this.saveGrammarSchema(createDefaultGrammarSchema());
+  }
+
+  previewAutoAssignClasses(overwriteExisting = false): Array<{
+    rootId: string;
+    rootText: string;
+    stemId: string;
+    stemLabel: string;
+    currentClass?: string;
+    detectedClassId: string;
+    detectedClassName: string;
+    reason: string;
+    confidence: number;
+    matchedBases: number;
+    comparedBases: number;
+    baseComparisons: BaseComparisonItem[];
+    willChange: boolean;
+  }> {
+    const schema = this.getGrammarSchema();
+    const out: Array<{
+      rootId: string;
+      rootText: string;
+      stemId: string;
+      stemLabel: string;
+      currentClass?: string;
+      detectedClassId: string;
+      detectedClassName: string;
+      reason: string;
+      confidence: number;
+      matchedBases: number;
+      comparedBases: number;
+      baseComparisons: BaseComparisonItem[];
+      willChange: boolean;
+    }> = [];
+    for (const r of this.state.roots) {
+      for (const st of r.stems || []) {
+        const det = detectVerbClassForRoot(schema, r.root, st.stem || 'I', st.bases);
+        const hasValidCurrent = Boolean(st.class && schema.classes[st.class]);
+        const willChange = overwriteExisting ? st.class !== det.classId : !hasValidCurrent;
+        out.push({
+          rootId: r.id,
+          rootText: r.root,
+          stemId: st.id,
+          stemLabel: st.stem || 'I',
+          currentClass: st.class,
+          detectedClassId: det.classId,
+          detectedClassName: det.className,
+          reason: det.reason,
+          confidence: det.confidence,
+          matchedBases: det.matchedBases,
+          comparedBases: det.comparedBases,
+          baseComparisons: det.baseComparisons,
+          willChange,
+        });
+      }
+    }
+    return out;
+  }
+
+  async autoAssignClassesToRoots(options?: {
+    overwriteExisting?: boolean;
+    stemOverrides?: Record<string, string>; // `${rootId}:${stemId}` -> classId
+    approvedKeys?: string[]; // explicit list of `${rootId}:${stemId}` keys approved by user
+  }): Promise<{ updatedStems: number; roots: RootEntry[]; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const schema = this.getGrammarSchema();
+    const overwrite = Boolean(options?.overwriteExisting);
+    const customMap = options?.stemOverrides || {};
+    const approvedSet = Array.isArray(options?.approvedKeys) ? new Set(options.approvedKeys) : null;
+    let updatedStems = 0;
+
+    if (approvedSet && approvedSet.size === 0) {
+      return { updatedStems: 0, roots: this.state.roots, meta: this.getMeta() };
+    }
+
+    const applyApprovedClassToStem = (rootText: string, st: RootEntry['stems'][number], targetClassId: string) => {
+      const genBases = getClassGeneratedBasesForStem(schema, targetClassId, rootText, st.stem || 'I');
+      const nextBases = { ...(st.bases || {}) };
+      const nextCustom: RootBaseKey[] = [];
+      for (const { baseKey } of ROOT_BASE_TO_TENSE) {
+        const existing = (st.bases?.[baseKey] || '').trim();
+        const generated = (genBases[baseKey] || '').trim();
+        if (existing && generated && foldVerbSurface(existing) !== foldVerbSurface(generated)) {
+          // Preserve irregular existing base as unlocked custom override!
+          nextBases[baseKey] = existing;
+          nextCustom.push(baseKey);
+        } else if (generated) {
+          nextBases[baseKey] = generated;
+        }
+      }
+      return {
+        ...st,
+        class: targetClassId,
+        classAutoDetected: false,
+        bases: nextBases,
+        customBases: nextCustom.length > 0 ? nextCustom : undefined,
+      };
+    };
+
+    this.pushUndo('Approve verb classes for roots', 'lexicon');
+    this.state.roots = this.state.roots.map((r) => {
+      let changed = false;
+      const nextStems = (r.stems || []).map((st) => {
+        const key = `${r.id}:${st.id}`;
+        if (approvedSet && !approvedSet.has(key)) {
+          return st;
+        }
+        const explicitClass = customMap[key];
+        if (explicitClass && schema.classes[explicitClass]) {
+          if (st.class !== explicitClass) {
+            changed = true;
+            updatedStems++;
+            return applyApprovedClassToStem(r.root, st, explicitClass);
+          }
+          return st;
+        }
+        const hasValidCurrent = Boolean(st.class && schema.classes[st.class]);
+        if (!overwrite && hasValidCurrent) return st;
+        const det = detectVerbClassForRoot(schema, r.root, st.stem || 'I', st.bases);
+        if (st.class !== det.classId) {
+          changed = true;
+          updatedStems++;
+          return applyApprovedClassToStem(r.root, st, det.classId);
+        }
+        return st;
+      });
+      return changed ? { ...r, stems: nextStems } : r;
+    });
+
+    if (updatedStems > 0) {
+      this.surfaceIndexCache = null;
+      this.state.dirtyCount++;
+      await this.persist();
+    }
+    return { updatedStems, roots: this.state.roots, meta: this.getMeta() };
+  }
+
+  async updateRootStemOverride(
+    rootId: string,
+    stemId: string,
+    slotKey: string,
+    surface: string | null,
+    syncMergedStems = true,
+  ): Promise<{ root: RootEntry; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const root = this.state.roots.find((r) => r.id === rootId);
+    if (!root) throw new Error(`Root "${rootId}" not found`);
+    const targetStem = (root.stems || []).find((s) => s.id === stemId);
+    if (!targetStem) throw new Error(`Stem "${stemId}" not found`);
+
+    const schema = this.getGrammarSchema();
+    const cleanVal = surface !== null ? normalizeOrthography(surface).trim() : null;
+    this.pushUndo(
+      cleanVal ? `Edit verb form ${slotKey} on ${root.root}` : `Reset verb form ${slotKey} on ${root.root}`,
+      'lexicon',
+    );
+
+    const nextRoot: RootEntry = {
+      ...root,
+      stems: (root.stems || []).map((st) => {
+        const isTarget = st.id === stemId;
+        const isMergedSibling =
+          !isTarget &&
+          syncMergedStems &&
+          areStemsPhoneticallyMerged(schema, targetStem.stem, st.stem);
+        if (!isTarget && !isMergedSibling) return st;
+        const nextOverrides = { ...(st.formOverrides || {}) };
+        if (cleanVal && cleanVal.length > 0) {
+          nextOverrides[slotKey] = cleanVal;
+        } else {
+          delete nextOverrides[slotKey];
+        }
+        return {
+          ...st,
+          formOverrides: Object.keys(nextOverrides).length > 0 ? nextOverrides : undefined,
+        };
+      }),
+    };
+
+    this.state.roots = sortRootsInPlace([
+      ...this.state.roots.filter((r) => r.id !== rootId),
+      nextRoot,
+    ]);
+    this.surfaceIndexCache = null;
+    this.state.dirtyCount++;
+    await this.persist();
+    return { root: nextRoot, meta: this.getMeta() };
+  }
+
+  // ---- Transcript Verification (Gold-Standard Calibration) ----
+
+  async setSegmentVerified(
+    recordingId: string,
+    segmentId: string,
+    verified: boolean,
+  ): Promise<{ transcript: TranscriptRecording; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const idx = this.state.transcripts.findIndex((t) => t.id === recordingId);
+    if (idx < 0) throw new Error(`Recording "${recordingId}" not found`);
+    const now = new Date().toISOString();
+    const rec = this.state.transcripts[idx];
+    const nextSegs = (rec.segments || []).map((seg) =>
+      seg.id === segmentId
+        ? { ...seg, verified, verifiedAt: verified ? now : undefined }
+        : seg,
+    );
+    const allVerified = nextSegs.length > 0 && nextSegs.every((s) => Boolean(s.verified));
+    const updated: TranscriptRecording = {
+      ...rec,
+      segments: nextSegs,
+      verified: allVerified,
+      verifiedAt: allVerified ? rec.verifiedAt || now : undefined,
+    };
+    this.state.transcripts = this.state.transcripts.map((t, i) => (i === idx ? updated : t));
+    invalidateVerifiedCalibrationCache();
+    this.state.dirtyCount++;
+    await this.persist();
+    return { transcript: updated, meta: this.getMeta() };
+  }
+
+  async setRecordingVerified(
+    recordingId: string,
+    verified: boolean,
+  ): Promise<{ transcript: TranscriptRecording; meta: StudioMeta }> {
+    await this.ensureLoaded();
+    const idx = this.state.transcripts.findIndex((t) => t.id === recordingId);
+    if (idx < 0) throw new Error(`Recording "${recordingId}" not found`);
+    const now = new Date().toISOString();
+    const rec = this.state.transcripts[idx];
+    const updated: TranscriptRecording = {
+      ...rec,
+      verified,
+      verifiedAt: verified ? now : undefined,
+      segments: (rec.segments || []).map((seg) => ({
+        ...seg,
+        verified,
+        verifiedAt: verified ? seg.verifiedAt || now : undefined,
+      })),
+    };
+    this.state.transcripts = this.state.transcripts.map((t, i) => (i === idx ? updated : t));
+    invalidateVerifiedCalibrationCache();
+    this.state.dirtyCount++;
+    await this.persist();
+    return { transcript: updated, meta: this.getMeta() };
   }
 
   async deleteRoot(id: string): Promise<{ ok: boolean; meta: StudioMeta }> {
@@ -2602,6 +2892,7 @@ class LocalStudioStore {
       speakers: this.state.speakers,
       igt: this.state.igt,
       entryMeta: this.state.entryMeta,
+      grammarSchema: this.state.grammarSchema,
       staging: this.state.staging,
       dismissed: this.state.dismissed,
       whatsappMessages: this.state.whatsappMessages,
@@ -2695,6 +2986,11 @@ class LocalStudioStore {
     if (res.speakers) this.state.speakers = res.speakers;
     if (res.igt) this.state.igt = res.igt;
     if (res.entryMeta) this.state.entryMeta = res.entryMeta;
+    if (res.grammarSchema) {
+      this.state.grammarSchema = normalizeGrammarSchema(res.grammarSchema);
+      clearGrammarEngineCache();
+      this.surfaceIndexCache = null;
+    }
     if (res.staging) this.state.staging = res.staging;
     if (res.dismissed) this.state.dismissed = res.dismissed;
     if (res.whatsappMessages) this.state.whatsappMessages = res.whatsappMessages;
@@ -3846,6 +4142,11 @@ class LocalStudioStore {
       if (Array.isArray(archive.speakers)) this.state.speakers = archive.speakers;
       if (Array.isArray(archive.igt)) this.state.igt = archive.igt;
       if (Array.isArray(archive.entryMeta)) this.state.entryMeta = archive.entryMeta;
+      if (archive.grammarSchema) {
+        this.state.grammarSchema = normalizeGrammarSchema(archive.grammarSchema);
+        clearGrammarEngineCache();
+        this.surfaceIndexCache = null;
+      }
       if (Array.isArray(archive.whatsappMessages)) {
         importedChatMessages += this.mergeWhatsAppMessages(archive.whatsappMessages);
       }
@@ -4002,28 +4303,44 @@ class LocalStudioStore {
   }
 
   private buildSurfaceIndex(): Map<string, SurfaceMatch[]> {
+    const schema = this.getGrammarSchema();
     const cached = this.surfaceIndexCache;
     if (
       cached &&
       cached.words === this.state.words &&
       cached.roots === this.state.roots &&
-      cached.attestations === this.state.attestations
+      cached.attestations === this.state.attestations &&
+      cached.grammarSchema === schema
     ) {
       return cached.index;
     }
     const index = new Map<string, SurfaceMatch[]>();
     const attCounts = new Map<string, number>();
+    const attCountsByFormId = new Map<string, number>();
     for (const a of this.state.attestations) {
       const k = `${a.target.entryId}|${a.target.kind}|${a.target.formKey || ''}|${foldForSearch(a.target.surface)}`;
       attCounts.set(k, (attCounts.get(k) || 0) + 1);
+      if (a.target.formId) {
+        attCountsByFormId.set(a.target.formId, (attCountsByFormId.get(a.target.formId) || 0) + 1);
+      }
     }
     const add = (surface: string, match: Omit<SurfaceMatch, 'attestationCount'>) => {
       const key = foldForSearch(surface);
       if (!key || key.length < 2) return;
       const attKey = `${match.entryId}|${match.slot.kind}|${match.slot.formKey || ''}|${key}`;
-      const entry: SurfaceMatch = { ...match, attestationCount: attCounts.get(attKey) || 0 };
+      const count =
+        (match.formId ? attCountsByFormId.get(match.formId) || 0 : 0) ||
+        attCounts.get(attKey) ||
+        0;
+      const entry: SurfaceMatch = { ...match, attestationCount: count };
       const arr = index.get(key) || [];
-      if (!arr.some((x) => x.entryId === entry.entryId && x.slot.kind === entry.slot.kind && x.slot.surface === entry.slot.surface)) {
+      const dup = arr.some(
+        (x) =>
+          x.entryId === entry.entryId &&
+          x.slot.kind === entry.slot.kind &&
+          (entry.formId ? x.formId === entry.formId : x.slot.surface === entry.slot.surface && x.slot.stemId === entry.slot.stemId),
+      );
+      if (!dup) {
         arr.push(entry);
         index.set(key, arr);
       }
@@ -4058,10 +4375,13 @@ class LocalStudioStore {
         }
       }
     }
+    const cacheTag = `idx_${schema.version}_${Object.keys(schema.classes).length}_${schema.tenses.length}`;
     for (const r of this.state.roots) {
-      const glossEn = (r.stems || []).flatMap((s) => (s.meanings || []).map((m) => m.meaning_en)).filter(Boolean).slice(0, 2).join('; ');
-      const glossHe = (r.stems || []).flatMap((s) => (s.meanings || []).map((m) => m.meaning_he)).filter(Boolean).slice(0, 2).join('; ');
+      const fallbackGlossEn = (r.stems || []).flatMap((s) => (s.meanings || []).map((m) => m.meaning_en)).filter(Boolean).slice(0, 2).join('; ');
+      const fallbackGlossHe = (r.stems || []).flatMap((s) => (s.meanings || []).map((m) => m.meaning_he)).filter(Boolean).slice(0, 2).join('; ');
       for (const st of r.stems || []) {
+        const stemGlossEn = (st.meanings || []).map((m) => m.meaning_en).filter(Boolean).slice(0, 2).join('; ') || fallbackGlossEn;
+        const stemGlossHe = (st.meanings || []).map((m) => m.meaning_he).filter(Boolean).slice(0, 2).join('; ') || fallbackGlossHe;
         for (const [baseKey, val] of Object.entries(st.bases || {})) {
           if (!val) continue;
           add(val, {
@@ -4069,9 +4389,45 @@ class LocalStudioStore {
             entryId: r.id,
             headword: r.root,
             slot: { kind: 'root_base', entryId: r.id, stemId: st.id, baseKey, surface: val },
-            glossEn,
-            glossHe,
+            glossEn: stemGlossEn,
+            glossHe: stemGlossHe,
             pos: `verb (${st.stem})`,
+            stemLabel: st.stem,
+          });
+        }
+        // Index all Tier-1 virtual verb forms generated by this stem's verb class + any custom overrides
+        const vForms = buildVirtualFormsForStem(schema, r, st, {
+          includeModifiers: false,
+          cacheTag,
+        });
+        for (const vf of vForms) {
+          if (!vf.surface) continue;
+          add(vf.surface, {
+            entryType: 'root',
+            entryId: r.id,
+            headword: r.root,
+            slot: {
+              kind: 'root_conjugated',
+              entryId: r.id,
+              stemId: st.id,
+              formId: vf.id,
+              formKey: vf.slotKey,
+              tense: vf.tenseId,
+              morph: vf.morphId,
+              objectMorph: vf.objectMorphId,
+              negated: vf.negated,
+              surface: vf.surface,
+            },
+            glossEn: vf.glossEn || stemGlossEn,
+            glossHe: vf.glossHe || stemGlossHe,
+            pos: `verb (${st.stem} · ${vf.tenseLabel}${vf.morphLabel ? ` ${vf.morphLabel}` : ''})`,
+            formId: vf.id,
+            stemLabel: st.stem,
+            mergedStems: vf.mergedStems,
+            isVirtualVerbForm: true,
+            isOverridden: vf.isOverridden,
+            tenseLabel: vf.tenseLabel,
+            morphLabel: vf.morphLabel,
           });
         }
       }
@@ -4080,16 +4436,80 @@ class LocalStudioStore {
       words: this.state.words,
       roots: this.state.roots,
       attestations: this.state.attestations,
+      grammarSchema: schema,
       index,
     };
     return index;
   }
 
   private matchSurface(idx: Map<string, SurfaceMatch[]>, token: string, allowFuzzy: boolean): SurfaceMatch[] {
-    const folded = foldForSearch(token);
+    const cleanToken = (token || '').trim();
+    // Direct lookup by deterministic virtual verb form ID (e.g. r0263-s0401-3ms-past)
+    if (parseVirtualVerbFormId(cleanToken)) {
+      const vf = resolveVirtualVerbFormById(this.getGrammarSchema(), this.state.roots, cleanToken);
+      if (vf) {
+        const count = this.state.attestations.filter((a) => a.target.formId === vf.id).length;
+        return [
+          {
+            entryType: 'root',
+            entryId: vf.rootId,
+            headword: vf.rootText,
+            slot: {
+              kind: 'root_conjugated',
+              entryId: vf.rootId,
+              stemId: vf.stemId,
+              formId: vf.id,
+              formKey: vf.slotKey,
+              tense: vf.tenseId,
+              morph: vf.morphId,
+              objectMorph: vf.objectMorphId,
+              negated: vf.negated,
+              surface: vf.surface,
+            },
+            glossEn: vf.glossEn,
+            glossHe: vf.glossHe,
+            pos: `verb (${vf.stemLabel} · ${vf.tenseLabel}${vf.morphLabel ? ` ${vf.morphLabel}` : ''})`,
+            attestationCount: count,
+            formId: vf.id,
+            stemLabel: vf.stemLabel,
+            mergedStems: vf.mergedStems,
+            isVirtualVerbForm: true,
+            isOverridden: vf.isOverridden,
+            tenseLabel: vf.tenseLabel,
+            morphLabel: vf.morphLabel,
+          },
+        ];
+      }
+    }
+
+    const folded = foldForSearch(cleanToken);
     if (!folded) return [];
     const exact = idx.get(folded);
     if (exact?.length) return exact;
+
+    // On-demand negation prefix match (e.g. "la qīmle" -> matches negated virtual form ID)
+    const negPrefixMatch = /^(?:la|le)\s+(.+)$/i.exec(cleanToken);
+    if (negPrefixMatch) {
+      const innerMatches = idx.get(foldForSearch(negPrefixMatch[1]));
+      if (innerMatches?.length) {
+        return innerMatches.map((m) =>
+          m.isVirtualVerbForm && m.formId
+            ? {
+                ...m,
+                formId: `${m.formId}-neg`,
+                slot: {
+                  ...m.slot,
+                  formId: `${m.formId}-neg`,
+                  formKey: m.slot.formKey ? `${m.slot.formKey}-neg` : undefined,
+                  negated: true,
+                  surface: cleanToken,
+                },
+              }
+            : m,
+        );
+      }
+    }
+
     const stripped = folded.replace(/^(g|b|l|m|d|w|k|ba|la|ga|ma)/, '');
     if (stripped.length >= 2 && stripped !== folded) {
       const m = idx.get(stripped);

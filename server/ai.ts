@@ -693,6 +693,7 @@ export async function transcribeOrAlignAudio(options: {
   provider?: 'gemini' | 'groq';
   model?: string;
   fewShotContext?: string;
+  verifiedCalibrationContext?: string;
 }): Promise<{
   provider: string;
   model: string;
@@ -778,8 +779,9 @@ Return ONLY valid JSON:
   "words": [{"word": "token", "start": 0.0, "end": 0.45}]
 }`;
 
+  const combinedFewShot = [options.verifiedCalibrationContext, options.fewShotContext].filter(Boolean).join('\n\n');
   const config: Record<string, unknown> = {
-    systemInstruction: buildNaghadaContextPrompt(options.fewShotContext),
+    systemInstruction: buildNaghadaContextPrompt(combinedFewShot || undefined),
     responseMimeType: 'application/json',
   };
   if (model === 'gemini-4-hydrogen') {
@@ -845,6 +847,7 @@ export async function locateWordInAudio(options: {
   durationSec?: number;
   provider?: 'gemini' | 'groq';
   fewShotContext?: string;
+  verifiedCalibrationContext?: string;
 }): Promise<{
   provider: string;
   model: string;
@@ -977,7 +980,9 @@ Return ONLY valid JSON:
           prompt,
         ],
         config: {
-          systemInstruction: buildNaghadaContextPrompt(options.fewShotContext),
+          systemInstruction: buildNaghadaContextPrompt(
+            [options.verifiedCalibrationContext, options.fewShotContext].filter(Boolean).join('\n\n') || undefined,
+          ),
           responseMimeType: 'application/json',
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
@@ -1019,6 +1024,8 @@ export async function timestampExistingTranscript(options: {
   durationSec?: number;
   provider?: 'gemini' | 'groq';
   fewShotContext?: string;
+  verifiedCalibrationContext?: string;
+  lockedAnchors?: Array<{ segmentId: string; start: number; end: number; ld: string }>;
 }): Promise<{
   provider: string;
   model: string;
@@ -1165,6 +1172,14 @@ export async function timestampExistingTranscript(options: {
 
   const hasAnyAnchors = validSegs.some((s) => s.anchors.length > 0);
 
+  const hasLockedSegAnchors = Array.isArray(options.lockedAnchors) && options.lockedAnchors.length > 0;
+  const lockedBlock = hasLockedSegAnchors
+    ? `\nLOCKED VERIFIED SEGMENTS IN THIS RECORDING (do NOT re-output these unless listed below; use their EXACT clock boundaries to anchor every unverified segment before, between, and after them):\n${options
+        .lockedAnchors!.slice(0, 20)
+        .map((a) => `  • [${a.start.toFixed(2)}s–${a.end.toFixed(2)}s] ${a.ld}`)
+        .join('\n')}\n`
+    : '';
+
   const prompt = `Listen carefully with precise timing to this Naghada Jewish Neo-Aramaic (Lishan Didan) audio recording${
     maxDur ? ` (total duration: ${maxDur.toFixed(2)}s)` : ''
   }.
@@ -1175,14 +1190,14 @@ CRITICAL RULES:
 2. Keep hyphenated words together as ONE single word entry (e.g. "əm-rēši" or "g-bet-mədraš" stays ONE word entry with the full chain's start and end — do NOT split on '-'). Skip bracketed non-speech annotations like "[chatter]", "[laughter]", "[pause]", "[?]", and unwrap inline language tags like "{he: לבית ספר}" so only the actual spoken words ("לבית", "ספר") are timed.
 3. Exact acoustic onset (NO DELAY): set each word's "start" at the VERY FIRST audible millisecond of that word's initial consonant or vowel onset — do NOT lag behind into the middle of the word or stressed vowel! Set "end" right when the word finishes sounding.
 4.${
-    hasAnyAnchors
-      ? ` VERIFIED WORD CUTS AS HARD CLOCK ANCHORS: where "VERIFIED GROUND-TRUTH WORD CUTS" are provided, those timestamps were manually verified on the waveform. You MUST lock those exact words to their given [start, end] times and calibrate every word before, between, and after them strictly to that same clock so there is zero delay or drift!`
+    hasAnyAnchors || hasLockedSegAnchors
+      ? ` VERIFIED HARD CLOCK ANCHORS: where "VERIFIED GROUND-TRUTH WORD CUTS" or "LOCKED VERIFIED SEGMENTS" are provided, those timestamps were manually verified on the waveform. You MUST lock to their exact [start, end] clock and calibrate every word before, between, and after them strictly to that same clock so there is zero delay or drift!`
       : ` Measure exact timestamps directly from the audio timing — do not drift late as the sentence progresses.`
   }
 5. Any "(approx window ...)" bracket is only a rough search hint — measure exact timestamps strictly from the actual audio timing and verified cuts.
 6. For each segment id, output accurate "start" and "end" times in seconds (0.01s precision) AND a "words" array with exact {"word", "start", "end"} for every space-separated spoken word token (keeping hyphenated chains intact as one token, ignoring [...] tags and {lang:} wrappers) in that segment.
 7. Timestamps must be monotonically non-decreasing within each segment and stay within the audio duration.
-
+${lockedBlock}
 Existing transcript segments to timestamp:
 ${segLines}
 
@@ -1220,7 +1235,9 @@ Return ONLY valid JSON:
           prompt,
         ],
         config: {
-          systemInstruction: buildNaghadaContextPrompt(options.fewShotContext),
+          systemInstruction: buildNaghadaContextPrompt(
+            [options.verifiedCalibrationContext, options.fewShotContext].filter(Boolean).join('\n\n') || undefined,
+          ),
           responseMimeType: 'application/json',
           thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         },

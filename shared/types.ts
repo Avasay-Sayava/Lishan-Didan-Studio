@@ -60,6 +60,9 @@ export interface RootStem {
   id: string;
   stem: string; // I, II, III, Q-I, Q-II, Q-III
   class?: string;
+  classAutoDetected?: boolean;
+  customBases?: Array<'realis' | 'irrealis' | 'past' | 'imperative'>; // unlocked irregular base overrides when class is approved
+  formOverrides?: Record<string, string>; // slotKey (e.g. '3ms-past', 'ger', '3ms-past-neg') -> custom surface
   pretendant?: string;
   transitivity?: string;
   telicity?: string;
@@ -146,10 +149,14 @@ export interface TargetSlot {
   entryId: string; // w#### or r####
   surface: string; // exact form text e.g. "axni"
   formKey?: string; // e.g. "plural", "feminine_singular", "construct"
+  formId?: string; // deterministic virtual verb form ID e.g. r0263-s0401-3ms-past
   stemId?: string; // s####
   baseKey?: string; // realis/irrealis/past/imperative
-  tense?: string; // past/perf/pres/irr/imp/ger
+  tense?: string; // past/perf/pres/irr/imp/ger or custom tense id
   morph?: string; // 1s, 1p, m_3s, etc.
+  objectMorph?: string; // optional object suffix morph id
+  negated?: boolean; // optional negated verb form flag
+  nominalKind?: string; // optional nominal/participle/infinitive kind
 }
 
 export interface Attestation {
@@ -210,6 +217,8 @@ export interface TranscriptSegment {
   he?: string;
   words?: WordTiming[];
   notes?: string;
+  verified?: boolean;
+  verifiedAt?: string;
 }
 
 export interface TranscriptRecording {
@@ -224,6 +233,8 @@ export interface TranscriptRecording {
   driveFileId?: string;
   duration?: number;
   segments: TranscriptSegment[];
+  verified?: boolean;
+  verifiedAt?: string;
 }
 
 export interface StagingContextMessage {
@@ -443,6 +454,13 @@ export interface SurfaceMatch {
   glossHe: string;
   pos?: string;
   attestationCount: number;
+  formId?: string;
+  stemLabel?: string;
+  mergedStems?: string[];
+  isVirtualVerbForm?: boolean;
+  isOverridden?: boolean;
+  tenseLabel?: string;
+  morphLabel?: string;
 }
 
 // ---- Privacy, Auth & Tool-Only Isolation ----
@@ -628,4 +646,232 @@ export interface TimestampedSegmentResult {
   end: number;
   words: WordTiming[];
 }
+
+// ---- Editable Naghada Grammar & Verb Class Engine ----
+
+export interface AssimilationRule {
+  id: string;
+  label: string;
+  description?: string;
+  /** Literal cluster (e.g. "nl") or RegExp pattern when isRegex is true */
+  pattern: string;
+  replacement: string;
+  isRegex?: boolean;
+  /** Where this rule runs: all generated forms, suffix attachments, or object suffixes only */
+  scope: 'all' | 'suffix' | 'object_suffix';
+  /** Optional tense ID restriction (empty/omitted = all tenses) */
+  tenseIds?: string[];
+  enabled: boolean;
+}
+
+export interface SuffixJoinerConfig {
+  /** Joiner between verb form and object suffix ("" -> maqrḗxwalan, "-" -> maqrḗxwa-lan) */
+  objectSuffix: string;
+  /** Joiner before inflectional personal/copula suffixes (default "") */
+  inflectionSuffix: string;
+  /** Joiner before derived-tense suffixes like -wa (default "") */
+  derivedSuffix: string;
+  /** Joiner after negation particle (default " ") */
+  negationPrefix: string;
+  /** If true, assimilation rules like n+l -> nn fuse across a hyphen joiner (axlén-la -> axlénna) while unassimilated joins keep the hyphen (maqrḗxwa-lan) */
+  assimilateAcrossHyphen: boolean;
+}
+
+export interface GrammarPhonology {
+  vowels: string[];
+  voiced: string[];
+  unvoiced: string[];
+  stressMark: string;
+  /** Combining macron used by l() / lengthen() (default '\u0304') */
+  lengthMark?: string;
+  velarizationMarker: string;
+  /** Drop acute stress mark when stress falls on the final vowel/syllable of a word (final stress is default) */
+  dropFinalStress?: boolean;
+  /** Configurable joiners/hyphenation for object suffixes, derived suffixes, and negation */
+  suffixJoiners?: SuffixJoinerConfig;
+  /** Ordered morphophonological assimilation / sandhi rules (e.g. n+l -> nn: axlén + la -> axlénna) */
+  assimilations?: AssimilationRule[];
+}
+
+export interface PhoneticStemMerger {
+  id: string;
+  label: string; // e.g. 'I ≡ II'
+  stems: string[]; // e.g. ['I', 'II']
+  description?: string;
+  enabled: boolean;
+}
+
+export interface GrammarMorphDef {
+  id: string; // e.g. 'm_3s', 'f_3s', '1s', '3p'
+  slug: string; // compact deterministic ID slug e.g. '3ms', '3fs', '1s', '3p'
+  label: string; // display label e.g. '3m.sg'
+  tags: string[]; // subgroup tags e.g. ['3', 'm', 'sg'], ['3', 'f', 'sg']
+}
+
+export interface GrammarTenseDef {
+  id: string; // slug used in deterministic IDs e.g. 'past', 'perf', 'pres', 'irr', 'imp', 'ger', 'part', 'inf', 'vn'
+  label: string;
+  kind: 'inflected' | 'tense_level';
+  group: 'core' | 'derived' | 'nominal' | string;
+  morphIds: string[]; // active morph ids when kind === 'inflected'
+  supportsObjectSuffixes: boolean;
+  supportsNegation: boolean;
+  description?: string;
+  builtIn?: boolean;
+}
+
+export interface GrammarAffixTable {
+  id: string;
+  label: string;
+  description?: string;
+  values: Record<string, string>;
+  builtIn?: boolean;
+}
+
+export interface TenseRuleSpec {
+  base?: string; // formula for tense base e.g. '{1}a{2}ə{3}' or 'replaceIndex({tense:perf}, "i", "ə", -1)'
+  defaultForm?: string; // formula for conjugated form e.g. 's({tense:past}, -1) + {affix:lamadPersonal}'
+  subgroupForms?: Record<string, string>; // keyed by morph tag e.g. { f: '{1}a{2}y + s({affix:copula}, 0)' }
+  slotForms?: Record<string, string>; // keyed by exact morph id e.g. { m_3s: 's({tense:irr}, -1)', '3p': '{1}a{2}éni' }
+  objectForm?: string; // formula for object-suffixed form using {form}, {base}, {affix:objectL}, {affix:objectE}, {obj}
+  negationForm?: string; // formula for negated form using {form}, {base}, {tense:irr}
+}
+
+export interface RadicalDetectRule {
+  index: number; // 0-based radical index
+  op: 'equals' | 'includes' | 'in' | 'length_equals' | 'voiced' | 'unvoiced';
+  value: string; // comma-separated for 'in'
+}
+
+export interface DetectCondition {
+  arity?: number;
+  stems?: string[];
+  radicalRules?: RadicalDetectRule[];
+  priority?: number;
+}
+
+export interface VerbMixinDef {
+  id: string;
+  name: string;
+  description?: string;
+  arity?: number;
+  mode: 'template' | 'js';
+  radicalRemap?: Record<number, string>;
+  tenseRules: Record<string, TenseRuleSpec>;
+  jsCode?: string;
+  detect?: DetectCondition;
+  builtIn?: boolean;
+}
+
+export interface VerbClassDef {
+  id: string;
+  name: string;
+  description?: string;
+  arity: number; // 3 or 4
+  stems: string[]; // e.g. ['I', 'II'] when I≡II merged, or ['III'], ['Q-I']
+  parentClassId?: string;
+  radicalRemap?: Record<number, string>;
+  mixinIds: string[];
+  mode: 'template' | 'js';
+  tenseRules: Record<string, TenseRuleSpec>;
+  jsCode?: string;
+  detect?: DetectCondition;
+  builtIn?: boolean;
+}
+
+export interface GrammarSchema {
+  version: number;
+  phonology: GrammarPhonology;
+  stems: string[];
+  phoneticMergers: PhoneticStemMerger[];
+  morphs: GrammarMorphDef[];
+  tenses: GrammarTenseDef[];
+  affixTables: Record<string, GrammarAffixTable>;
+  mixins: Record<string, VerbMixinDef>;
+  classes: Record<string, VerbClassDef>;
+}
+
+export interface VirtualVerbForm {
+  id: string; // deterministic e.g. r0263-s0401-3ms-past
+  slotKey: string; // e.g. 3ms-past, 3ms-past-obj3fs, 3ms-past-neg, ger
+  rootId: string;
+  rootText: string;
+  stemId: string;
+  stemLabel: string;
+  mergedStems?: string[];
+  classId: string;
+  tenseId: string;
+  tenseLabel: string;
+  tenseGroup: string;
+  morphId?: string;
+  morphSlug?: string;
+  morphLabel?: string;
+  objectMorphId?: string;
+  objectMorphSlug?: string;
+  negated?: boolean;
+  surface: string;
+  generatedSurface: string;
+  foldedSurface: string;
+  isOverridden: boolean;
+  glossEn: string;
+  glossHe: string;
+  error?: string;
+}
+
+export interface BaseComparisonItem {
+  baseKey: 'realis' | 'irrealis' | 'past' | 'imperative';
+  tenseId: string;
+  existing: string;
+  generated: string;
+  generatedCitation?: string;
+  matched: boolean;
+  distance: number;
+}
+
+export interface ClassDetectionResult {
+  classId: string;
+  className: string;
+  reason: string;
+  confidence: number;
+  matchedMixins: string[];
+  matchedBases: number;
+  comparedBases: number;
+  baseComparisons: BaseComparisonItem[];
+}
+
+// ---- Verified Gold-Standard Calibration Types ----
+
+export interface VerifiedCalibrationExample {
+  recordingId: string;
+  recordingTitle?: string;
+  segmentId: string;
+  speaker: string;
+  ld: string;
+  en?: string;
+  he?: string;
+  start: number;
+  end: number;
+  words?: WordTiming[];
+  matchReason: 'same_recording' | 'same_speaker' | 'matching_word' | 'recent_gold';
+  score: number;
+}
+
+export interface LockedSegmentAnchor {
+  segmentId: string;
+  start: number;
+  end: number;
+  ld: string;
+  words?: WordTiming[];
+}
+
+export interface VerifiedCalibrationBundle {
+  sameSpeakerCount: number;
+  matchingWordCount: number;
+  lockedAnchorCount: number;
+  totalVerifiedSegments: number;
+  empiricalSecPerChar?: number;
+  lockedAnchors: LockedSegmentAnchor[];
+  examples: VerifiedCalibrationExample[];
+}
+
 

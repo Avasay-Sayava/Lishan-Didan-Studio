@@ -1,64 +1,69 @@
-// Wrapper around the user's real Naghada conjugator from Avasay-Sayava/Lishan-Didan/conjugator/lishan-conjugation.js
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore JS module from user repository
-import { TENSES, MORPHS, generate } from './lishan-conjugation.js';
+import type { GrammarSchema } from '../../shared/types';
+import {
+  createDefaultGrammarSchema,
+  detectVerbClassForRoot,
+  evaluateClassForRoot,
+  foldVerbSurface,
+} from './grammarEngine';
 
 export interface ParadigmRow {
   tense: string;
   label: string;
-  forms: Array<{ morph: string; form: string }>;
+  group?: string;
+  forms: Array<{ morph: string; morphLabel?: string; slotKey: string; form: string; error?: string }>;
 }
 
-const TENSE_CONFIG: Array<{ key: string; label: string; morphs: Array<string | null> }> = [
-  { key: TENSES.PRESENT, label: 'Present / Realis', morphs: ['m_1s', 'f_1s', '1p', 'm_2s', 'f_2s', '2p', 'm_3s', 'f_3s', '3p'] },
-  { key: TENSES.IRREALIS, label: 'Irrealis', morphs: ['m_1s', 'f_1s', '1p', 'm_2s', 'f_2s', '2p', 'm_3s', 'f_3s', '3p'] },
-  { key: TENSES.PAST, label: 'Past', morphs: ['1s', '1p', 'm_2s', 'f_2s', '2p', 'm_3s', 'f_3s', '3p'] },
-  { key: TENSES.PERFECT, label: 'Perfect', morphs: ['m_1s', 'f_1s', '1p', 'm_2s', 'f_2s', '2p', 'm_3s', 'f_3s', '3p'] },
-  { key: TENSES.IMPERATIVE, label: 'Imperative', morphs: ['2s', '2p'] },
-  { key: TENSES.GERUND, label: 'Gerund', morphs: [null] },
-];
+const DEFAULT_SCHEMA = createDefaultGrammarSchema();
 
-const PARADIGM_CACHE = new Map<string, { rows: ParadigmRow[]; error?: string }>();
-const MAX_PARADIGM_CACHE = 512;
-
-export function generateNaghadaParadigm(rootText: string): { rows: ParadigmRow[]; error?: string } {
+export function generateNaghadaParadigm(
+  rootText: string,
+  schema?: GrammarSchema,
+  classId?: string,
+  stemName = 'I',
+): { rows: ParadigmRow[]; detectedClassId?: string; error?: string } {
   const clean = (rootText || '').trim().replace(/ġ/g, 'γ');
   if (!clean || !clean.includes('-')) {
     return { rows: [], error: 'Enter a hyphenated Naghada root (e.g. k-t-b or h-w-y/∅)' };
   }
-  const hit = PARADIGM_CACHE.get(clean);
-  if (hit) return hit;
 
+  const activeSchema = schema || DEFAULT_SCHEMA;
+  const effectiveClassId =
+    classId && activeSchema.classes[classId]
+      ? classId
+      : detectVerbClassForRoot(activeSchema, clean, stemName).classId;
+
+  const evaluated = evaluateClassForRoot(activeSchema, effectiveClassId, clean, stemName, {
+    includeModifiers: false,
+  });
+
+  const morphLabelMap = new Map(activeSchema.morphs.map((m) => [m.id, m.label]));
   const rows: ParadigmRow[] = [];
-  let anySuccess = false;
-  let lastError: string | undefined;
 
-  for (const cfg of TENSE_CONFIG) {
-    const forms: Array<{ morph: string; form: string }> = [];
-    for (const morph of cfg.morphs) {
-      if (morph !== null && !MORPHS.includes(morph)) continue;
-      try {
-        const res = generate(clean, cfg.key, morph);
-        if (typeof res === 'string' && res.trim()) {
-          forms.push({ morph: morph ?? 'ger', form: res });
-          anySuccess = true;
-        }
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-      }
-    }
-    if (forms.length > 0) {
-      rows.push({ tense: cfg.key, label: cfg.label, forms });
+  for (const tDef of activeSchema.tenses) {
+    const tForms = evaluated.forms
+      .filter((f) => f.tenseId === tDef.id && !f.negated && !f.objectMorphId)
+      .map((f) => ({
+        morph: f.morphId || tDef.id,
+        morphLabel: f.morphId ? morphLabelMap.get(f.morphId) || f.morphId : tDef.label,
+        slotKey: f.slotKey,
+        form: f.surface,
+        error: f.error,
+      }));
+    if (tForms.length > 0) {
+      rows.push({
+        tense: tDef.id,
+        label: tDef.label,
+        group: tDef.group,
+        forms: tForms,
+      });
     }
   }
 
-  const result = { rows, error: anySuccess ? undefined : lastError || 'Root pattern not yet handled by conjugator rules' };
-  if (PARADIGM_CACHE.size >= MAX_PARADIGM_CACHE) {
-    const firstKey = PARADIGM_CACHE.keys().next().value;
-    if (firstKey !== undefined) PARADIGM_CACHE.delete(firstKey);
-  }
-  PARADIGM_CACHE.set(clean, result);
-  return result;
+  return {
+    rows,
+    detectedClassId: effectiveClassId,
+    error: rows.length === 0 ? evaluated.error || 'Root pattern not yet handled by active verb class' : evaluated.error,
+  };
 }
 
 export function stripNuclearStress(input: string): string {
@@ -69,19 +74,7 @@ export function stripNuclearStress(input: string): string {
 }
 
 export function foldClientSearch(input: string): string {
-  return (input || '')
-    .normalize('NFD')
-    .toLowerCase()
-    .replace(/[\u0300\u0301\u0304\u0306\u030F\u02C8\u02CC]/g, '')
-    .normalize('NFC')
-    .replace(/[āáàă]/g, 'a')
-    .replace(/[ēéèĕḕḗ]/g, 'e')
-    .replace(/[īíìĭ]/g, 'i')
-    .replace(/[ōóòŏṑṓ]/g, 'o')
-    .replace(/[ūúùŭ]/g, 'u')
-    .replace(/[+∅ʾʿ'’`\-/]/g, '')
-    .replace(/γ/g, 'ġ')
-    .trim();
+  return foldVerbSurface(input);
 }
 
 export function guessConsonantSkeleton(word: string): string {

@@ -9,6 +9,7 @@ import type {
   DetectorReport,
   ElicitationItem,
   EntryAcademicMeta,
+  GrammarSchema,
   IgtGloss,
   IgtToken,
   PrivacyStatus,
@@ -20,6 +21,7 @@ import type {
   TerminalMessage,
   TimestampedSegmentResult,
   TranscriptRecording,
+  VerifiedCalibrationBundle,
   WhatsAppMessage,
   WordBoundaryMatch,
   WordEntry,
@@ -27,6 +29,7 @@ import type {
 import { foldForSearch } from '../../server/yaml';
 import { getSegmentAudioRef, localStore, parseWhatsAppMessageMeta } from './localStore';
 import { emitTerminalLog } from './terminalLog';
+import { collectVerifiedCalibration, formatVerifiedCalibrationForPrompt } from './verifiedCalibration';
 import {
   alignWordTimingsToAudioBuffer,
   decodeAudioBlobCached,
@@ -584,6 +587,9 @@ export const api = {
     referenceText?: string;
     provider?: 'gemini' | 'groq';
     model?: string;
+    recordingId?: string;
+    speaker?: string;
+    useVerifiedLearning?: boolean;
     signal?: AbortSignal;
   }) => {
     let uploadBlob = payload.file;
@@ -592,6 +598,15 @@ export const api = {
       ? null
       : startTrackedOperation(`AI Transcribe · ${uploadName}`, 'ai');
     const signal = payload.signal || op?.signal;
+    const useVerified = payload.useVerifiedLearning !== false;
+    const verifiedCal = useVerified
+      ? collectVerifiedCalibration(localStore.getState().transcripts, {
+          recordingId: payload.recordingId,
+          speaker: payload.speaker,
+          targetText: payload.referenceText,
+        })
+      : null;
+    const verifiedPrompt = verifiedCal ? formatVerifiedCalibrationForPrompt(verifiedCal) : '';
 
     try {
       throwIfAborted(signal);
@@ -634,6 +649,7 @@ export const api = {
               if (payload.provider) fd.append('provider', payload.provider);
               if (payload.model) fd.append('model', payload.model);
               fd.append('fewShotContext', buildFewShotContext());
+              if (verifiedPrompt) fd.append('verifiedCalibrationContext', verifiedPrompt);
               const part = await jsonFetch<{
                 provider: string;
                 model: string;
@@ -681,6 +697,7 @@ export const api = {
       if (payload.provider) fd.append('provider', payload.provider);
       if (payload.model) fd.append('model', payload.model);
       fd.append('fewShotContext', buildFewShotContext());
+      if (verifiedPrompt) fd.append('verifiedCalibrationContext', verifiedPrompt);
       return await jsonFetch<{
         provider: string;
         model: string;
@@ -705,6 +722,9 @@ export const api = {
     windowStartSec?: number;
     windowEndSec?: number;
     provider?: 'gemini' | 'groq';
+    recordingId?: string;
+    speaker?: string;
+    useVerifiedLearning?: boolean;
     signal?: AbortSignal;
   }) => {
     const origName = payload.filename || 'clip.mp3';
@@ -712,6 +732,16 @@ export const api = {
       ? null
       : startTrackedOperation(`AI Locate "${payload.targetWord}"`, 'ai');
     const signal = payload.signal || op?.signal;
+    const verifiedCal =
+      payload.useVerifiedLearning !== false
+        ? collectVerifiedCalibration(localStore.getState().transcripts, {
+            recordingId: payload.recordingId,
+            speaker: payload.speaker,
+            targetText: payload.contextText,
+            targetWord: payload.targetWord,
+          })
+        : null;
+    const verifiedPrompt = verifiedCal ? formatVerifiedCalibrationForPrompt(verifiedCal) : '';
 
     const sendSlice = async (blob: Blob, fname: string, offsetSec: number, durSec?: number) => {
       throwIfAborted(signal);
@@ -724,6 +754,7 @@ export const api = {
       if (durSec && Number.isFinite(durSec)) fd.append('durationSec', String(durSec));
       if (payload.provider) fd.append('provider', payload.provider);
       fd.append('fewShotContext', buildFewShotContext());
+      if (verifiedPrompt) fd.append('verifiedCalibrationContext', verifiedPrompt);
       const res = await jsonFetch<{
         provider: string;
         model: string;
@@ -864,6 +895,9 @@ export const api = {
     }>;
     durationSec?: number;
     provider?: 'gemini' | 'groq';
+    recordingId?: string;
+    speaker?: string;
+    useVerifiedLearning?: boolean;
     signal?: AbortSignal;
   }) => {
     const origName = payload.filename || 'clip.mp3';
@@ -874,6 +908,17 @@ export const api = {
           'ai',
         );
     const signal = payload.signal || op?.signal;
+
+    const targetCombinedText = payload.segments.map((s) => s.ld).join(' ');
+    const verifiedCal =
+      payload.useVerifiedLearning !== false
+        ? collectVerifiedCalibration(localStore.getState().transcripts, {
+            recordingId: payload.recordingId,
+            speaker: payload.speaker,
+            targetText: targetCombinedText,
+          })
+        : null;
+    const verifiedPrompt = verifiedCal ? formatVerifiedCalibrationForPrompt(verifiedCal) : '';
 
     const anchorsBySegId = new Map<string, Array<{ word: string; start: number; end: number }>>();
     for (const s of payload.segments) {
@@ -931,6 +976,25 @@ export const api = {
       if (durSec && Number.isFinite(durSec)) fd.append('durationSec', String(durSec));
       if (payload.provider) fd.append('provider', payload.provider);
       fd.append('fewShotContext', buildFewShotContext());
+      if (verifiedPrompt) fd.append('verifiedCalibrationContext', verifiedPrompt);
+      if (verifiedCal && verifiedCal.lockedAnchors.length > 0) {
+        const shiftedLocked = verifiedCal.lockedAnchors
+          .map((a) => ({
+            segmentId: a.segmentId,
+            start: Number((a.start - offsetSec).toFixed(2)),
+            end: Number((a.end - offsetSec).toFixed(2)),
+            ld: a.ld,
+          }))
+          .filter((a) => a.end > 0 && (!durSec || a.start <= durSec + 0.5))
+          .map((a) => ({
+            ...a,
+            start: Math.max(0, a.start),
+            end: durSec ? Math.min(durSec, a.end) : a.end,
+          }));
+        if (shiftedLocked.length > 0) {
+          fd.append('lockedAnchors', JSON.stringify(shiftedLocked));
+        }
+      }
 
       const res = await jsonFetch<{
         provider: string;
@@ -1811,4 +1875,41 @@ export const api = {
   },
 
   importYaml: (payload: { rootsYaml?: string; wordsYaml?: string; apply: boolean }) => localStore.importYaml(payload),
+
+  // ---- Editable Grammar Schema, Verb Classes & Verified Learning APIs ----
+  getGrammarSchema: async (): Promise<GrammarSchema> => {
+    await localStore.ensureLoaded();
+    return localStore.getGrammarSchema();
+  },
+  saveGrammarSchema: (schema: GrammarSchema) => localStore.saveGrammarSchema(schema),
+  resetGrammarSchema: () => localStore.resetGrammarSchema(),
+  previewAutoAssignClasses: async (overwriteExisting = false) => {
+    await localStore.ensureLoaded();
+    return localStore.previewAutoAssignClasses(overwriteExisting);
+  },
+  autoAssignClassesToRoots: (options?: {
+    overwriteExisting?: boolean;
+    stemOverrides?: Record<string, string>;
+    approvedKeys?: string[];
+  }) => localStore.autoAssignClassesToRoots(options),
+  updateRootStemOverride: (
+    rootId: string,
+    stemId: string,
+    slotKey: string,
+    surface: string | null,
+    syncMergedStems = true,
+  ) => localStore.updateRootStemOverride(rootId, stemId, slotKey, surface, syncMergedStems),
+  setSegmentVerified: (recordingId: string, segmentId: string, verified: boolean) =>
+    localStore.setSegmentVerified(recordingId, segmentId, verified),
+  setRecordingVerified: (recordingId: string, verified: boolean) =>
+    localStore.setRecordingVerified(recordingId, verified),
+  getVerifiedCalibration: async (options?: {
+    recordingId?: string;
+    speaker?: string;
+    targetText?: string;
+    targetWord?: string;
+  }): Promise<VerifiedCalibrationBundle> => {
+    await localStore.ensureLoaded();
+    return collectVerifiedCalibration(localStore.getState().transcripts, options);
+  },
 };

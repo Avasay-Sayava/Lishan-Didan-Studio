@@ -3,6 +3,7 @@ import {
   AudioLines,
   BookmarkPlus,
   Check,
+  CheckCircle2,
   Clock,
   Edit3,
   Eraser,
@@ -16,6 +17,7 @@ import {
   Repeat,
   RotateCcw,
   Scissors,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
@@ -65,6 +67,7 @@ import {
   type ResolvedWordStamp,
 } from '../lib/wordStampSync';
 import type { EntityIndex } from '../lib/entityResolver';
+import { collectVerifiedCalibration } from '../lib/verifiedCalibration';
 import { AutoResizeTextarea } from './AutoResizeTextarea';
 import { EntityRefLink } from './EntityRefLink';
 import { SegmentedToggle, ToggleFilterButton, WindowSearchInput } from './FilterToolbar';
@@ -195,6 +198,8 @@ export function TranscriptsView({
   const [aiStampBusySegId, setAiStampBusySegId] = useState<string | null>(null);
   const [aiStampAllBusy, setAiStampAllBusy] = useState(false);
   const [aligningStampsSegId, setAligningStampsSegId] = useState<string | null>(null);
+  const [useVerifiedLearning, setUseVerifiedLearning] = useState(true);
+  const [verifyingBusyId, setVerifyingBusyId] = useState<string | null>(null);
 
   // Opt-in Translation Generation, Inline Edit & Clear state
   const [translatingSegId, setTranslatingSegId] = useState<string | null>(null);
@@ -1428,6 +1433,62 @@ export function TranscriptsView({
       }));
   };
 
+  const verifiedCalibration = useMemo(
+    () =>
+      collectVerifiedCalibration(transcripts, {
+        recordingId: selectedRec?.id,
+        speaker: selectedRec?.speaker,
+      }),
+    [transcripts, selectedRec?.id, selectedRec?.speaker],
+  );
+
+  const verifiedSegCountInRec = useMemo(
+    () => (selectedRec ? selectedRec.segments.filter((s) => s.verified).length : 0),
+    [selectedRec],
+  );
+  const unverifiedWithTextCountInRec = useMemo(
+    () => (selectedRec ? selectedRec.segments.filter((s) => !s.verified && Boolean(s.ld?.trim())).length : 0),
+    [selectedRec],
+  );
+
+  const handleToggleSegmentVerified = async (seg: TranscriptSegment) => {
+    if (!selectedRec) return;
+    const nextVal = !seg.verified;
+    setVerifyingBusyId(seg.id);
+    try {
+      const { transcript } = await api.setSegmentVerified(selectedRec.id, seg.id, nextVal);
+      onTranscriptSaved(transcript);
+      onNotify(
+        nextVal
+          ? `Verified ${seg.id} — locked & added to studio AI learning`
+          : `Unverified ${seg.id}`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update verification status', 'error');
+    } finally {
+      setVerifyingBusyId(null);
+    }
+  };
+
+  const handleToggleRecordingVerified = async () => {
+    if (!selectedRec) return;
+    const nextVal = !selectedRec.verified;
+    setVerifyingBusyId('__rec__');
+    try {
+      const { transcript } = await api.setRecordingVerified(selectedRec.id, nextVal);
+      onTranscriptSaved(transcript);
+      onNotify(
+        nextVal
+          ? `Verified entire recording "${selectedRec.title}" — studio AI will now learn from all its stamps & transcripts`
+          : `Unverified recording "${selectedRec.title}"`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update recording verification', 'error');
+    } finally {
+      setVerifyingBusyId(null);
+    }
+  };
+
   const handleAiTimestampSegment = async (seg: TranscriptSegment) => {
     if (!selectedRec) return;
     if (!seg.ld?.trim()) {
@@ -1454,6 +1515,9 @@ export function TranscriptsView({
         ],
         durationSec: !ref.isSegmentOwn && duration > 0 ? duration : undefined,
         provider: aiAudioProvider,
+        recordingId: selectedRec.id,
+        speaker: seg.sender || selectedRec.speaker,
+        useVerifiedLearning,
       });
       const aligned = res.segments[0];
       if (!aligned) throw new Error('AI returned no timestamps');
@@ -1501,11 +1565,16 @@ export function TranscriptsView({
     }
   };
 
-  const handleAiTimestampRecording = async () => {
+  const handleAiTimestampRecording = async (onlyUnverified = false) => {
     if (!selectedRec) return;
-    const withText = selectedRec.segments.filter((s) => s.ld?.trim());
+    const withText = selectedRec.segments.filter((s) => s.ld?.trim() && (!onlyUnverified || !s.verified));
     if (withText.length === 0) {
-      onNotify('No existing transcript text to timestamp — transcribe or add text first.', 'error');
+      onNotify(
+        onlyUnverified
+          ? 'All segments with text are already verified!'
+          : 'No existing transcript text to timestamp — transcribe or add text first.',
+        'error',
+      );
       return;
     }
     setAiStampAllBusy(true);
@@ -1529,6 +1598,9 @@ export function TranscriptsView({
             filename: stored.filename,
             segments: [{ id: seg.id, ld: seg.ld, anchors }],
             provider: aiAudioProvider,
+            recordingId: selectedRec.id,
+            speaker: seg.sender || selectedRec.speaker,
+            useVerifiedLearning,
           });
           if (res.segments[0]) {
             const segCuts = getCutsForSegment(selectedRec.id, seg.id, ref.filename || stored.filename);
@@ -1547,17 +1619,20 @@ export function TranscriptsView({
         const nextRec: TranscriptRecording = {
           ...selectedRec,
           segments: selectedRec.segments.map((s) => {
+            if (onlyUnverified && s.verified) return s;
             const hit = updatedMap.get(s.id);
             return hit ? { ...s, start: hit.start, end: hit.end, words: hit.words } : s;
           }),
         };
         const { transcript } = await api.saveTranscript(nextRec);
         onTranscriptSaved(transcript);
-        onNotify(`AI timestamped ${okCount}/${targets.length} voice-note transcript(s)`);
+        onNotify(
+          `AI timestamped ${okCount}/${targets.length} ${onlyUnverified ? 'unverified ' : ''}voice-note transcript(s)`,
+        );
         return;
       }
 
-      // Single-file recording: align all existing transcript segments to the audio in one call
+      // Single-file recording: align target transcript segments to the audio in one call, using locked verified segments as clock anchors
       const stored = await api.getAudioBlobByRef({
         audioUrl: selectedRec.audio_url,
         filename: selectedRec.local_filename,
@@ -1578,12 +1653,16 @@ export function TranscriptsView({
         })),
         durationSec: duration > 0 ? duration : undefined,
         provider: aiAudioProvider,
+        recordingId: selectedRec.id,
+        speaker: selectedRec.speaker,
+        useVerifiedLearning,
       });
       const byId = new Map(res.segments.map((s) => [s.id, s]));
       setClipUndoStack((prev) => [...prev.slice(-14), structuredClone(selectedRec)]);
       const nextRec: TranscriptRecording = {
         ...selectedRec,
         segments: selectedRec.segments.map((s) => {
+          if (onlyUnverified && s.verified) return s;
           const hit = byId.get(s.id);
           if (!hit) return s;
           const segCuts = getCutsForSegment(selectedRec.id, s.id, stored.filename);
@@ -1604,7 +1683,9 @@ export function TranscriptsView({
       const { transcript } = await api.saveTranscript(nextRec);
       onTranscriptSaved(transcript);
       onNotify(
-        `AI timestamped ${res.segments.length} segment(s) (${totalWords} words) via ${res.provider}/${res.model}`,
+        `AI timestamped ${res.segments.length} ${onlyUnverified ? 'unverified ' : ''}segment(s) (${totalWords} words)${
+          onlyUnverified && verifiedSegCountInRec > 0 ? ` · ${verifiedSegCountInRec} verified locked` : ''
+        } via ${res.provider}/${res.model}`,
       );
     } catch (err) {
       if (isAbortError(err)) {
@@ -1670,6 +1751,9 @@ export function TranscriptsView({
         filename,
         referenceText: refText || undefined,
         provider: aiAudioProvider,
+        recordingId: selectedRec.id,
+        speaker: selectedRec.speaker,
+        useVerifiedLearning,
       });
 
       if (nextRec.segments.length === 0) {
@@ -1715,6 +1799,9 @@ export function TranscriptsView({
         filename: stored.filename,
         referenceText: [seg.ld, seg.notes].filter(Boolean).join('\n').trim() || undefined,
         provider: aiAudioProvider,
+        recordingId: selectedRec.id,
+        speaker: seg.sender || selectedRec.speaker,
+        useVerifiedLearning,
       });
       const endSec = res.words.length ? res.words[res.words.length - 1].end : seg.end || 8;
       const updated: TranscriptRecording = {
@@ -2260,17 +2347,75 @@ export function TranscriptsView({
                       <Languages className="w-3.5 h-3.5" /> Translate
                     </button>
 
+                    <button
+                      type="button"
+                      disabled={verifyingBusyId === '__rec__'}
+                      onClick={() => void handleToggleRecordingVerified()}
+                      title={
+                        selectedRec.verified
+                          ? 'Recording marked Perfect / Verified — click to unverify'
+                          : 'Mark everything in this recording as Perfect / Verified so AI learns from its stamps & transcripts across the studio'
+                      }
+                      className={`h-7 px-2.5 rounded border text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                        selectedRec.verified
+                          ? 'border-emerald-600 bg-emerald-600 text-white'
+                          : 'border-emerald-600/50 bg-emerald-600/8 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-600/15'
+                      }`}
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      {selectedRec.verified
+                        ? `Verified All (${selectedRec.segments.length})`
+                        : verifiedSegCountInRec > 0
+                          ? `Verify All (${verifiedSegCountInRec}/${selectedRec.segments.length})`
+                          : 'Verify All'}
+                    </button>
+
+                    {verifiedSegCountInRec > 0 && unverifiedWithTextCountInRec > 0 && (
+                      <button
+                        type="button"
+                        disabled={aiStampAllBusy}
+                        onClick={() => void handleAiTimestampRecording(true)}
+                        title="Keep all verified segments locked untouched and use them as exact clock & speaker anchors to stamp only unverified segments"
+                        className="h-7 px-2.5 rounded border border-emerald-600/60 bg-emerald-600/12 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-600/20 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                      >
+                        <Lock className="w-3 h-3" />
+                        {aiStampAllBusy
+                          ? 'Stamping…'
+                          : `Stamp Unverified (${unverifiedWithTextCountInRec})`}
+                      </button>
+                    )}
+
                     {selectedRec.segments.some((s) => s.ld?.trim()) && (
                       <button
                         type="button"
                         disabled={aiStampAllBusy}
-                        onClick={() => void handleAiTimestampRecording()}
+                        onClick={() => void handleAiTimestampRecording(false)}
                         title="AI forced-alignment: timestamp your existing transcription segments & words without changing the text"
                         className="h-7 px-2.5 rounded border border-[#0F5C6E]/60 bg-[#0F5C6E]/10 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/20 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50"
                       >
                         <Clock className="w-3.5 h-3.5" />
                         {aiStampAllBusy ? 'Timestamping…' : 'AI Timestamp Existing'}
                       </button>
+                    )}
+
+                    {verifiedCalibration.totalVerifiedSegments > 0 && (
+                      <label
+                        title="Feed studio-wide verified segments (prioritizing this recording's locked anchors, same speaker, and matching words) into AI transcribing & timestamping"
+                        className="h-7 px-2 rounded border border-[#D8D4C8] dark:border-[#2C323B] bg-white dark:bg-[#1E2228] text-[11px] inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={useVerifiedLearning}
+                          onChange={(e) => setUseVerifiedLearning(e.target.checked)}
+                          className="accent-emerald-600"
+                        />
+                        <span className="text-[#57544C] dark:text-[#C8CDD3]">
+                          Learn Verified ({verifiedCalibration.sameSpeakerCount > 0
+                            ? `${verifiedCalibration.sameSpeakerCount} spk · `
+                            : ''}
+                          {verifiedCalibration.totalVerifiedSegments})
+                        </span>
+                      </label>
                     )}
 
                     <div className="inline-flex items-center gap-1.5">
@@ -2850,6 +2995,24 @@ export function TranscriptsView({
                       )}
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={verifyingBusyId === seg.id}
+                        onClick={() => void handleToggleSegmentVerified(seg)}
+                        title={
+                          seg.verified
+                            ? 'Verified & locked as gold-standard calibration (click to unlock)'
+                            : 'Mark this segment as Perfect / Verified — locks timestamps and teaches AI across the studio'
+                        }
+                        className={`h-5 px-1.5 rounded border text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                          seg.verified
+                            ? 'border-emerald-600 bg-emerald-600 text-white'
+                            : 'border-[#D8D4C8] dark:border-[#2C323B] text-[#57544C] dark:text-[#9CA3AF] hover:border-emerald-600 hover:text-emerald-700 dark:hover:text-emerald-300'
+                        }`}
+                      >
+                        <CheckCircle2 className="w-2.5 h-2.5" />
+                        {seg.verified ? 'Verified' : 'Verify'}
+                      </button>
                       {segAudioRef.isSegmentOwn && !segHasAudio && (
                         <label className="h-5 px-1.5 rounded border border-amber-500/70 text-amber-800 dark:text-amber-300 text-[10px] font-mono inline-flex items-center gap-1 cursor-pointer">
                           <Upload className="w-2.5 h-2.5" /> Link
@@ -4600,34 +4763,80 @@ export function TranscriptsView({
                       Not yet indexed in words/roots. Use AI Gloss or Stage to capture it.
                     </p>
                   )}
-                {inspected.matches.map((m, idx) => (
-                  <div
-                    key={`${m.entryId}-${idx}`}
-                    className="p-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#181B20] space-y-1.5 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-1">
-                      <EntityRefLink
-                        id={m.entryId}
-                        resolver={resolver}
-                        compact
-                        onJump={(t, id) => onOpenEntry(t, id)}
-                      />
-                      {m.slot.kind === 'word_form' && (
-                        <span className="text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
-                          {m.slot.formKey}: <strong className="text-[#171614] dark:text-white">{m.slot.surface}</strong>
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handlePinAttestation(m)}
-                      className="w-full h-7 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <BookmarkPlus className="w-3 h-3" />
-                      Pin Audio Cut to exact form "{m.slot.surface}"
-                    </button>
-                  </div>
-                ))}
+                {(() => {
+                  const rootCounts = new Map<string, number>();
+                  for (const item of inspected.matches) {
+                    if (item.entryType === 'root') {
+                      rootCounts.set(item.entryId, (rootCounts.get(item.entryId) || 0) + 1);
+                    }
+                  }
+                  return inspected.matches.map((m, idx) => {
+                    const hasStemDisambig =
+                      m.entryType === 'root' &&
+                      ((m.mergedStems && m.mergedStems.length > 1) || (rootCounts.get(m.entryId) || 0) > 1);
+                    return (
+                      <div
+                        key={`${m.entryId}-${m.formId || idx}-${idx}`}
+                        className="p-2 rounded border border-[#E4E1D8] dark:border-[#252A30] bg-white dark:bg-[#181B20] space-y-1.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <EntityRefLink
+                            id={m.entryId}
+                            resolver={resolver}
+                            compact
+                            onJump={(t, id) => onOpenEntry(t, id)}
+                          />
+                          {m.slot.kind === 'word_form' && (
+                            <span className="text-[10.5px] text-[#6C6960] dark:text-[#8E959E]">
+                              {m.slot.formKey}: <strong className="text-[#171614] dark:text-white">{m.slot.surface}</strong>
+                            </span>
+                          )}
+                          {m.isVirtualVerbForm && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#0F5C6E]/10 text-[#0F5C6E] dark:text-[#38BDF8]">
+                              Stem {m.stemLabel || 'I'} · {[m.tenseLabel, m.morphLabel].filter(Boolean).join(' ')}
+                              {m.isOverridden ? ' · custom' : ''}
+                            </span>
+                          )}
+                        </div>
+                        {m.formId && (
+                          <div className="font-mono text-[10px] text-[#8A867C] truncate" title={m.formId}>
+                            ID: {m.formId}
+                          </div>
+                        )}
+                        {hasStemDisambig && (
+                          <div className="px-2 py-1 rounded bg-amber-50 dark:bg-amber-950/30 border border-amber-300/70 dark:border-amber-800/60 text-[11px] space-y-0.5">
+                            <div className="font-semibold text-amber-800 dark:text-amber-300">
+                              {m.mergedStems && m.mergedStems.length > 1
+                                ? `${m.mergedStems.join(' ≡ ')} Phonetically Merged · Pick Stem ${m.stemLabel}`
+                                : `Stem ${m.stemLabel} Meaning`}
+                            </div>
+                            {(m.glossEn || m.glossHe) && (
+                              <div className="text-[#171614] dark:text-[#ECEEEB]">
+                                {m.glossEn}
+                                {m.glossEn && m.glossHe ? ' · ' : ''}
+                                {m.glossHe && (
+                                  <span dir="rtl" className="font-hebrew text-[#0F5C6E] dark:text-[#7DD3FC]">
+                                    {m.glossHe}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handlePinAttestation(m)}
+                          className="w-full h-7 px-2 rounded border border-[#0F5C6E]/40 text-[#0F5C6E] dark:text-[#38BDF8] hover:bg-[#0F5C6E]/10 text-[11px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <BookmarkPlus className="w-3 h-3" />
+                          {m.isVirtualVerbForm
+                            ? `Pin Cut → Stem ${m.stemLabel || 'I'} "${m.slot.surface}"`
+                            : `Pin Audio Cut to exact form "${m.slot.surface}"`}
+                        </button>
+                      </div>
+                    );
+                  });
+                })()}
               </div>
 
               {/* AI Contextual Gloss Result */}

@@ -19,6 +19,7 @@ import {
   RefreshCw,
   RotateCcw,
   Scissors,
+  Sliders,
   Sun,
   Terminal,
   Type,
@@ -37,6 +38,7 @@ import type {
   DriveSyncPlan,
   DriveUserInfo,
   EntryAcademicMeta,
+  GrammarSchema,
   IgtGloss,
   RootEntry,
   SpeakerProfile,
@@ -46,6 +48,7 @@ import type {
   WhatsAppMessage,
   WordEntry,
 } from '../shared/types';
+import { createDefaultGrammarSchema } from './lib/grammarEngine';
 import { api, resolvePlayableAudio, subscribeClientJobs } from './lib/api';
 import {
   buildDriveSyncFileList,
@@ -93,6 +96,7 @@ import { ActiveOperationsBar } from './components/ActiveOperationsBar';
 import { isAbortError, startTrackedOperation } from './lib/requestTracker';
 import { scheduleWorkspacePrewarm } from './lib/prewarmEngine';
 
+const loadGrammarStudioView = () => import('./components/GrammarStudioView');
 const loadTranscriptsView = () => import('./components/TranscriptsView');
 const loadChatView = () => import('./components/ChatView');
 const loadStagingView = () => import('./components/StagingDetectorsView');
@@ -105,6 +109,7 @@ const loadTerminalDrawer = () => import('./components/TerminalDrawer');
 const loadFontSettingsModal = () => import('./components/FontSettingsModal');
 
 const ALL_LAZY_CHUNK_LOADERS = [
+  loadGrammarStudioView,
   loadTranscriptsView,
   loadChatView,
   loadStagingView,
@@ -117,6 +122,7 @@ const ALL_LAZY_CHUNK_LOADERS = [
   loadFontSettingsModal,
 ];
 
+const GrammarStudioView = lazy(() => loadGrammarStudioView().then((m) => ({ default: m.GrammarStudioView })));
 const TranscriptsView = lazy(() => loadTranscriptsView().then((m) => ({ default: m.TranscriptsView })));
 const ChatView = lazy(() => loadChatView().then((m) => ({ default: m.ChatView })));
 const StagingDetectorsView = lazy(() => loadStagingView().then((m) => ({ default: m.StagingDetectorsView })));
@@ -128,10 +134,11 @@ const WordClipAlignerModal = lazy(() => loadWordClipAlignerModal().then((m) => (
 const TerminalDrawer = lazy(() => loadTerminalDrawer().then((m) => ({ default: m.TerminalDrawer })));
 const FontSettingsModal = lazy(() => loadFontSettingsModal().then((m) => ({ default: m.FontSettingsModal })));
 
-type TabId = 'glossary' | 'transcripts' | 'chat' | 'staging' | 'grandma' | 'sync';
+type TabId = 'glossary' | 'grammar' | 'transcripts' | 'chat' | 'staging' | 'grandma' | 'sync';
 
 function prefetchTabChunk(id: TabId) {
-  if (id === 'transcripts') void loadTranscriptsView();
+  if (id === 'grammar') void loadGrammarStudioView();
+  else if (id === 'transcripts') void loadTranscriptsView();
   else if (id === 'chat') void loadChatView();
   else if (id === 'staging') void loadStagingView();
   else if (id === 'grandma') void loadGrandmaView();
@@ -181,6 +188,8 @@ export default function App() {
   const [aiProviders, setAiProviders] = useState<AIProviderStatus[]>([]);
   const [aiSettings, setAiSettings] = useState<AISettings | null>(null);
   const [jobs, setJobs] = useState<BatchJobStatus[]>([]);
+  const [grammarSchema, setGrammarSchema] = useState<GrammarSchema>(() => createDefaultGrammarSchema());
+  const [grammarFocusClassId, setGrammarFocusClassId] = useState<string | undefined>(undefined);
 
   const [selectedEntry, setSelectedEntry] = useState<{ type: 'word' | 'root'; id: string } | null>(null);
   const [transcriptFocus, setTranscriptFocus] = useState<{
@@ -242,7 +251,10 @@ export default function App() {
       bootstrapInFlightRef.current = true;
       if (!silent) setLoading(true);
       try {
-        const data = await api.bootstrap({ refreshAi: !silent });
+        const [data, gSchema] = await Promise.all([
+          api.bootstrap({ refreshAi: !silent }),
+          api.getGrammarSchema(),
+        ]);
         setMeta(data.meta);
         setWords(data.words);
         setRoots(data.roots);
@@ -258,6 +270,7 @@ export default function App() {
         setAiProviders(data.ai.providers);
         setAiSettings(data.ai.settings);
         setJobs(data.jobs);
+        setGrammarSchema(gSchema);
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Failed to load workspace', 'error');
       } finally {
@@ -715,6 +728,7 @@ export default function App() {
 
   const navTabs: Array<{ id: TabId; label: string; icon: typeof BookOpen; badge?: number }> = [
     { id: 'glossary', label: 'Glossary', icon: BookOpen },
+    { id: 'grammar', label: 'Grammar', icon: Sliders },
     { id: 'transcripts', label: 'Audio', icon: Headphones },
     {
       id: 'chat',
@@ -1038,6 +1052,7 @@ export default function App() {
             attestations={attestations}
             resolver={resolver}
             entryMetaMap={entryMetaMap}
+            grammarSchema={grammarSchema}
             selectedEntry={selectedEntry}
             aiEnabled={aiEnabled}
             onSelectEntry={setSelectedEntry}
@@ -1074,6 +1089,10 @@ export default function App() {
               setTranscriptFocus({ recordingId, segmentId, startSec });
               setTab('transcripts');
             }}
+            onOpenGrammarClass={(classId) => {
+              setGrammarFocusClassId(classId);
+              setTab('grammar');
+            }}
             onNotify={notify}
           />
         ) : (
@@ -1084,7 +1103,21 @@ export default function App() {
               </div>
             }
           >
-            {tab === 'transcripts' ? (
+            {tab === 'grammar' ? (
+              <GrammarStudioView
+                grammarSchema={grammarSchema}
+                roots={roots}
+                initialClassId={grammarFocusClassId}
+                onSchemaSaved={(next) => {
+                  setGrammarSchema(next);
+                  void loadBootstrap(true);
+                }}
+                onRootsUpdated={async () => {
+                  await loadBootstrap(true);
+                }}
+                onToast={(msg) => notify(msg)}
+              />
+            ) : tab === 'transcripts' ? (
               <TranscriptsView
             transcripts={transcripts}
             speakers={speakers}

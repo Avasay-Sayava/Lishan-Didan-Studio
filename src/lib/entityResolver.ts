@@ -105,6 +105,24 @@ export function buildEntityIndex(words: WordEntry[], roots: RootEntry[]): Entity
     const clean = (id || '').trim();
     const hit = byId.get(clean);
     if (hit) return hit;
+    const vfMatch = /^(r\d+)-(s\d+)-(.+)$/i.exec(clean);
+    if (vfMatch) {
+      const [, rootId, stemId, slotKey] = vfMatch;
+      const stemHit = byId.get(stemId) || byId.get(rootId);
+      if (stemHit) {
+        return {
+          id: clean,
+          kind: 'stem',
+          label: stemHit.label,
+          sublabel: `${stemHit.sublabel || stemId} · ${slotKey}`,
+          glossEn: stemHit.glossEn,
+          glossHe: stemHit.glossHe,
+          pos: stemHit.pos || 'verb form',
+          targetType: 'root',
+          targetId: rootId,
+        };
+      }
+    }
     return {
       id: clean || 'unknown',
       kind: 'broken',

@@ -40,8 +40,13 @@ export interface WordClipAlignerInitial {
   entryId?: string;
   slotKind?: TargetSlotKind;
   formKey?: string;
+  formId?: string;
   stemId?: string;
   baseKey?: string;
+  tense?: string;
+  morph?: string;
+  objectMorph?: string;
+  negated?: boolean;
   recordingId?: string;
   segmentId?: string;
   audioFilename?: string;
@@ -569,6 +574,8 @@ export function WordClipAlignerModal({
         windowStartSec: hasSegBounds ? seg!.start : undefined,
         windowEndSec: hasSegBounds ? seg!.end : undefined,
         provider: aiProvider,
+        recordingId: recordingId || undefined,
+        speaker: speaker || undefined,
         signal: ac.signal,
       });
       setAiMatches(res.matches || []);
@@ -734,6 +741,32 @@ export function WordClipAlignerModal({
         }
       }
     } else if (selectedRootObj) {
+      const initFormId = initial?.formId || initial?.attestation?.target.formId;
+      const initStemId = initial?.stemId || initial?.attestation?.target.stemId || selectedRootObj.stems?.[0]?.id;
+      const initFormKey = initial?.formKey || initial?.attestation?.target.formKey;
+      const initTense = initial?.tense || initial?.attestation?.target.tense;
+      const initMorph = initial?.morph || initial?.attestation?.target.morph;
+      const initObjMorph = initial?.objectMorph || initial?.attestation?.target.objectMorph;
+      const initNeg = initial?.negated ?? initial?.attestation?.target.negated;
+      if (initFormId) {
+        const surface = customSurface.trim() || targetWord.trim() || initial?.attestation?.target.surface || selectedRootObj.root;
+        opts.push({
+          key: `root_conjugated:${initFormId}`,
+          label: `Verb form ${initFormId}: ${surface}`,
+          slot: {
+            kind: 'root_conjugated',
+            entryId: selectedRootObj.id,
+            surface,
+            stemId: initStemId,
+            formId: initFormId,
+            formKey: initFormKey,
+            tense: initTense,
+            morph: initMorph,
+            objectMorph: initObjMorph,
+            negated: initNeg,
+          },
+        });
+      }
       for (const st of selectedRootObj.stems || []) {
         if (st.bases) {
           for (const [bKey, val] of Object.entries(st.bases)) {
@@ -760,12 +793,18 @@ export function WordClipAlignerModal({
           kind: 'root_conjugated',
           entryId: selectedRootObj.id,
           surface: customSurface.trim() || targetWord.trim() || selectedRootObj.root,
-          stemId: selectedRootObj.stems?.[0]?.id,
+          stemId: initStemId,
+          formId: initFormId,
+          formKey: initFormKey,
+          tense: initTense,
+          morph: initMorph,
+          objectMorph: initObjMorph,
+          negated: initNeg,
         },
       });
     }
     return opts;
-  }, [selectedWordObj, selectedRootObj, customSurface, targetWord]);
+  }, [selectedWordObj, selectedRootObj, customSurface, targetWord, initial]);
 
   // Auto-pick best matching slot when entry or initial target changes (matching exact surface + formKey/stemId/baseKey)
   useEffect(() => {
@@ -776,6 +815,14 @@ export function WordClipAlignerModal({
     const explicitTarget = foldForSearch(initial?.targetWord || '');
     const foldedTarget = explicitTarget || foldForSearch(targetWord);
     const att = initial?.attestation;
+    const requestedFormId = initial?.formId || att?.target.formId;
+    if (requestedFormId) {
+      const byFormId = slotOptions.find((o) => o.slot.formId === requestedFormId);
+      if (byFormId) {
+        setSelectedSlotKey(byFormId.key);
+        return;
+      }
+    }
     if (att && att.target.entryId === selectedEntryId) {
       const attSurface = foldForSearch(att.target.surface);
       // If caller explicitly passed a different targetWord (e.g. clicking "axni" to fix an old "axnan" cut),

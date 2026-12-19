@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Link2,
+  Lock,
   Pause,
   Play,
   Plus,
@@ -11,6 +12,7 @@ import {
   Scissors,
   Sparkles,
   Trash2,
+  Unlock,
   Volume2,
   X,
 } from 'lucide-react';
@@ -20,6 +22,7 @@ import type {
   CfItem,
   EntryAcademicMeta,
   EtymologyStratum,
+  GrammarSchema,
   RootEntry,
   RootStem,
   WordEntry,
@@ -32,9 +35,19 @@ import { prewarmCutAudio } from '../lib/audioSlice';
 import { prewarmAttestationCut } from '../lib/prewarmEngine';
 import type { EntityIndex } from '../lib/entityResolver';
 import { foldClientSearch, generateNaghadaParadigm, guessConsonantSkeleton } from '../lib/conjugator';
+import {
+  buildVirtualFormsForStem,
+  createDefaultGrammarSchema,
+  foldVerbSurface,
+  getClassGeneratedBasesForStem,
+  parseVirtualVerbFormId,
+  ROOT_BASE_TO_TENSE,
+  type RootBaseKey,
+} from '../lib/grammarEngine';
 import { EntityRefLink } from './EntityRefLink';
 import { EntitySearchPicker } from './EntitySearchPicker';
 import { ToggleFilterButton, WindowSearchInput } from './FilterToolbar';
+import { RootStemParadigmPanel } from './RootStemParadigmPanel';
 import type { WordClipAlignerInitial } from './WordClipAlignerModal';
 
 const POS_OPTIONS = [
@@ -112,6 +125,7 @@ interface GlossaryViewProps {
   attestations: Attestation[];
   resolver: EntityIndex;
   entryMetaMap: Map<string, EntryAcademicMeta>;
+  grammarSchema?: GrammarSchema;
   selectedEntry: { type: 'word' | 'root'; id: string } | null;
   aiEnabled?: boolean;
   onSelectEntry: (sel: { type: 'word' | 'root'; id: string } | null) => void;
@@ -125,6 +139,7 @@ interface GlossaryViewProps {
   onOpenWordClipAligner?: (init: WordClipAlignerInitial) => void;
   onDeleteAttestation?: (id: string) => void;
   onJumpToTranscript: (recordingId: string, segmentId?: string, startSec?: number) => void;
+  onOpenGrammarClass?: (classId: string) => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
@@ -134,6 +149,7 @@ export function GlossaryView({
   attestations,
   resolver,
   entryMetaMap,
+  grammarSchema,
   selectedEntry,
   aiEnabled = true,
   onSelectEntry,
@@ -147,8 +163,11 @@ export function GlossaryView({
   onOpenWordClipAligner,
   onDeleteAttestation,
   onJumpToTranscript,
+  onOpenGrammarClass,
   onNotify,
 }: GlossaryViewProps) {
+  const fallbackSchema = useMemo(() => createDefaultGrammarSchema(), []);
+  const activeGrammarSchema = grammarSchema || fallbackSchema;
   const [mode, setMode] = useState<'word' | 'root'>(selectedEntry?.type || 'word');
   const [search, setSearch] = useState('');
   const [posFilters, setPosFilters] = useState<string[]>([]);
@@ -284,10 +303,19 @@ export function GlossaryView({
   const rootSearchIndex = useMemo(() => {
     const map = new Map<
       string,
-      { idL: string; rootFold: string; basesFold: string[]; enLower: string[]; heRaw: string[]; hasMissing: boolean }
+      {
+        idL: string;
+        rootFold: string;
+        basesFold: string[];
+        virtualFormsFold: string[];
+        enLower: string[];
+        heRaw: string[];
+        hasMissing: boolean;
+      }
     >();
     for (const r of roots) {
       const basesFold: string[] = [];
+      const virtualFormsSet = new Set<string>();
       const enLower: string[] = [];
       const heRaw: string[] = [];
       let hasMissing = false;
@@ -300,18 +328,24 @@ export function GlossaryView({
           if (m.meaning_en) enLower.push(m.meaning_en.toLowerCase());
           if (m.meaning_he) heRaw.push(m.meaning_he);
         }
+        const vForms = buildVirtualFormsForStem(activeGrammarSchema, r, st);
+        for (const vf of vForms) {
+          const f = foldClientSearch(vf.surface);
+          if (f) virtualFormsSet.add(f);
+        }
       }
       map.set(r.id, {
         idL: r.id.toLowerCase(),
         rootFold: foldClientSearch(r.root),
         basesFold,
+        virtualFormsFold: Array.from(virtualFormsSet),
         enLower,
         heRaw,
         hasMissing,
       });
     }
     return map;
-  }, [roots]);
+  }, [roots, activeGrammarSchema]);
 
   // Filtered lists (matching headwords, inflected sub-forms like axni, roots, English & Hebrew glosses, and IDs)
   const filteredWords = useMemo(() => {
@@ -339,6 +373,7 @@ export function GlossaryView({
     const trimmed = deferredSearch.trim();
     const q = trimmed ? foldClientSearch(trimmed) : '';
     const rawQ = trimmed.toLowerCase();
+    const parsedVirtualId = trimmed ? parseVirtualVerbFormId(trimmed) : null;
     return roots.filter((r) => {
       const idx = rootSearchIndex.get(r.id);
       if (missingGlossOnly && !idx?.hasMissing) return false;
@@ -346,9 +381,11 @@ export function GlossaryView({
       if (audioFilter === 'no_audio' && attestationsByEntry.has(r.id)) return false;
       if (!rawQ) return true;
       if (!idx) return false;
+      if (parsedVirtualId && parsedVirtualId.rootId === r.id) return true;
       if (idx.idL.includes(rawQ)) return true;
       if (idx.rootFold.includes(q)) return true;
       if (idx.basesFold.some((b) => b.includes(q))) return true;
+      if (idx.virtualFormsFold.some((vf) => vf.includes(q))) return true;
       if (idx.enLower.some((s) => s.includes(rawQ))) return true;
       if (idx.heRaw.some((s) => s.includes(trimmed))) return true;
       return false;
@@ -478,8 +515,9 @@ export function GlossaryView({
   // Live Naghada verb conjugation paradigm preview for current draftRoot
   const paradigm = useMemo(() => {
     if (!showConjugator || !draftRoot?.root) return null;
-    return generateNaghadaParadigm(draftRoot.root);
-  }, [showConjugator, draftRoot?.root]);
+    const firstStem = draftRoot.stems?.[0];
+    return generateNaghadaParadigm(draftRoot.root, activeGrammarSchema, firstStem?.class, firstStem?.stem);
+  }, [showConjugator, draftRoot?.root, draftRoot?.stems, activeGrammarSchema]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -2139,93 +2177,289 @@ export function GlossaryView({
                       </button>
                     </div>
 
-                    {/* Bases (realis, irrealis, past, imperative) with form-exact audio buttons */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      {(['realis', 'irrealis', 'past', 'imperative'] as const).map((bk) => {
-                        const val = st.bases?.[bk] || '';
-                        const baseAtts =
-                          draftRoot.id && val
-                            ? getSlotAttestations(draftRoot.id, 'root_base', val, undefined, st.id, bk)
-                            : [];
-                        const isBasePlaying =
-                          Boolean(activePlayback?.playing) &&
-                          baseAtts.some((a) => a.id === activePlayback?.attestation.id);
-                        return (
-                          <div key={bk}>
-                            <div className="flex items-center justify-between mb-0.5">
-                              <label className="text-[10.5px] font-mono text-[#6C6960] dark:text-[#8E959E]">{bk}</label>
-                              <div className="flex items-center gap-1">
-                                {baseAtts.length > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      isBasePlaying && onStopAttestation
-                                        ? onStopAttestation()
-                                        : onPlayAttestation(baseAtts[0])
-                                    }
-                                    className="text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
-                                  >
-                                    {isBasePlaying ? (
-                                      <span className="flex items-end gap-[1.5px] h-2.5 w-3">
-                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
-                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
-                                        <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
-                                      </span>
-                                    ) : (
-                                      <Play className="w-2.5 h-2.5 fill-current" />
+                    {/* Bases (realis, irrealis, past, imperative) — locked (unlockable) when verb class is approved */}
+                    {(() => {
+                      const approvedClassId =
+                        st.class && activeGrammarSchema.classes[st.class] ? st.class : undefined;
+                      const classGeneratedBases = approvedClassId
+                        ? getClassGeneratedBasesForStem(
+                            activeGrammarSchema,
+                            approvedClassId,
+                            draftRoot.root,
+                            st.stem || 'I',
+                          )
+                        : null;
+                      return (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          {(['realis', 'irrealis', 'past', 'imperative'] as const).map((bk) => {
+                            const isCustom = Boolean(st.customBases?.includes(bk));
+                            const isLocked = Boolean(approvedClassId && !isCustom);
+                            const classVal = classGeneratedBases?.[bk] || '';
+                            const val = isLocked ? classVal || st.bases?.[bk] || '' : st.bases?.[bk] || '';
+                            const baseAtts =
+                              draftRoot.id && val
+                                ? getSlotAttestations(draftRoot.id, 'root_base', val, undefined, st.id, bk)
+                                : [];
+                            const isBasePlaying =
+                              Boolean(activePlayback?.playing) &&
+                              baseAtts.some((a) => a.id === activePlayback?.attestation.id);
+                            return (
+                              <div key={bk}>
+                                <div className="flex items-center justify-between mb-0.5 gap-1">
+                                  <div className="flex items-center gap-1 min-w-0">
+                                    <label className="text-[10.5px] font-mono text-[#6C6960] dark:text-[#8E959E]">
+                                      {bk}
+                                    </label>
+                                    {approvedClassId && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const stems = structuredClone(draftRoot.stems);
+                                          const prevCustom = new Set<RootBaseKey>(stems[sIdx].customBases || []);
+                                          if (isLocked) {
+                                            // Unlock for irregular editing
+                                            prevCustom.add(bk);
+                                            stems[sIdx].bases = {
+                                              ...(stems[sIdx].bases || {}),
+                                              [bk]: val,
+                                            };
+                                          } else {
+                                            // Re-lock and reset to class-generated base
+                                            prevCustom.delete(bk);
+                                            stems[sIdx].bases = {
+                                              ...(stems[sIdx].bases || {}),
+                                              [bk]: classVal,
+                                            };
+                                          }
+                                          const nextCustom = Array.from(prevCustom);
+                                          stems[sIdx].customBases =
+                                            nextCustom.length > 0 ? nextCustom : undefined;
+                                          setDraftRoot({ ...draftRoot, stems });
+                                          setDirty(true);
+                                        }}
+                                        title={
+                                          isLocked
+                                            ? `Locked to class ${approvedClassId} — click to unlock & edit irregular form`
+                                            : `Unlocked irregular base (class: ${classVal || '—'}) — click to re-lock to class`
+                                        }
+                                        className={`inline-flex items-center gap-0.5 px-1 py-0.2 rounded text-[9.5px] font-mono cursor-pointer transition-colors ${
+                                          isLocked
+                                            ? 'text-[#6C6960] dark:text-[#8E959E] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8]'
+                                            : 'text-amber-700 dark:text-amber-400 bg-amber-100/80 dark:bg-amber-950/50 hover:bg-amber-200/70'
+                                        }`}
+                                      >
+                                        {isLocked ? (
+                                          <Lock className="w-2.5 h-2.5" />
+                                        ) : (
+                                          <>
+                                            <Unlock className="w-2.5 h-2.5" />
+                                            <span>custom</span>
+                                          </>
+                                        )}
+                                      </button>
                                     )}
-                                    {baseAtts.length}
-                                  </button>
-                                )}
-                                {draftRoot.id && val && onOpenWordClipAligner && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      onOpenWordClipAligner({
-                                        targetWord: val,
-                                        entryType: 'root',
-                                        entryId: draftRoot.id,
-                                        slotKind: 'root_base',
-                                        stemId: st.id,
-                                        baseKey: bk,
-                                        contextEn: st.meanings?.[0]?.meaning_en,
-                                        contextHe: st.meanings?.[0]?.meaning_he,
-                                      })
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {baseAtts.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          isBasePlaying && onStopAttestation
+                                            ? onStopAttestation()
+                                            : onPlayAttestation(baseAtts[0])
+                                        }
+                                        className="text-[#0F5C6E] dark:text-[#38BDF8] font-mono text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
+                                      >
+                                        {isBasePlaying ? (
+                                          <span className="flex items-end gap-[1.5px] h-2.5 w-3">
+                                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-1" />
+                                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-2" />
+                                            <span className="w-[2px] h-full rounded-full bg-current animate-eq-bar-3" />
+                                          </span>
+                                        ) : (
+                                          <Play className="w-2.5 h-2.5 fill-current" />
+                                        )}
+                                        {baseAtts.length}
+                                      </button>
+                                    )}
+                                    {draftRoot.id && val && onOpenWordClipAligner && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onOpenWordClipAligner({
+                                            targetWord: val,
+                                            entryType: 'root',
+                                            entryId: draftRoot.id,
+                                            slotKind: 'root_base',
+                                            stemId: st.id,
+                                            baseKey: bk,
+                                            contextEn: st.meanings?.[0]?.meaning_en,
+                                            contextHe: st.meanings?.[0]?.meaning_he,
+                                          })
+                                        }
+                                        title={`Clip & link audio for ${bk} "${val}"`}
+                                        className="text-[#8A867C] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] cursor-pointer"
+                                      >
+                                        <Scissors className="w-2.5 h-2.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="relative overflow-hidden rounded">
+                                  {isBasePlaying && activePlayback && (
+                                    <CutProgressFill
+                                      attestationId={activePlayback.attestation.id}
+                                      className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/22"
+                                    />
+                                  )}
+                                  <input
+                                    value={val}
+                                    readOnly={isLocked}
+                                    title={
+                                      isLocked
+                                        ? `Generated by class ${approvedClassId}. Click the lock icon to unlock for irregular roots.`
+                                        : approvedClassId && isCustom && classVal
+                                          ? `Custom irregular form (class generates: ${classVal})`
+                                          : undefined
                                     }
-                                    title={`Clip & link audio for ${bk} "${val}"`}
-                                    className="text-[#8A867C] hover:text-[#0F5C6E] dark:hover:text-[#38BDF8] cursor-pointer"
-                                  >
-                                    <Scissors className="w-2.5 h-2.5" />
-                                  </button>
-                                )}
+                                    onChange={(e) => {
+                                      if (isLocked) return;
+                                      const stems = structuredClone(draftRoot.stems);
+                                      stems[sIdx].bases = {
+                                        ...(stems[sIdx].bases || {}),
+                                        [bk]: e.target.value,
+                                      };
+                                      setDraftRoot({ ...draftRoot, stems });
+                                      setDirty(true);
+                                    }}
+                                    className={`relative w-full h-7 px-2 text-xs font-lang rounded border ${
+                                      isBasePlaying
+                                        ? 'border-[#0F5C6E] dark:border-[#38BDF8] bg-white/90 dark:bg-[#171A1E]/90'
+                                        : isLocked
+                                          ? 'border-[#E4E1D8] dark:border-[#252A30] bg-[#F3F1EB]/90 dark:bg-[#14171B] text-[#4A4740] dark:text-[#B9C0C9] cursor-default'
+                                          : approvedClassId && isCustom
+                                            ? 'border-amber-400/80 dark:border-amber-500/70 bg-amber-50/50 dark:bg-amber-950/20'
+                                            : 'border-[#D8D4C8] dark:border-[#2C323B] bg-white/90 dark:bg-[#171A1E]/90'
+                                    }`}
+                                  />
+                                </div>
                               </div>
-                            </div>
-                            <div className="relative overflow-hidden rounded">
-                              {isBasePlaying && activePlayback && (
-                                <CutProgressFill
-                                  attestationId={activePlayback.attestation.id}
-                                  className="pointer-events-none absolute inset-y-0 left-0 bg-[#0F5C6E]/20 dark:bg-[#38BDF8]/22"
-                                />
-                              )}
-                              <input
-                                value={val}
-                                onChange={(e) => {
-                                  const stems = structuredClone(draftRoot.stems);
-                                  stems[sIdx].bases = { ...(stems[sIdx].bases || {}), [bk]: e.target.value };
-                                  setDraftRoot({ ...draftRoot, stems });
-                                  setDirty(true);
-                                }}
-                                className={`relative w-full h-7 px-2 text-xs rounded border bg-white/90 dark:bg-[#171A1E]/90 ${
-                                  isBasePlaying
-                                    ? 'border-[#0F5C6E] dark:border-[#38BDF8]'
-                                    : 'border-[#D8D4C8] dark:border-[#2C323B]'
-                                }`}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
+
+                    {/* Verb Class Engine, Deterministic Virtual Forms, Overrides & Audio Cuts */}
+                    <RootStemParadigmPanel
+                      root={draftRoot}
+                      stem={st}
+                      grammarSchema={activeGrammarSchema}
+                      entryAttestations={entryAttestations}
+                      activePlayback={activePlayback}
+                      onChangeClass={(classId, autoDetected) => {
+                        const nextRoot = structuredClone(draftRoot);
+                        const targetStem = nextRoot.stems[sIdx];
+                        if (classId && activeGrammarSchema.classes[classId]) {
+                          const genBases = getClassGeneratedBasesForStem(
+                            activeGrammarSchema,
+                            classId,
+                            nextRoot.root,
+                            targetStem.stem || 'I',
+                          );
+                          const nextBases = { ...(targetStem.bases || {}) };
+                          const nextCustom: RootBaseKey[] = [];
+                          for (const { baseKey } of ROOT_BASE_TO_TENSE) {
+                            const existing = (targetStem.bases?.[baseKey] || '').trim();
+                            const generated = (genBases[baseKey] || '').trim();
+                            if (
+                              existing &&
+                              generated &&
+                              foldVerbSurface(existing) !== foldVerbSurface(generated)
+                            ) {
+                              // Keep existing irregular base unlocked!
+                              nextBases[baseKey] = existing;
+                              nextCustom.push(baseKey);
+                            } else if (generated) {
+                              nextBases[baseKey] = generated;
+                            }
+                          }
+                          targetStem.class = classId;
+                          targetStem.classAutoDetected = Boolean(autoDetected);
+                          targetStem.bases = nextBases;
+                          targetStem.customBases = nextCustom.length > 0 ? nextCustom : undefined;
+                        } else {
+                          // Unassigning class: preserve visible base forms and clear lock state
+                          if (targetStem.class && activeGrammarSchema.classes[targetStem.class]) {
+                            const prevGen = getClassGeneratedBasesForStem(
+                              activeGrammarSchema,
+                              targetStem.class,
+                              nextRoot.root,
+                              targetStem.stem || 'I',
+                            );
+                            const snapshotBases = { ...(targetStem.bases || {}) };
+                            for (const { baseKey } of ROOT_BASE_TO_TENSE) {
+                              if (!targetStem.customBases?.includes(baseKey) && prevGen[baseKey]) {
+                                snapshotBases[baseKey] = prevGen[baseKey];
+                              }
+                            }
+                            targetStem.bases = snapshotBases;
+                          }
+                          targetStem.class = undefined;
+                          targetStem.classAutoDetected = undefined;
+                          targetStem.customBases = undefined;
+                        }
+                        setDraftRoot(nextRoot);
+                        if (nextRoot.id && !dirty) {
+                          void api
+                            .saveRoot(nextRoot)
+                            .then(({ root: saved }) => {
+                              setDraftRoot(structuredClone(saved));
+                              onRootSaved(saved);
+                              onNotify(
+                                classId
+                                  ? `Approved Stem ${st.stem} verb class: ${activeGrammarSchema.classes[classId]?.name || classId}`
+                                  : `Cleared verb class on Stem ${st.stem}`,
+                              );
+                            })
+                            .catch((err) =>
+                              onNotify(err instanceof Error ? err.message : 'Failed to update verb class', 'error'),
+                            );
+                        } else {
+                          setDirty(true);
+                        }
+                      }}
+                      onSaveFormOverride={async (slotKey, surface, syncMergedStems) => {
+                        if (draftRoot.id && st.id) {
+                          const { root: updated } = await api.updateRootStemOverride(
+                            draftRoot.id,
+                            st.id,
+                            slotKey,
+                            surface,
+                            syncMergedStems,
+                          );
+                          setDraftRoot(structuredClone(updated));
+                          onRootSaved(updated);
+                        } else {
+                          const nextRoot = structuredClone(draftRoot);
+                          const overrides = { ...(nextRoot.stems[sIdx].formOverrides || {}) };
+                          if (surface === null || !surface.trim()) {
+                            delete overrides[slotKey];
+                          } else {
+                            overrides[slotKey] = surface.trim();
+                          }
+                          nextRoot.stems[sIdx].formOverrides =
+                            Object.keys(overrides).length > 0 ? overrides : undefined;
+                          setDraftRoot(nextRoot);
+                          setDirty(true);
+                        }
+                      }}
+                      onOpenGrammarClass={onOpenGrammarClass}
+                      onPlayAttestation={onPlayAttestation}
+                      onStopAttestation={onStopAttestation}
+                      onOpenWordClipAligner={onOpenWordClipAligner}
+                      onNotify={onNotify}
+                    />
 
                     {/* Stem Meanings */}
                     <div className="space-y-1.5">
